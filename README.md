@@ -2,7 +2,7 @@
 
 Менеджер для установки и обслуживания программ, библиотек и служб на Windows.
 
-[Скачать опубликованный выпуск](https://github.com/forslaey/Bars-Automation-Manager/releases/latest) · [Руководство пользователя](docs/USER-GUIDE.md) · [Что нового в 1.11.27](RELEASE-1.11.27.md)
+[Скачать опубликованный выпуск](https://github.com/forslaey/Bars-Automation-Manager/releases/latest) · [Руководство пользователя](docs/USER-GUIDE.md) · [Что нового в 1.11.28](RELEASE-1.11.28.md)
 
 Скачай `Bars.Automation.Manager.<версия>.exe` и запусти. Для локальных файлов менеджер ищет комплект в `C:\Менеджер автоматизации Барс`. Использовать другую папку можно через «Скачать комплект» или в самом модуле.
 

@@ -5,9 +5,9 @@ use std::{os::windows::fs::OpenOptionsExt, sync::{Mutex, atomic::{AtomicU8, Atom
 use windows_sys::{core::GUID, Win32::{Networking::WinHttp::*, Security::WinTrust::*}};
 
 const SIZE: u64 = 121_346_568;
-const YANDEX: &str = "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=https%3A%2F%2Fdisk.yandex.ru%2Fd%2FI0sX3DFWoXUQWQ&path=%2F_barsmanager%2FNDP48-x86-x64-AllOS-ENU.exe";
+const YANDEX: &str = "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=https%3A%2F%2Fdisk.yandex.ru%2Fd%2FgqWQtg7O3cHX6w&path=%2F_barsmanager%2FNDP48-x86-x64-AllOS-ENU.exe";
 // Public file in the verified mirror's _barsmanager directory.
-const GOOGLE: &str = "https://drive.usercontent.google.com/download?id=1eq6O23As41IA7WY5GeQFcp847cmpAo9p&export=download&confirm=t";
+const GOOGLE: &str = "https://drive.usercontent.google.com/download?id=1lbBGtrweM_0K9hJU3HSGUdsLuJGJkppm&export=download&confirm=t";
 
 struct Handle(*mut core::ffi::c_void);
 impl Handle {

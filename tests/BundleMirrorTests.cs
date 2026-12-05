@@ -44,8 +44,8 @@ namespace ServiceTool
     Check(buttons.Length==3&&buttons.Max(b=>b.Width)-buttons.Min(b=>b.Width)<=2&&buttons.All(b=>b.Parent.ClientRectangle.Contains(b.Bounds)),"SQL footer buttons fit and have equal widths");
     sql.Close();
    }
-   var express = baseline.Where(file => (BundleSqlFolders.Name(file)??"").Contains("2019 Express")).ToArray();
-   Check(express.Length==2&&express.Any(file=>file.Path.EndsWith("/SQLEXPRESS_x64_RUS.exe")),"Express catalog includes installer and update");
+   var express = baseline.Where(file => (BundleSqlFolders.Name(file)??"").Contains("2019")).ToArray();
+   Check(express.Any(file=>file.Path.EndsWith("/SQLEXPRESS_x64_RUS.exe",StringComparison.OrdinalIgnoreCase))&&express.Any(file=>System.IO.Path.GetFileName(file.Path).StartsWith("SQLServer2019_Update-",StringComparison.OrdinalIgnoreCase)),"Express catalog includes installer and update");
    var cleanupRoot=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"bars-cleanup-test-"+Guid.NewGuid().ToString("N"));
    System.IO.Directory.CreateDirectory(cleanupRoot);
    var finished=System.IO.Path.Combine(cleanupRoot,"keep.exe");
@@ -83,6 +83,8 @@ namespace ServiceTool
     confirm.Close();
    }
    string html="window['_DRIVE_ivd'] = '[[[\"abc\",[\"parent\"],\"file.txt\",\"text/plain\",0,null,0,0,0,0,0,null,null,10]],null,null]';";Check(GoogleBundleSource.Parse(html).Length==1,"Public Google listing parser");
+   var encodedName=GoogleBundleSource.Parse(@"window['_DRIVE_ivd'] = '[[[\x22PAY\\u0026GO.apk\x22]],null,null]';");
+   Check((string)((object[])encodedName.Single())[0]=="PAY&GO.apk","Google JavaScript and JSON escapes are decoded separately");
    Check(GoogleBundleSource.Parse("window['_DRIVE_ivd'] = '[null,null,null]';").Length==0,"Empty public folder is a valid listing");
    bool denied=false;try{GoogleBundleSource.Parse(html.Replace("null,null]","\"next\",null]"));}catch(System.IO.InvalidDataException){denied=true;}Check(denied,"Incomplete listing fails closed");
    int driveCalls = 0;

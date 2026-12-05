@@ -49,7 +49,7 @@ namespace ServiceTool
     // Public metadata only. No OAuth, no execution of downloaded content.
     internal sealed class YandexBundleSource
     {
-        internal const string PublicLink="https://disk.yandex.ru/d/I0sX3DFWoXUQWQ";
+        internal const string PublicLink="https://disk.yandex.ru/d/gqWQtg7O3cHX6w";
         const string Api="https://cloud-api.yandex.net/v1/disk/public/resources";
         readonly JavaScriptSerializer json=new JavaScriptSerializer { MaxJsonLength=8*1024*1024 };
         internal static string LocalPath(string root,string remote)

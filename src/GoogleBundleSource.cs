@@ -12,7 +12,7 @@ namespace ServiceTool
  internal enum BundleCloud {Yandex,Google,Both}
  internal sealed class GoogleBundleSource
  {
-  internal const string FolderId="1Zj2h8ImggKBSRuAv3e_X4ZIvLeAbvdL6";
+  internal const string FolderId="1hj5s-9_-d6bsKGupCwjLVHgKp976qUt4";
   readonly Dictionary<string,string> ids=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
   internal static string ReadText(string url,CancellationToken token,string apiKey=null)
   {
@@ -28,8 +28,13 @@ namespace ServiceTool
   {
    var match=Regex.Match(html,@"window\['_DRIVE_ivd'\]\s*=\s*'((?:\\.|[^'])*)'",RegexOptions.Singleline);
    if(!match.Success)throw new InvalidDataException("Google не предоставил публичный каталог. Проверьте доступ к папке.");
-   string data=Regex.Replace(match.Groups[1].Value,@"\\x([0-9a-fA-F]{2})",m=>((char)Convert.ToInt32(m.Groups[1].Value,16)).ToString());
-   data=data.Replace(@"\'","'").Replace(@"\/","/");
+   // Decode the enclosing JavaScript string once. JSON may still contain escapes such as \u0026.
+   string data=Regex.Replace(match.Groups[1].Value,@"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|(['\\/]))",escape=>
+   {
+    if(escape.Groups[3].Success)return escape.Groups[3].Value;
+    string hex=escape.Groups[1].Success?escape.Groups[1].Value:escape.Groups[2].Value;
+    return ((char)Convert.ToInt32(hex,16)).ToString();
+   });
    var all=new JavaScriptSerializer {MaxJsonLength=16*1024*1024,RecursionLimit=256}.DeserializeObject(data) as object[];
    if(all==null||all.Length<2||(all[0]!=null&&!(all[0] is object[])))throw new InvalidDataException("Получен неполный каталог Google Диска.");
    if(all[1]!=null)throw new InvalidDataException("Для многостраничного каталога Google Диска укажи ключ Drive API в BARS_GOOGLE_DRIVE_API_KEY или выбери Яндекс Диск.");
