@@ -64,7 +64,7 @@ namespace ServiceTool
     cancel.ThrowIfCancellationRequested();if(channel.All(p=>p.Version=="6.0.36"||p.Version=="7.0.20")){foreach(var p in channel)result.Add(new DotNetUpdate {Local=p,Version=p.Version});if(completed!=null)completed();continue;}string json=ReceiveMetadata("https://builds.dotnet.microsoft.com/dotnet/release-metadata/"+channel.Key+"/releases.json",cancel);result.AddRange(Parse(json,channel));if(completed!=null)completed();
    }return result;
   }
-  internal static bool Download(DotNetUpdate update,string root,CancellationToken cancel,Action<long> progress,Action<TransferProgress> transfer=null)
+  internal static bool Download(DotNetUpdate update,string root,CancellationToken cancel,Action<long> progress,Action<TransferProgress> transfer=null,bool preservePreviousInstaller=false,Action<CancellationToken> waitForLibraryPlan=null)
   {
    if(!update.Newer)throw new InvalidOperationException("Обновление не требуется");
    cancel.ThrowIfCancellationRequested();
@@ -77,12 +77,14 @@ namespace ServiceTool
    Directory.CreateDirectory(folder);
    ToolsDeployment.SafePath(folder);
    string destination=Path.Combine(folder,update.FileName),temporary=Path.Combine(folder,".bars-"+Guid.NewGuid().ToString("N")+".exe");
-   bool retained=false;
    try{
-    using(var output=new FileStream(temporary,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
-     Receive(update.Url,output,256*1024*1024,cancel,progress,transfer);
-     output.Flush(true);
-     output.Position=0;
+    ValidateUrl(update.Url);
+    string identity=String.Join("|","dotnet",update.FileName,update.Hash);
+    SoftwarePartialDownload.Transfer(update.FileName,identity,SoftwarePartialDownload.Cache(folder,identity),temporary,cancel,
+        p=>{if(progress!=null)progress(p.Bytes);if(transfer!=null)transfer(p);},null,
+        (attempt,offset,etag,read)=>SoftwarePartialDownload.Http(new Uri(update.Url),attempt,offset,etag,read,null,
+            uri=>ValidateUrl(uri.AbsoluteUri)),limit:256L*1024*1024,trustedDigest:true);
+    using(var output=File.OpenRead(temporary)){
     if(transfer!=null)transfer(new TransferProgress{Stage="Проверяем файл и подпись…",File=update.FileName});
     using(var sha=SHA512.Create())if(!String.Equals(BitConverter.ToString(sha.ComputeHash(output)).Replace("-",""),update.Hash,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Контрольная сумма SHA-512 не совпадает");
     }
@@ -95,14 +97,37 @@ namespace ServiceTool
     var described=LibraryDiscovery.Describe(temporary,"Microsoft .NET\\"+update.FileName);
     if(described.Kind!=LibraryKind.DotNet||described.RuntimeFamily!=update.Local.RuntimeFamily||described.Architecture!=update.Local.Architecture||described.Version!=update.Version)throw new InvalidDataException("Метаданные установщика не совпадают с выбранным компонентом");
     cancel.ThrowIfCancellationRequested();
+    if(waitForLibraryPlan!=null)waitForLibraryPlan(cancel);
+    cancel.ThrowIfCancellationRequested();
     if(File.Exists(destination))throw new IOException("Файл новой версии уже существует: "+destination);
     if(transfer!=null)transfer(new TransferProgress{Stage="Сохраняем проверенный файл…",File=update.FileName});
     File.Move(temporary,destination);
     // Publication is committed first; cancellation never deletes the old installer.
-    try{if(File.Exists(old)&&!String.Equals(old,destination,StringComparison.OrdinalIgnoreCase)){using(var original=new FileStream(old,FileMode.Open,FileAccess.Read,FileShare.Read)){if(!String.Equals(LibraryCancellation.Hash(original,null),update.Local.Sha256,StringComparison.OrdinalIgnoreCase))retained=true;}retained=retained||cancel.IsCancellationRequested;if(!retained)File.Delete(old);}}catch(IOException){retained=true;}catch(UnauthorizedAccessException){retained=true;}
+    bool previousRemoved = CleanupPreviousInstaller(old,destination,update.Local.Sha256,cancel,preservePreviousInstaller);
     if(transfer!=null)transfer(new TransferProgress{Stage="Готово",File=update.FileName,Complete=true});
-    return !retained;
+    return previousRemoved;
    }finally{if(File.Exists(temporary))try{File.Delete(temporary);}catch(IOException){}catch(UnauthorizedAccessException){}}
+  }
+  internal static bool IsStagedInstaller(string name)
+  {
+   Guid stageId;
+   return name.Length==42&&name.StartsWith(".bars-",StringComparison.OrdinalIgnoreCase)&&
+    name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)&&Guid.TryParseExact(name.Substring(6,32),"N",out stageId);
+  }
+  internal static bool CleanupPreviousInstaller(string oldPath,string destination,string expectedHash,CancellationToken cancel,bool preserve)
+  {
+   if(!File.Exists(oldPath)||String.Equals(oldPath,destination,StringComparison.OrdinalIgnoreCase))return true;
+   if(preserve||cancel.IsCancellationRequested)return false;
+   try
+   {
+    using(var old=new FileStream(oldPath,FileMode.Open,FileAccess.Read,FileShare.Read))
+     if(!String.Equals(LibraryCancellation.Hash(old,null),expectedHash,StringComparison.OrdinalIgnoreCase))return false;
+    if(cancel.IsCancellationRequested)return false;
+    File.Delete(oldPath);
+    return true;
+   }
+   catch(IOException){return false;}
+   catch(UnauthorizedAccessException){return false;}
   }
  }
 }

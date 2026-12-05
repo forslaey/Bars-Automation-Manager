@@ -5,8 +5,8 @@ if not exist "%~dp0tools\Build-OneFileRust.ps1" (
   pause
   exit /b 2
 )
-echo Building BARS Manager 3000...
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\Build-OneFileRust.ps1" -OutputDirectory "%~dp0signed" -Sign -CertificateThumbprint "5E05A9087A2BA3FF1186A72825CCA1B40B73B7EB"
+echo Building BARS Automation Manager...
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\Build-OneFileRust.ps1" -OutputDirectory "%~dp0signed" -Sign -CertificateThumbprint "8901B18EC0CAF3F66D0A9601E86473FF342664C9"
 set "BuildResult=%ERRORLEVEL%"
 echo.
 if not "%BuildResult%"=="0" (

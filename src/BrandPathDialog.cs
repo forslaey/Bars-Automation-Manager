@@ -9,6 +9,7 @@ namespace ServiceTool
 {
     internal sealed class BrandPathDialog : ManagerModuleForm, IMessageFilter
     {
+        private const string ReadingFolderStatus = "Читаем папку…";
         private readonly BrandTextBox path=new BrandTextBox{Dock=DockStyle.Fill};
         private readonly BrandTextBox name=new BrandTextBox{Dock=DockStyle.Fill};
         private readonly ServiceGrid grid=new ServiceGrid();
@@ -17,22 +18,41 @@ namespace ServiceTool
         private readonly string[] patterns;
         private readonly string extension;
         private string directory;
+        private readonly string suggestedFolder;
+        private bool folderSelectionExplicit;
         private readonly List<string> history=new List<string>();
         private int historyIndex=-1;
         private int navigationRequest;
         private bool readingFolder;
+        private string addressBeingReplaced;
+        private HashSet<string> folderPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private Button acceptPath, makeFolder;
 
         private void SetReading(bool reading)
         {
             readingFolder = reading;
-            acceptPath.Enabled = !reading;
+            UpdateAcceptButton();
             if (!makeFolder.IsDisposed) makeFolder.Enabled = !reading;
+        }
+
+        private void UpdateAcceptButton()
+        {
+            acceptPath.Enabled = !readingFolder || CanAcceptTypedFolder();
+        }
+
+        private bool CanAcceptTypedFolder()
+        {
+            if (!folders) return false;
+            string address = path.Text.Trim();
+            bool absolute = address.StartsWith(@"\\", StringComparison.Ordinal) ||
+                (address.Length >= 3 && address[1] == ':' && (address[2] == '\\' || address[2] == '/'));
+            return absolute && !String.Equals(address, directory, StringComparison.OrdinalIgnoreCase) &&
+                !String.Equals(address, addressBeingReplaced, StringComparison.OrdinalIgnoreCase);
         }
         private string lastTapPath;
         private long lastTapTime;
         internal string SelectedPath {get;private set;}
-        internal BrandPathDialog(string title,string start,string file,string filter,string defaultExtension,bool folders,bool save,bool create)
+        internal BrandPathDialog(string title,string start,string file,string filter,string defaultExtension,bool folders,bool save,bool create,bool suggestNewFolder=false)
             :base(title,new Size(670,500))
         {
             this.folders=folders;this.save=save;this.create=create;
@@ -40,6 +60,12 @@ namespace ServiceTool
             string[] filters=(filter??"").Split('|');
             patterns=filters.Length>1?filters.Where((value,index)=>index%2==1).SelectMany(value=>value.Split(';')).ToArray():new[]{"*"};
             directory=BundleFolders.PickerStart(start);
+            if (folders && suggestNewFolder && !String.IsNullOrWhiteSpace(start))
+            {
+                string proposed = Path.GetFullPath(start);
+                string proposedIo = WindowsFilePath.ForIo(proposed);
+                if (!Directory.Exists(proposedIo) && !File.Exists(proposedIo)) suggestedFolder = proposed;
+            }
             ClientSize=new Size(670,500);MinimumSize=new Size(450,360);
             Root.RowStyles[0].Height=58;HideThemeSelector();
             var body=new BufferedLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Margin=Padding.Empty};
@@ -55,7 +81,7 @@ namespace ServiceTool
             path.Dock=DockStyle.None;path.Anchor=AnchorStyles.Left|AnchorStyles.Right;
             var pathFrame=new PathFieldFrame(path);nav.Controls.Add(pathFrame,0,0);
             nav.Layout+=delegate{int height=PathFieldMetrics.Measure(path).Height;if(pathFrame.Height!=height)pathFrame.Height=height;};
-            var up=Button("Выше",false);up.Click+=delegate{if(String.IsNullOrEmpty(directory))return;var parent=Directory.GetParent(directory);if(parent==null)ShowDrives();else Navigate(parent.FullName);};
+            var up=Button("Выше",false);up.Click+=delegate{if(String.IsNullOrEmpty(directory))return;if (IsSuggestedFolder(path.Text)) { Navigate(directory); return; } var parent=Directory.GetParent(directory);if(parent==null)ShowDrives();else Navigate(parent.FullName);};
             var go=Button("Перейти",false);go.Click+=delegate{NavigateFromControls();};
             nav.Controls.Add(up,1,0);nav.Controls.Add(go,2,0);
             path.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;Navigate(path.Text.Trim());}};
@@ -72,15 +98,25 @@ namespace ServiceTool
             body.Controls.Add(card,0,1);
             grid.SelectionChanged+=delegate
             {
-                if(folders)return;
+                if(folders || readingFolder)return;
                 string item=SelectedRowPath;
                 if(item!=null&&!IsFolderRow(item))name.Text=Path.GetFileName(item);
                 else if(!save&&IsFolderRow(item))name.Clear();
             };
+            grid.CellMouseDown += delegate(object sender, DataGridViewCellMouseEventArgs e)
+            {
+                if (e.RowIndex >= 0 && e.Button == MouseButtons.Left) folderSelectionExplicit = true;
+            };
             grid.TouchCellTapped+=OnTouchCellTapped;
             grid.TouchTapInterrupted+=delegate{lastTapPath=null;};
             grid.CellDoubleClick+=delegate(object sender,DataGridViewCellEventArgs e){if(e.RowIndex>=0)OpenRow(grid.Rows[e.RowIndex].Tag as string);};
-            grid.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;OpenRow(SelectedRowPath);}};
+            grid.KeyDown+=delegate(object sender,KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down || e.KeyCode == Keys.Home ||
+                    e.KeyCode == Keys.End || e.KeyCode == Keys.PageUp || e.KeyCode == Keys.PageDown)
+                    folderSelectionExplicit = true;
+                if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;OpenRow(SelectedRowPath);}
+            };
             if(!folders)
             {
                 name.Text=file??"";name.AccessibleName="Имя файла";name.Margin=new Padding(0,0,0,4);
@@ -95,11 +131,12 @@ namespace ServiceTool
             acceptPath=accept;makeFolder=make;
             if(!create)make.Dispose();
             body.Controls.Add(footer,0,4);Root.Controls.Add(body,0,1);
+            path.Text = suggestedFolder ?? directory;
+            path.TextChanged += delegate { UpdateAcceptButton(); };
             Shown+=delegate
             {
                 Application.AddMessageFilter(this);
-                path.Text=directory;
-                Navigate(directory, initialFile: file);
+                Navigate(directory, initialFile: file, shownPath: suggestedFolder);
             };
             SetTheme(Colors.Dark,false);
             {scroll.Palette=Colors;scroll.BackColor=Colors.Surface;}
@@ -154,6 +191,7 @@ namespace ServiceTool
         private void OnTouchCellTapped(object sender,DataGridViewCellEventArgs e)
         {
             string item=grid.Rows[e.RowIndex].Tag as string;
+            folderSelectionExplicit = true;
             long now=System.Diagnostics.Stopwatch.GetTimestamp();
             double elapsed=(now-lastTapTime)*1000.0/System.Diagnostics.Stopwatch.Frequency;
             if(item!=null&&String.Equals(item,lastTapPath,StringComparison.OrdinalIgnoreCase)&&elapsed<=SystemInformation.DoubleClickTime)
@@ -173,11 +211,12 @@ namespace ServiceTool
             grid.Rows.Clear();
             foreach(string root in Directory.GetLogicalDrives())grid.Rows[grid.Rows.Add(root)].Tag=root;
             grid.ClearSelection();
+            folderPaths.Clear();
             directory=null;path.Clear();lastTapPath=null;
             if(remember)Remember(null);
             status.Text="Выбери диск.";
         }
-        private void Navigate(string value, int historyTarget = -1, string initialFile = null)
+        private void Navigate(string value, int historyTarget = -1, string initialFile = null, string shownPath = null)
         {
             int request = ++navigationRequest;
             if (!Path.IsPathRooted(value))
@@ -186,8 +225,12 @@ namespace ServiceTool
                 status.Text = "Укажи полный путь к папке.";
                 return;
             }
+            string addressBeforeRead = path.Text;
+            string nameBeforeRead = name.Text;
+            string currentAddress = addressBeforeRead.Trim();
+            addressBeingReplaced = String.Equals(value, currentAddress, StringComparison.OrdinalIgnoreCase) ? null : currentAddress;
             SetReading(true);
-            status.Text = "Читаем папку…";
+            status.Text = ReadingFolderStatus;
             System.Threading.Tasks.Task.Run(() =>
             {
                 string next = null, failure = null;
@@ -195,8 +238,8 @@ namespace ServiceTool
                 try
                 {
                     next = Path.GetFullPath(value);
-                    dirs = Directory.GetDirectories(next).OrderBy(item => item, StringComparer.CurrentCultureIgnoreCase).ToArray();
-                    files = folders ? new string[0] : patterns.SelectMany(pattern => Directory.GetFiles(next, pattern))
+                    dirs = WindowsFilePath.Directories(next).OrderBy(item => item, StringComparer.CurrentCultureIgnoreCase).ToArray();
+                    files = folders ? new string[0] : patterns.SelectMany(pattern => WindowsFilePath.Files(next, pattern))
                         .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(item => item, StringComparer.CurrentCultureIgnoreCase).ToArray();
                 }
                 catch (Exception error) { failure = OperationMessage.FinishSentence(error.Message); }
@@ -207,18 +250,30 @@ namespace ServiceTool
                     BeginInvoke((MethodInvoker)delegate
                     {
                         if (request != navigationRequest || IsDisposed || !Visible) return;
-                        if (failure != null) { status.Text = failure; SetReading(false); return; }
+                        if (failure != null)
+                        {
+                            if (status.Text == ReadingFolderStatus) status.Text = failure;
+                            SetReading(false);
+                            return;
+                        }
+                        bool addressUnchanged = path.Text == addressBeforeRead;
                         directory = next;
-                        path.Text = next;
+                        if (addressUnchanged) path.Text = shownPath ?? next;
                         if (historyTarget >= 0) historyIndex = historyTarget;
                         else Remember(next);
+                        folderPaths = new HashSet<string>(dirs, StringComparer.OrdinalIgnoreCase);
+                        var rows = new List<DataGridViewRow>(dirs.Length + files.Length);
+                        foreach (string item in dirs) rows.Add(PathRow(item, true));
+                        foreach (string item in files) rows.Add(PathRow(item, false));
                         grid.Rows.Clear();
-                        foreach (string item in dirs) grid.Rows[grid.Rows.Add("▸  " + Path.GetFileName(item))].Tag = item;
-                        foreach (string item in files) grid.Rows[grid.Rows.Add(Path.GetFileName(item))].Tag = item;
+                        if (rows.Count > 0) grid.Rows.AddRange(rows.ToArray());
                         grid.ClearSelection();
-                        if (!folders && (!save || initialFile != null)) name.Text = initialFile ?? "";
+                        folderSelectionExplicit = false;
+                        if (!folders && name.Text == nameBeforeRead && (!save || initialFile != null))
+                            name.Text = initialFile ?? "";
                         lastTapPath = null;
-                        status.Text = "";
+                        if (status.Text == ReadingFolderStatus)
+                            status.Text = shownPath != null && addressUnchanged ? "Папка будет создана при установке." : "";
                         SetReading(false);
                     });
                 }
@@ -231,18 +286,29 @@ namespace ServiceTool
             get { return grid.SelectedRows.Count==1?grid.SelectedRows[0].Tag as string:null; }
         }
 
+        private DataGridViewRow PathRow(string item, bool isFolder)
+        {
+            var row = (DataGridViewRow)grid.RowTemplate.Clone();
+            row.CreateCells(grid, (isFolder ? "▸  " : "") + Path.GetFileName(item));
+            row.Tag = item;
+            return row;
+        }
+
         private bool IsFolderRow(string item)
         {
-            if (item == null) return false;
-            return directory == null || folders || grid.Rows.Cast<DataGridViewRow>().Any(row =>
-                Equals(row.Tag, item) && Convert.ToString(row.Cells[0].Value).StartsWith("▸  ", StringComparison.Ordinal));
+            return item != null && (directory == null || folders || folderPaths.Contains(item));
+        }
+
+        private bool IsSuggestedFolder(string value)
+        {
+            return suggestedFolder != null && String.Equals(suggestedFolder, value, StringComparison.OrdinalIgnoreCase);
         }
 
         private void NavigateFromControls()
         {
             string address=path.Text.Trim();
             string selected=SelectedRowPath;
-            if(String.Equals(address,directory??"",StringComparison.OrdinalIgnoreCase)&&IsFolderRow(selected))
+            if((String.Equals(address,directory??"",StringComparison.OrdinalIgnoreCase)||IsSuggestedFolder(address))&&IsFolderRow(selected))
                 address=selected;
             Navigate(address);
         }
@@ -258,7 +324,7 @@ namespace ServiceTool
         }
         private void AcceptPath()
         {
-            if (readingFolder) return;
+            if (readingFolder && !CanAcceptTypedFolder()) return;
             try
             {
                 if(!folders&&!save&&String.IsNullOrWhiteSpace(name.Text)&&IsFolderRow(SelectedRowPath))
@@ -266,15 +332,21 @@ namespace ServiceTool
                     NavigateFromControls();
                     return;
                 }
-                string value=folders?(String.Equals(path.Text,directory,StringComparison.OrdinalIgnoreCase)&&grid.SelectedRows.Count==1?grid.SelectedRows[0].Tag as string:path.Text):name.Text.Trim();
+                string address = path.Text.Trim();
+                bool useSelectedFolder = !readingFolder && (String.Equals(address, directory, StringComparison.OrdinalIgnoreCase) ||
+                    IsSuggestedFolder(address) && folderSelectionExplicit) && grid.SelectedRows.Count == 1;
+                string value=folders?(useSelectedFolder?grid.SelectedRows[0].Tag as string:address):name.Text.Trim();
                 if(String.IsNullOrWhiteSpace(value))throw new IOException("Укажи имя файла или папку.");
                 string result=Path.GetFullPath(Path.IsPathRooted(value)?value:Path.Combine(directory??"",value));
-                if(folders&&!Directory.Exists(result)||!folders&&!save&&!File.Exists(result))throw new IOException("Выбранный путь не найден.");
+                string ioPath=WindowsFilePath.ForIo(result);
+                if(folders&&!Directory.Exists(ioPath)&&(!IsSuggestedFolder(result)||File.Exists(ioPath))||!folders&&!save&&!File.Exists(ioPath))throw new IOException("Выбранный путь не найден.");
                 if(save)
                 {
                     if(!Path.HasExtension(result)&&!String.IsNullOrEmpty(extension))result+="."+extension.TrimStart('.');
-                    if(Directory.Exists(result))throw new IOException("Выбранный путь занят папкой. Укажи имя файла."); if(!Directory.Exists(Path.GetDirectoryName(result)))throw new IOException("Папка назначения не найдена.");
-                    if(File.Exists(result)&&BrandMessageBox.Show(this,"Файл уже существует. Заменить его?",Text,MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+                    ioPath=WindowsFilePath.ForIo(result);
+                    if(Directory.Exists(ioPath))throw new IOException("Выбранный путь занят папкой. Укажи имя файла.");
+                    if(!Directory.Exists(WindowsFilePath.ForIo(Path.GetDirectoryName(result))))throw new IOException("Папка назначения не найдена.");
+                    if(File.Exists(ioPath)&&BrandMessageBox.Show(this,"Файл уже существует. Заменить его?",Text,MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
                 }
                 SelectedPath=result;DialogResult=DialogResult.OK;Close();
             }
@@ -285,7 +357,7 @@ namespace ServiceTool
             if (readingFolder) return;
             try
             {
-                if (String.IsNullOrEmpty(directory) || !Directory.Exists(directory))
+                if (String.IsNullOrEmpty(directory) || !Directory.Exists(WindowsFilePath.ForIo(directory)))
                     throw new IOException("Сначала открой папку, в которой нужно создать новую.");
                 using (var prompt = new NewFolderNameDialog(Colors, Icon, directory))
                 {
@@ -308,10 +380,11 @@ namespace ServiceTool
                 System.Text.RegularExpressions.Regex.IsMatch(name, @"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\s*\.|$)",
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                 throw new IOException("Введи допустимое имя одной папки.");
-            if (!Directory.Exists(parent)) throw new DirectoryNotFoundException("Родительская папка больше не доступна.");
+            if (!Directory.Exists(WindowsFilePath.ForIo(parent))) throw new DirectoryNotFoundException("Родительская папка больше не доступна.");
             string path = Path.Combine(parent, name);
-            if (Directory.Exists(path) || File.Exists(path)) throw new IOException("Такое имя уже занято.");
-            Directory.CreateDirectory(path);
+            string ioPath = WindowsFilePath.ForIo(path);
+            if (Directory.Exists(ioPath) || File.Exists(ioPath)) throw new IOException("Такое имя уже занято.");
+            Directory.CreateDirectory(ioPath);
             return path;
         }
 

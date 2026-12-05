@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -16,6 +17,7 @@ namespace ServiceTool
         private readonly HashSet<string> selection=new HashSet<string>(), selectable=new HashSet<string>();
         private readonly Font headerFont=new Font("Segoe UI",10.5F,FontStyle.Bold);
         private readonly Dictionary<string,SoftwarePackage> packages=new Dictionary<string,SoftwarePackage>(), offline=new Dictionary<string,SoftwarePackage>();
+        private readonly Dictionary<string,SoftwarePackage> networkPackages = new Dictionary<string,SoftwarePackage>();
         private readonly Dictionary<string,SoftwareCheck> checks=new Dictionary<string,SoftwareCheck>();
         private readonly BrandCheckBox remote=new BrandCheckBox();
         private readonly BrandTextBox sourceLabel;
@@ -24,24 +26,35 @@ namespace ServiceTool
         private readonly DownloadProgressView transfer=new DownloadProgressView{Dock=DockStyle.Fill,Margin=new Padding(0,4,0,8)};
         private readonly JournalTextBox journal=new JournalTextBox();
         private readonly bool preview;
+        private readonly bool serviceInstaller;
+        private readonly SoftwareDefinition[] apps;
         private readonly Func<string,SoftwarePackage> latestSource;
         private string source;
         private bool busy,checking,closeAfter,fittingRows,fitRowsPending;
         private volatile bool cancelled;
         private LibrarySession session;
+        private CancellationTokenSource downloadCancellation;
         internal bool MenuRequested {get;private set;}
         internal override void ResumeSession() { MenuRequested=false; closeAfter=false; base.ResumeSession(); }
         internal SoftwareManagerForm(bool previewMode) : this(previewMode,SoftwareSources.Latest) {}
-        internal SoftwareManagerForm(bool previewMode,Func<string,SoftwarePackage> versions) : base("Прикладные программы",new Size(1120,880))
+        internal SoftwareManagerForm(bool previewMode,Func<string,SoftwarePackage> versions) : this(previewMode,versions,false) {}
+        internal SoftwareManagerForm(bool previewMode,Func<string,SoftwarePackage> versions,bool serviceInstaller)
+            : base(serviceInstaller ? "Установка программ" : "Прикладные программы",new Size(1120,880))
         {
             if(versions==null)throw new ArgumentNullException("versions");latestSource=versions;
-            FormBorderStyle=FormBorderStyle.FixedSingle;preview=previewMode; MinimumSize=new Size(1000,700); Root.AutoScroll=false; Root.RowStyles[0].Height=76;
+            this.serviceInstaller=serviceInstaller;
+            apps=serviceInstaller ? SoftwareCatalog.ServiceApps : SoftwareCatalog.Apps;
+            FormBorderStyle=FormBorderStyle.Sizable; MaximizeBox=true; preview=previewMode; MinimumSize=new Size(840,500); Root.AutoScroll=false; Root.RowStyles[0].Height=76;
+            EnableCompactBanner(76);
             var body=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Margin=Padding.Empty,MinimumSize=Size.Empty}; body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            foreach(float height in new[]{96F,0F,44F,80F}) body.RowStyles.Add(new RowStyle(height==0 ? SizeType.Percent : SizeType.Absolute,height==0 ? 100 : height));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute,96));
+            body.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute,serviceInstaller ? 0 : 44));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute,80));
             var heading=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=3,Margin=new Padding(0,0,0,12),Padding=new Padding(0,8,0,0)};
             heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,520));
             heading.RowStyles.Add(new RowStyle(SizeType.Absolute,8));heading.RowStyles.Add(new RowStyle(SizeType.Absolute,32));heading.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-            var title=ModuleHeading("Программы для рабочего места пользователя");((FlushLabel)title).WrapLines=true;title.AutoEllipsis=false;title.Margin=new Padding(0,0,12,0);heading.Controls.Add(title,0,1);
+            var title=ModuleHeading(serviceInstaller ? "Установка программ" : "Программы для рабочего места пользователя");((FlushLabel)title).WrapLines=true;title.AutoEllipsis=false;title.Margin=new Padding(0,0,12,0);heading.Controls.Add(title,0,1);
             var folderCaption=Caption("Папка установщиков:",true);heading.Controls.Add(folderCaption,1,1);
             sourceLabel=new BrandTextBox {Text="Папка не выбрана",ReadOnly=true,AutoSize=false,Palette=Colors};
             folderButton=Button("Выбрать папку...",false);folderButton.Click+=async delegate {if(!busy&&ChooseSource())await RefreshPackages();};
@@ -69,34 +82,94 @@ namespace ServiceTool
             remote.Dock=DockStyle.Fill;remote.Margin=Padding.Empty;remote.Palette=Colors;
             remote.Text="Настроить неконтролируемый доступ AnyDesk / RuDesktop";remote.Checked=false;
             options.Controls.Add(remote,0,0);body.Controls.Add(options,0,2);
+            options.Visible=!serviceInstaller;
             var actions=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=3,RowCount=2,Margin=new Padding(0,0,0,10)};for(int i=0;i<3;i++)actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100F/3));actions.RowStyles.Add(new RowStyle(SizeType.Percent,50));actions.RowStyles.Add(new RowStyle(SizeType.Percent,50));
             install=Button("Установить",true);install.Click+=async delegate{await Install();};remove=Button("Удалить",false);remove.Destructive=false;remove.Click+=async delegate{await RemoveSelected();};access=Button("Настроить удалённый доступ",false);access.Margin=Padding.Empty;access.Click+=async delegate{await ConfigureSelected();};
-            refresh=Button("Проверить версии в сети",false);refresh.Click+=async delegate{await RefreshPackages(true);};associations=Button("Приложения по умолчанию",false);associations.Click+=delegate{OpenDefaultApps();};
-            cancel=Button("Отменить",false);cancel.Margin=Padding.Empty;cancel.Enabled=false;cancel.Click+=delegate{if(busy&&BrandMessageBox.Show(this,LibraryManagerForm.CancelWarning,"Отмена",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes)RequestCancel(false);};
+            refresh=Button(serviceInstaller ? "Проверить в сети" : "Проверить версии в сети",false);refresh.Click+=async delegate{await RefreshPackages(true);};
+            if(!serviceInstaller)
+            {
+                associations=Button("Приложения по умолчанию",false);
+                associations.Click+=delegate{OpenDefaultApps();};
+            }
+            cancel=Button("Отменить",false);cancel.Margin=Padding.Empty;cancel.Enabled=false;cancel.Click+=delegate{if(busy&&(downloadCancellation!=null||BrandMessageBox.Show(this,LibraryManagerForm.CancelWarning,"Отмена",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes))RequestCancel(false);};
             foreach(var button in new[]{install,remove,access})button.Margin=new Padding(button.Margin.Left,0,button.Margin.Right,6);
-            actions.Controls.Add(install,0,0);actions.Controls.Add(remove,1,0);actions.Controls.Add(access,2,0);actions.Controls.Add(refresh,0,1);actions.Controls.Add(associations,1,1);actions.Controls.Add(cancel,2,1);body.Controls.Add(actions,0,3);UniformActionButtons.Bind(actions);
-            var logCard=JournalPanel.Create(journal,"Журнал установки программ",Colors);
+            if(serviceInstaller)
+            {
+                access.Visible=false;
+                actions.ColumnCount=1;
+                actions.ColumnStyles.Clear();
+                actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+                actions.Controls.Add(ServiceActionRow(0,6,install,remove),0,0);
+                actions.Controls.Add(ServiceActionRow(2,0,refresh,cancel),0,1);
+            }
+            else
+            {
+                actions.Controls.Add(install,0,0);actions.Controls.Add(remove,1,0);actions.Controls.Add(access,2,0);
+                actions.Controls.Add(refresh,0,1);actions.Controls.Add(associations,1,1);actions.Controls.Add(cancel,2,1);
+                UniformActionButtons.Bind(actions);
+            }
+            body.Controls.Add(actions,0,3);
             var footer=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=Padding.Empty,Padding=new Padding(0,10,0,0)};footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,140));footer.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             activity=Label("Установка начнётся только по кнопке",true);activity.Font=new Font("Segoe UI",9);footer.Controls.Add(activity,0,0);
 
-            back=Button("В меню",false);ModuleNavigation.Configure(back);back.Click+=delegate{if(ModuleNavigation.ReturnToHub())return;MenuRequested=true;Close();};footer.Controls.Add(back,1,0);
-            ModuleNavigation.AddCloseButton(footer, back, Button("Закрыть", false), 0);
-            // Navigation and the journal stay outside the scrolling work area.
-            // Only unusually short screens or large text require scrolling it.
-            var journalArea=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Margin=Padding.Empty};journalArea.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));journalArea.RowStyles.Add(new RowStyle(SizeType.Absolute,112));journalArea.RowStyles.Add(new RowStyle(SizeType.Percent,100));journalArea.Controls.Add(transfer,0,0);journalArea.Controls.Add(logCard,0,1);
-            var outer=new CompactJournalLayout(body,1,grid,journalArea,footer,176,54);Root.Controls.Add(outer,0,1);
-            try{if(!preview)source=SoftwareCatalog.FindFolder();}catch(Exception ex){transfer.Stage("Не выполнено: "+ex.Message,failed:true);Log(ex.Message);}
+            back=Button("В меню",false);ModuleNavigation.Configure(back);
+            back.Click+=delegate
+            {
+                if(serviceInstaller&&!busy)Close();
+                if(ModuleNavigation.ReturnToHub())return;
+                if(!IsDisposed){MenuRequested=true;Close();}
+            };
+            footer.Controls.Add(back,1,0);
+            var liveJournal = new ModuleJournalPopup(this,journal,()=>Colors);
+            var showJournal = Button("Показать журнал", false); showJournal.Click += delegate { liveJournal.Show(); };
+            var close = Button("Закрыть", false); close.Click += delegate { Close(); };
+            ModuleNavigation.StandardFooter(footer,showJournal,back,close);
+            var outer=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=3,Margin=Padding.Empty};
+            outer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            outer.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            transfer.InlineDetails = true;
+            outer.RowStyles.Add(new RowStyle(SizeType.Absolute,60));
+            outer.RowStyles.Add(new RowStyle(SizeType.Absolute,54));
+            TableWorkspace.FitWholeRows(grid, gridScroll);
+            outer.Controls.Add(TableWorkspace.Scroll(body, grid),0,0); outer.Controls.Add(transfer,0,1); outer.Controls.Add(footer,0,2);
+            Root.Controls.Add(outer,0,1);
+            try
+            {
+                if(!preview)
+                {
+                    source=SoftwareCatalog.FindFolder();
+                    if(serviceInstaller && source!=null)source=Path.Combine(source,"_Soft");
+                }
+            }
+            catch(Exception ex){transfer.Stage("Не выполнено: "+ex.Message,failed:true);Log(ex.Message);}
             SetTheme(Colors.Dark,false);
             UpdateRows();
             Shown+=async delegate {grid.PerformLayout();FitRows();if(preview)FillPreview();else await RefreshPackages();if(!IsDisposed){grid.PerformLayout();body.PerformLayout();}};
             FormClosing+=delegate(object sender,FormClosingEventArgs e)
             {
-                if(!busy)return;if(checking){cancelled=true;if(session!=null)session.Cancel();return;}e.Cancel=true;
+                if(!busy)return;
+                if(downloadCancellation!=null){RequestCancel(false);return;}
+                if(checking){cancelled=true;if(session!=null)session.Cancel();return;}
+                e.Cancel=true;
                 if(cancelled){closeAfter=true;return;}
                 if(ModuleNavigation.ExitConfirmed || BrandMessageBox.Show(this,LibraryManagerForm.CancelWarning+"\r\n\r\nЗакрыть окно после отмены?","Завершение работы",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes)RequestCancel(true);else MenuRequested=false;
             };
         }
         string IModuleOperation.ActiveOperation { get { return busy && !checking ? "Установка программ: операция с программами" : null; } }
+
+        private static TableLayoutPanel ServiceActionRow(int top,int bottom,params BrandButton[] buttons)
+        {
+            var row=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=buttons.Length,RowCount=1,Margin=Padding.Empty};
+            row.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            for(int index=0;index<buttons.Length;index++)
+            {
+                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100F/buttons.Length));
+                buttons[index].Dock=DockStyle.Fill;
+                buttons[index].Margin=new Padding(index==0 ? 0 : 5,top,index==buttons.Length-1 ? 0 : 5,bottom);
+                row.Controls.Add(buttons[index],index,0);
+            }
+            return row;
+        }
         private void ConfigureGrid()
         {
             grid.Dock=DockStyle.Fill;grid.Margin=Padding.Empty;grid.BorderStyle=BorderStyle.None;
@@ -142,15 +215,12 @@ namespace ServiceTool
             if(fittingRows||grid.RowCount==0)return;fittingRows=true;
             try
             {
-                // Use the smaller width for measurement in either state. This is
-                // deterministic even if hiding the lane unwraps a long cell.
+                // Measure the current width. Reflow once if the scrollbar lane changes.
                 bool wasVisible=gridScroll.Visible;
-                gridScroll.Visible=true;
-                grid.Parent.PerformLayout();
                 GridViewportLayout.UniformRows(grid);
                 int total=grid.ColumnHeadersHeight;
                 foreach(DataGridViewRow row in grid.Rows)total+=row.Height;
-                gridScroll.Visible=total>grid.ClientSize.Height;
+                gridScroll.Visible=total>grid.Parent.ClientSize.Height;
                 if(wasVisible!=gridScroll.Visible)grid.Parent.PerformLayout();
             }
             finally{fittingRows=false;}
@@ -169,7 +239,7 @@ namespace ServiceTool
             grid.Invalidate();
         }
         private void Log(string text){if(IsDisposed)return;journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);}
-        private void Progress(string text){if(busy&&!checking&&!transfer.Snapshot.Complete&&!transfer.Snapshot.Failed)transfer.Stage(text);if(IsDisposed||!IsHandleCreated)return;try{BeginInvoke((MethodInvoker)delegate{if(!IsDisposed&&busy&&!transfer.Snapshot.Complete&&!transfer.Snapshot.Failed)activity.Text=text;});}catch(InvalidOperationException){}}
+        private void Progress(string text){if(IsDisposed||cancelled)return;if(busy&&!checking&&!transfer.Snapshot.Complete&&!transfer.Snapshot.Failed)transfer.Stage(text);if(IsDisposed||!IsHandleCreated)return;try{BeginInvoke((MethodInvoker)delegate{if(!IsDisposed&&busy&&!transfer.Snapshot.Complete&&!transfer.Snapshot.Failed)activity.Text=text;});}catch(InvalidOperationException){}}
         private void LogProgress(string text){Progress(text);if(IsDisposed||!IsHandleCreated)return;try{BeginInvoke((MethodInvoker)delegate{Log(text);});}catch(InvalidOperationException){}}
         private bool ChooseSource()
         {
@@ -177,83 +247,199 @@ namespace ServiceTool
             {
 
                 if(ScopedDialogs.Show(this, dialog)!=DialogResult.OK)return false;
-                source=SoftwarePackageStorage.Folder(dialog.SelectedPath);sourceLabel.Text=source;return true;
+                string selected=dialog.SelectedPath;
+                if(serviceInstaller)
+                {
+                    string underSoft=Path.Combine(selected,"_soft","_Soft"), directChild=Path.Combine(selected,"_Soft");
+                    source=Directory.Exists(underSoft) ? underSoft : Directory.Exists(directChild) ? directChild : selected;
+                }
+                else source=SoftwarePackageStorage.Folder(selected);
+                sourceLabel.Text=source;return true;
             }
         }
-        private void RequestCancel(bool close){closeAfter|=close;cancelled=true;cancel.Enabled=false;if(session!=null)session.Cancel();activity.Text="Отменяем операцию…";}
+        private void RequestCancel(bool close)
+        {
+            closeAfter|=close;
+            cancelled=true;
+            cancel.Enabled=false;
+            if(downloadCancellation!=null)downloadCancellation.Cancel();
+            if(session!=null)session.Cancel();
+            activity.Text="Отменяем операцию…";
+        }
         private void Lock(bool value)
         {
             if(value){if(checking)transfer.BeginOperation("Проверяем список программ…",false);else transfer.BeginOperation("Подготавливаем работу с выбранными программами…");}
-            busy=value;folderButton.Enabled=refresh.Enabled=install.Enabled=remove.Enabled=access.Enabled=associations.Enabled=back.Enabled=!value;cancel.Enabled=value;
+            busy=value;folderButton.Enabled=refresh.Enabled=install.Enabled=remove.Enabled=access.Enabled=back.Enabled=!value;cancel.Enabled=value;
+            if(associations!=null)associations.Enabled=!value;
 
             back.Enabled=!value||checking||ManagerApplicationContext.ActiveContext!=null;UpdateActions();
             if(!value&&!IsDisposed){if(transfer.Snapshot.Active)transfer.FinishOperation(cancelled?"Операция отменена":"Операция остановлена. Результат — в журнале.",cancelled:cancelled);if(transfer.Snapshot.Complete||transfer.Snapshot.Failed)activity.Text=transfer.Snapshot.Stage;UpdateRows();if(closeAfter)BeginInvoke((MethodInvoker)delegate{Close();});}
         }
-        private async Task RefreshPackages(bool resolveUnknownVersion=false)
+        private List<SoftwarePackage> ReadLocalPackages(bool resolveUnknownVersion)
         {
-            if(busy||preview)return;bool allowAny=true;checking=true;cancelled=false;Lock(true);if(resolveUnknownVersion)transfer.BeginOperation("Проверяем программы и версии…",true,SoftwareCatalog.Apps.Length*2+1);bool scanSucceeded=false;sourceLabel.Text=source??"Папка не выбрана";
+            LibraryCancellation.Current = () => cancelled;
             try
             {
-                offline.Clear();packages.Clear();checks.Clear();selection.Clear();UpdateRows();
-                var installed=await Task.Run(()=>PerformanceTrace.Measure("software.installed.worker",()=>SoftwareCatalog.Apps.Select(app=>{var found=SoftwareDetection.Check(app.Id,allowAny);if(resolveUnknownVersion)transfer.CompleteStep();return found;}).ToArray()));
+                if(serviceInstaller)return SoftwareCatalog.Local(source, LogProgress, PackageSourceLabels.LocalBundle, false, true);
+                var local = SoftwareCatalog.Local(source, Progress, PackageSourceLabels.LocalBundle, resolveUnknownVersion);
+                if (Directory.Exists(SoftwareSources.CacheFolder))
+                    foreach (string folder in Directory.GetDirectories(SoftwareSources.CacheFolder))
+                        local.AddRange(SoftwareCatalog.Local(folder, Progress, "Кэш менеджера", resolveUnknownVersion));
+                return local;
+            }
+            finally { LibraryCancellation.Current = null; }
+        }
+
+        private async Task RefreshPackages(bool resolveUnknownVersion=false)
+        {
+            if(serviceInstaller && apps.Length==0)
+            {
+                sourceLabel.Text=source??"Папка не выбрана";
+                activity.Text="Список программ пока пуст.";
+                if(resolveUnknownVersion)Log(activity.Text);
+                return;
+            }
+            if(busy||preview)return;
+            bool allowAny=true,scanSucceeded=false,cloudFailed=false;
+            checking=true;cancelled=false;Lock(true);
+            if(resolveUnknownVersion)transfer.BeginOperation("Проверяем программы и версии…",true,
+                serviceInstaller ? apps.Length+2 : apps.Length*2+1);
+            sourceLabel.Text=source??"Папка не выбрана";
+            try
+            {
+                offline.Clear();networkPackages.Clear();packages.Clear();checks.Clear();selection.Clear();UpdateRows();
+                var installed=await Task.Run(()=>PerformanceTrace.Measure("software.installed.worker",()=>apps.Select(app=>{var found=SoftwareDetection.Check(app.Id,allowAny);if(resolveUnknownVersion)transfer.CompleteStep();return found;}).ToArray()));
                 if(cancelled||IsDisposed)return;foreach(var check in installed)checks[check.Id]=check;
                 UpdateRows();
                 if(checks.Values.Any(c=>c.State==LibraryState.Unknown && c.Detail.Contains("доступ")))
                 {
                     Progress("Уточняем регистрацию с правами администратора");
-                    using(var elevated=await Task.Run(()=>LibrarySession.Start(()=>cancelled))){session=elevated;var snapshot=await Task.Run(()=>elevated.ExecuteSystem("software-query",allowAny?"allow-anydesk32":"x64-only","",Progress));if(snapshot.ExitCode!=0)throw new InvalidOperationException(snapshot.Message);if(cancelled||IsDisposed)return;foreach(var check in SoftwareDetection.ParseQuery(snapshot.Message))checks[check.Id]=check;session=null;}
+                    using(var elevated=await Task.Run(()=>LibrarySession.Start(()=>cancelled))){session=elevated;var snapshot=await Task.Run(()=>elevated.ExecuteSystem("software-query",serviceInstaller?"service-local":allowAny?"allow-anydesk32":"x64-only","",Progress));if(snapshot.ExitCode!=0)throw new InvalidOperationException(snapshot.Message);if(cancelled||IsDisposed)return;foreach(var check in SoftwareDetection.ParseQuery(snapshot.Message,serviceInstaller))checks[check.Id]=check;session=null;}
                 }
-                var local=await Task.Run(()=>PerformanceTrace.Measure("software.local-packages.worker",()=>{LibraryCancellation.Current=()=>cancelled; try {var list=SoftwareCatalog.Local(source,Progress,"Локальный _soft",resolveUnknownVersion);if(Directory.Exists(SoftwareSources.CacheFolder))foreach(string folder in Directory.GetDirectories(SoftwareSources.CacheFolder))list.AddRange(SoftwareCatalog.Local(folder,Progress,"Кэш менеджера",resolveUnknownVersion));return list;} finally {LibraryCancellation.Current=null;}}));
-                if(resolveUnknownVersion)transfer.CompleteStep();if(cancelled||IsDisposed)return;foreach(var app in SoftwareCatalog.Apps){var candidate=SoftwareSources.Best(local,app.Id);if(candidate!=null){offline[app.Id]=candidate;packages[app.Id]=candidate;}}
+                var local = await Task.Run(() => PerformanceTrace.Measure("software.local-packages.worker", () => ReadLocalPackages(resolveUnknownVersion)));
+                if(resolveUnknownVersion)transfer.CompleteStep();if(cancelled||IsDisposed)return;foreach(var app in apps){var candidate=SoftwareSources.Best(local,app.Id);if(candidate!=null){offline[app.Id]=candidate;packages[app.Id]=candidate;}}
                 UpdateRows();
-                var updates=resolveUnknownVersion ? await Task.WhenAll(SoftwareCatalog.Apps.Select(app=>Task.Run(()=>
+                var updates=resolveUnknownVersion && !serviceInstaller ? await Task.WhenAll(apps.Select(app=>Task.Run(()=>
                 {
                     LibraryCancellation.Current=()=>cancelled;
                     try{var found=PerformanceTrace.Measure("software.online."+app.Id,()=>latestSource(app.Id));if(found!=null)transfer.CompleteStep();return found;}catch(Exception ex){Progress(app.Name+": официальный источник недоступен. "+ex.Message);return null;}finally{LibraryCancellation.Current=null;}
                 }))) : new SoftwarePackage[0];
-                if(cancelled||IsDisposed)return;foreach(var candidate in updates.Where(p=>p!=null)){SoftwarePackage old;if(!packages.TryGetValue(candidate.Id,out old)||SoftwareCatalog.Compare(candidate.Version,old.Version)>=0)packages[candidate.Id]=candidate;}
+                if(resolveUnknownVersion&&serviceInstaller)
+                {
+                    try
+                    {
+                        Progress("Проверяем установщики на Яндекс Диске…");
+                        updates=await Task.Run(()=>ServiceSoftwareSource.Scan(LogProgress,()=>cancelled));
+                        transfer.CompleteStep();
+                        Log("Яндекс Диск: проверенных установщиков — "+updates.Length+" из "+apps.Length+".");
+                    }
+                    catch(OperationCanceledException){throw;}
+                    catch(Exception error)
+                    {
+                        if(cancelled)throw new OperationCanceledException();
+                        cloudFailed=true;
+                        Log("Яндекс Диск: "+error.Message);
+                    }
+                }
+                if(cancelled||IsDisposed)return;
+                foreach(var candidate in updates.Where(p=>p!=null))
+                {
+                    networkPackages[candidate.Id] = candidate;
+                    SoftwarePackage old;
+                    if(packages.TryGetValue(candidate.Id,out old) && serviceInstaller &&
+                        String.Equals(old.Sha256,candidate.Sha256,StringComparison.OrdinalIgnoreCase))
+                    {
+                        old.YandexFile=candidate.YandexFile;
+                    }
+                    else if(old==null||serviceInstaller&&candidate.Version=="0.0"||
+                        SoftwareCatalog.Compare(candidate.Version,old.Version)>=0)
+                        packages[candidate.Id]=candidate;
+                }
                 if(cancelled)throw new OperationCanceledException();
-                selection.Clear();foreach(var app in SoftwareCatalog.Apps){if(packages.ContainsKey(app.Id)&&(checks[app.Id].State==LibraryState.Missing || checks[app.Id].State==LibraryState.Installed && packages[app.Id].Version!="0.0" && SoftwareCatalog.Compare(packages[app.Id].Version,checks[app.Id].Version)>0))selection.Add(app.Id);}
-                scanSucceeded=true;Log(resolveUnknownVersion&&updates.Any(u=>u==null)?"Проверка завершена. Официальный источник в сети недоступен, предлагается установка проверенных локальных копий программ.":"Проверка завершена.");activity.Text="Выбери программы и проверь источник установщиков.";
+                selection.Clear();foreach(var app in apps){if(packages.ContainsKey(app.Id)&&(checks[app.Id].State==LibraryState.Missing || checks[app.Id].State==LibraryState.Installed && packages[app.Id].Version!="0.0" && SoftwareCatalog.Compare(packages[app.Id].Version,checks[app.Id].Version)>0))selection.Add(app.Id);}
+                scanSucceeded=!cloudFailed;
+                Log(cloudFailed?"Локальные пакеты проверены. Сетевая проверка не завершена.":resolveUnknownVersion&&updates.Any(u=>u==null)?"Проверка завершена. Официальный источник в сети недоступен, предлагается установка проверенных локальных копий программ.":"Проверка завершена.");
+                activity.Text="Выбери программы и проверь источник установщиков.";
             }
             catch(OperationCanceledException){if(!IsDisposed)Log("Проверка отменена");}catch(Exception ex){if(!IsDisposed)Log("Проверка не завершена: "+ex.Message);}
-            finally{transfer.FinishOperation(cancelled?"Проверка отменена":scanSucceeded?"Проверка списка завершена. Выбери действие.":"Проверка не завершена — прочитай журнал",success:resolveUnknownVersion&&scanSucceeded&&transfer.WorkFinished,failed:!scanSucceeded&&!cancelled,cancelled:cancelled);checking=false;if(!IsDisposed)Lock(false);}
+            finally{transfer.FinishOperation(cancelled?"Проверка отменена":scanSucceeded?"Проверка списка завершена. Выбери действие.":cloudFailed?"Локальная проверка завершена. Яндекс Диск недоступен.":"Проверка не завершена — прочитай журнал",success:resolveUnknownVersion&&scanSucceeded&&transfer.WorkFinished,failed:!scanSucceeded&&!cancelled,cancelled:cancelled);checking=false;if(!IsDisposed)Lock(false);}
         }
         private void UpdateRows()
         {
-            if(grid.Rows.Count==0)foreach(var app in SoftwareCatalog.Apps){int index=grid.Rows.Add(false,app.Name,"Не проверено","");grid.Rows[index].Tag=app.Id;grid.Rows[index].MinimumHeight=44;}
+            if(grid.Rows.Count==0)foreach(var app in apps){int index=grid.Rows.Add(false,app.Name,"Не проверено","");grid.Rows[index].Tag=app.Id;grid.Rows[index].MinimumHeight=44;}
             selectable.Clear();
             foreach(DataGridViewRow row in grid.Rows)
             {
                 string id=Convert.ToString(row.Tag);SoftwareCheck check;SoftwarePackage package;checks.TryGetValue(id,out check);packages.TryGetValue(id,out package);
-                row.Cells[2].Value=check==null?"Не проверено":check.State==LibraryState.Installed?"Установлена, "+(check.Detail.Contains("x86")?"x86":check.Detail.Contains("x64")?"x64":"разрядность уточняется")+"\r\nВерсия "+check.Version:check.State==LibraryState.Missing?"Не установлена":"Требуется проверка";
-                row.Cells[3].Value=package==null?"Пакет не найден\r\nВыбери _soft или проверь доступ к сайту":(package.Version=="0.0"?"Версия после получения":package.Version)+", разрядность "+package.Architecture+" / "+(package.Source=="Локальный _soft"?"Локальный источник - (папка: _soft)":package.Source);
+                row.Cells[2].Value=check==null?"Не проверено":check.State==LibraryState.Installed?"Установлена, "+(check.Detail.Contains("x86")?"x86":check.Detail.Contains("x64")?"x64":"разрядность уточняется")+"\r\nВерсия "+(String.IsNullOrEmpty(check.VersionLabel)?check.Version:check.VersionLabel):check.State==LibraryState.Missing?"Не установлена":"Требуется проверка";
+                SoftwarePackage local, network;
+                offline.TryGetValue(id, out local);
+                networkPackages.TryGetValue(id, out network);
+                row.Cells[3].Value = package == null ? "Пакет не найден\r\nВыбери _soft или проверь доступ к сайту" :
+                    FormatAvailability(package, local, network);
+                row.Cells[3].ToolTipText = (string)row.Cells[3].Value;
                 bool allowed=check!=null&&check.State==LibraryState.Installed||package!=null&&check!=null&&check.State==LibraryState.Missing&&(package.Architecture=="x64"||id=="anydesk");
                 if(allowed)selectable.Add(id);else selection.Remove(id);row.Cells[0].Value=selection.Contains(id);
                 row.Cells[0].ToolTipText=allowed?"Щёлкни, чтобы выбрать или снять отметку":"Сначала проверь установленную программу и пакет";
             }
             FitRows();UpdateActions();
         }
+
+        internal static string FormatAvailability(SoftwarePackage selected, SoftwarePackage local, SoftwarePackage network)
+        {
+            if (local == null)
+                return WithSource(selected, selected.Source);
+
+            string localSource = local.Source == "Кэш менеджера" ? local.Source : PackageSourceLabels.LocalBundle;
+            if (network == null)
+                return WithSource(local, localSource);
+
+            bool sameDigest = !String.IsNullOrEmpty(local.Sha256) &&
+                String.Equals(local.Sha256, network.Sha256, StringComparison.OrdinalIgnoreCase);
+            bool sameVersion = local.Architecture == network.Architecture &&
+                local.Version != "0.0" && network.Version != "0.0" &&
+                SoftwareCatalog.Compare(local.Version, network.Version) == 0;
+            if (sameDigest || sameVersion)
+                return WithSource(selected, PackageSourceLabels.Combine(localSource, network.Source));
+
+            string offlineDescription = WithSource(local, localSource);
+            string networkDescription = WithSource(network, network.Source);
+            return ReferenceEquals(selected, network)
+                ? networkDescription + "\r\n" + offlineDescription
+                : offlineDescription + "\r\n" + networkDescription;
+        }
+
+        private static string WithSource(SoftwarePackage package, string source)
+        {
+            string version = package.Version;
+            if (version == "0.0")
+                version = package.InstallerVersion == null ? "Версия после получения" :
+                    "Установщик " + package.InstallerVersion + " (версия программы после установки)";
+            return PackageSourceLabels.Combine(version + ", разрядность " + package.Architecture, source);
+        }
+
         private string[] ChosenInstalled(bool remoteOnly=false)
-        {return SoftwareCatalog.Apps.Where(a=>selection.Contains(a.Id)&&(!remoteOnly||a.Remote)&&checks.ContainsKey(a.Id)&&checks[a.Id].State==LibraryState.Installed).Select(a=>a.Id).ToArray();}
+        {return apps.Where(a=>selection.Contains(a.Id)&&(!remoteOnly||a.Remote)&&checks.ContainsKey(a.Id)&&checks[a.Id].State==LibraryState.Installed).Select(a=>a.Id).ToArray();}
         private string[] ChosenInstallable()
-        {return SoftwareCatalog.Apps.Where(a=>selection.Contains(a.Id)&&checks.ContainsKey(a.Id)&&packages.ContainsKey(a.Id)&&SoftwareMaintenance.CanInstall(checks[a.Id],packages[a.Id])).Select(a=>a.Id).ToArray();}
+        {return apps.Where(a=>selection.Contains(a.Id)&&checks.ContainsKey(a.Id)&&packages.ContainsKey(a.Id)&&SoftwareMaintenance.CanInstall(checks[a.Id],packages[a.Id])).Select(a=>a.Id).ToArray();}
         private void UpdateActions()
         {
             if(install==null)return;
-            bool remoteSelected=SoftwareCatalog.Apps.Any(app=>app.Remote&&selection.Contains(app.Id));
-            remote.Enabled=!busy&&remoteSelected;
+            bool remoteSelected=apps.Any(app=>app.Remote&&selection.Contains(app.Id));
+            remote.Enabled=!serviceInstaller&&!busy&&remoteSelected;
             if(!remoteSelected)remote.Checked=false;
-            install.Enabled=!busy&&ChosenInstallable().Length>0;remove.Enabled=!busy&&ChosenInstalled().Length>0;access.Enabled=!busy&&ChosenInstalled(true).Length>0;
+            install.Enabled=!busy&&ChosenInstallable().Length>0;remove.Enabled=!serviceInstaller&&!busy&&ChosenInstalled().Length>0;access.Enabled=!serviceInstaller&&!busy&&ChosenInstalled(true).Length>0;
         }
         private async Task ConfigureSelected()
         {
+            if(serviceInstaller)return;
             if(busy||preview)return;string[] ids=ChosenInstalled(true);if(ids.Length==0)return;var secrets=new Dictionary<string,string>();
             foreach(string id in ids)using(var dialog=new SoftwareRemoteDialog(Colors,Icon,id)){if(await ModuleNavigation.ShowOwnedAsync(this, dialog)!=DialogResult.OK)return;secrets[id]=dialog.Password;}
             cancelled=false;Lock(true);int completed=0;transfer.SetWork(ids.Length);
             try
             {
-                using (await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingMessage), () => cancelled))
+                using (await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingFor(WindowsOperationQueue.Resource.RemoteAccess)),
+                    () => cancelled, WindowsOperationQueue.Resource.RemoteAccess, "настройка удалённого доступа"))
                 using(var active=await Task.Run(()=>LibrarySession.Start(()=>cancelled)))
                 {
                     session=active;foreach(string id in ids){if(cancelled)throw new OperationCanceledException();var request=new SoftwareInstallRequest {Id=id,Version=checks[id].Version,Sha256="",AllowAnyDesk32=true,ConfigureRemote=true,Password=secrets[id]};var result=await Task.Run(()=>active.ExecuteSystem("software-access",request.Serialize(),"",Progress));Log(SoftwareCatalog.Find(id).Name+": "+result.Message);if(result.ExitCode!=0){transfer.FinishOperation(result.Message,failed:true);break;}completed++;transfer.CompleteStep();}
@@ -286,7 +472,9 @@ namespace ServiceTool
             string text="Установить или обновить выбранные программы?";
             var remoteUpdates=ids.Where(id=>SoftwareCatalog.Find(id).Remote&&checks.ContainsKey(id)&&checks[id].State==LibraryState.Installed).Select(id=>SoftwareCatalog.Find(id).Name).ToArray();
             if(remoteUpdates.Length>0)text+="\r\n\r\nОбновление "+String.Join(" / ",remoteUpdates)+" может прервать текущий удалённый сеанс.";
-            if(remote.Checked&&ids.Any(id=>SoftwareCatalog.Find(id).Remote))text+="\r\n\r\nДля выбранных AnyDesk и RuDesktop будет настроен постоянный пароль.";
+            if(!serviceInstaller&&remote.Checked&&ids.Any(id=>SoftwareCatalog.Find(id).Remote))text+="\r\n\r\nДля выбранных AnyDesk и RuDesktop будет настроен постоянный пароль.";
+            if(serviceInstaller && ids.Any(id=>id!="telegram"))
+                text+="\r\n\r\nУстановщики Bandicam, StartAllBack и WinRAR могут быть без подписи издателя. Подтверди, что доверяешь выбранным пакетам.";
             return text;
         }
         private async Task Install()
@@ -294,10 +482,11 @@ namespace ServiceTool
             if(busy||preview)return;var ids=ChosenInstallable();if(ids.Length==0){activity.Text="Отметь программы для установки.";return;}
             if(String.IsNullOrWhiteSpace(source)&&ids.Any(id=>!Path.IsPathRooted(packages[id].File)||!File.Exists(packages[id].File))&&!ChooseSource())return;
             var secrets=new Dictionary<string,string>();
-            if(remote.Checked)foreach(string id in ids.Where(id=>SoftwareCatalog.Find(id).Remote))using(var dialog=new SoftwareRemoteDialog(Colors,Icon,id)) {if(await ModuleNavigation.ShowOwnedAsync(this, dialog)!=DialogResult.OK)return;secrets[id]=dialog.Password;}
+            if(!serviceInstaller&&remote.Checked)foreach(string id in ids.Where(id=>SoftwareCatalog.Find(id).Remote))using(var dialog=new SoftwareRemoteDialog(Colors,Icon,id)) {if(await ModuleNavigation.ShowOwnedAsync(this, dialog)!=DialogResult.OK)return;secrets[id]=dialog.Password;}
             if(BrandMessageBox.Show(this,InstallConfirmation(ids),Text,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
             cancelled=false;Lock(true);bool reboot=false;
             transfer.SetWork(ids.Length*2);var ready=new List<SoftwarePackage>();string preparationError=null;
+            int installationFailures=0;
             try
             {
                 foreach(string id in ids)
@@ -309,10 +498,22 @@ namespace ServiceTool
                     if((!Path.IsPathRooted(package.File)||!File.Exists(package.File))&&offline.TryGetValue(id,out cached)&&SoftwareCatalog.Compare(cached.Version,package.Version)==0&&(String.IsNullOrEmpty(package.Sha256)||String.Equals(cached.Sha256,package.Sha256,StringComparison.OrdinalIgnoreCase)))package=cached;
                     if(!Path.IsPathRooted(package.File)||!File.Exists(package.File))
                     {
-                        try{package=await Task.Run(()=>SoftwarePackageStorage.Download(package,source,LogProgress,()=>cancelled,p=>{p.Stage+=" · файл "+(Array.IndexOf(ids,id)+1)+" из "+ids.Length;transfer.Report(p);}));packages[id]=package;offline[id]=package;}
+                        try
+                        {
+                            Action<TransferProgress> report=p=>
+                            {
+                                if(IsDisposed||cancelled)return;
+                                p.Stage+=" · файл "+(Array.IndexOf(ids,id)+1)+" из "+ids.Length;
+                                transfer.Report(p);
+                            };
+                            package=await DownloadPackageAsync(package,report);
+                            if(cancelled||IsDisposed)throw new OperationCanceledException();
+                            packages[id]=package;offline[id]=package;
+                        }
                         catch(OperationCanceledException){throw;}
                         catch(Exception ex)
                         {
+                            if(cancelled||IsDisposed)throw new OperationCanceledException();
                             Log(SoftwareCatalog.Find(id).Name+": загрузка не удалась. "+ex.Message);
                             if(preparationError==null)preparationError=ex.Message;
                             transfer.CompleteStep();transfer.CompleteStep();continue;
@@ -327,6 +528,21 @@ namespace ServiceTool
                     ready.Add(package);transfer.CompleteStep();
                 }
                 if(cancelled)throw new OperationCanceledException();
+                bool stopAnyDesk=false;
+                var anyDeskUpdate=ready.FirstOrDefault(package=>package.Id=="anydesk" && checks[package.Id].State==LibraryState.Installed);
+                if(anyDeskUpdate!=null)
+                {
+                    stopAnyDesk=BrandMessageBox.Show(this,
+                        "Для обновления нужно закрыть AnyDesk и временно остановить его службу. Текущий удалённый сеанс прервётся. Продолжить с локальной консоли?",
+                        "Обновление AnyDesk",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes;
+                    if(!stopAnyDesk)
+                    {
+                        ready.Remove(anyDeskUpdate);
+                        preparationError="Обновление AnyDesk пропущено.";
+                        Log(preparationError);
+                        transfer.CompleteStep();
+                    }
+                }
                 if(ready.Count==0)
                 {
                     if(preparationError!=null)
@@ -334,25 +550,124 @@ namespace ServiceTool
                     return;
                 }
                 using (await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingMessage), () => cancelled))
-                using(var active=await Task.Run(()=>LibrarySession.Start(()=>cancelled)))
+                using(var active=ready.All(package=>package.Id=="telegram") ? null :
+                    await Task.Run(()=>LibrarySession.Start(()=>cancelled)))
                 {
                     session=active;
                     foreach(var package in ready)
                     {
                         if(cancelled){break;}string id=package.Id;
-                        var request=new SoftwareInstallRequest {Id=id,Version=package.Version,Sha256=package.Sha256,AllowAnyDesk32=true,ConfigureRemote=secrets.ContainsKey(id),Password=secrets.ContainsKey(id)?secrets[id]:""};
+                        var request=new SoftwareInstallRequest {Id=id,Version=package.Version,Sha256=package.Sha256,AllowAnyDesk32=true,
+                            StopAnyDesk=id=="anydesk"&&stopAnyDesk,ConfigureRemote=secrets.ContainsKey(id),Password=secrets.ContainsKey(id)?secrets[id]:""};
                         transfer.Report(new TransferProgress{Stage="Устанавливаем "+SoftwareCatalog.Find(id).Name+"…",File=Path.GetFileName(package.File)});
-                        var result=await Task.Run(()=>active.ExecuteSystem("software-install",request.Serialize(),package.File,Progress));
-                        if(LibraryPlan.Success(result.ExitCode)&&result.State==LibraryState.Installed)transfer.CompleteStep();else transfer.FinishOperation(result.Message,failed:true);Log(SoftwareCatalog.Find(id).Name+": "+result.Message);bool allow=true;checks[id]=await Task.Run(()=>SoftwareDetection.Check(id,allow));UpdateRows();
-                        if(result.Reboot){reboot=true;break;}if(!LibraryPlan.Success(result.ExitCode)||result.State!=LibraryState.Installed){break;}
+                        var result=await Task.Run(()=>id=="telegram" ? InstallForCurrentUser(request,package) :
+                            active.ExecuteSystem("software-install",request.Serialize(),package.File,Progress));
+                        transfer.CompleteStep();
+                        Log(SoftwareCatalog.Find(id).Name+": "+result.Message);
+                        if(!String.IsNullOrEmpty(result.LogPath))Log("Журнал установщика: "+result.LogPath);
+                        checks[id]=await Task.Run(()=>SoftwareDetection.Check(id,true));UpdateRows();
+                        if(result.Reboot){reboot=true;break;}
+                        if(!LibraryPlan.Success(result.ExitCode)||result.State!=LibraryState.Installed)installationFailures++;
+                        else if(serviceInstaller && (id=="bandicam" || id=="telegram"))
+                        {
+                            if(!await PublishServiceDesktopItems(checks[id],package)) installationFailures++;
+                        }
                     }
                 }
-                if(preparationError!=null&&!transfer.Snapshot.Failed&&!cancelled)
-                    transfer.FinishOperation("Часть программ пропущена. Подробности в журнале.",failed:true);
+                if(!cancelled&&(preparationError!=null||installationFailures!=0||reboot))
+                    transfer.FinishOperation(reboot?"Нужна перезагрузка. Подробности в журнале.":"Часть программ пропущена или не установилась. Подробности в журнале.",failed:true);
             }
-            catch(OperationCanceledException){transfer.Stage("Операция отменена",cancelled:true);Log("Отменено. Проверь программы перед повтором");}catch(Exception ex){transfer.Stage("Очередь остановлена: "+ex.Message,failed:true);Log("Очередь остановлена: "+ex.Message);}
-            finally{session=null;if(!cancelled&&transfer.WorkFinished&&!transfer.Snapshot.Failed)transfer.FinishOperation("Установка выбранных программ завершена.",success:true);var state=transfer.Snapshot;if(state.Active&&!state.Complete&&!state.Failed)transfer.FinishOperation(cancelled?"Операция отменена.":"Обработка выбранных программ завершена. Подробности в журнале.",cancelled:cancelled);Lock(false);secrets.Clear();}
-            if(reboot&&!closeAfter)await RestartOffer.Show(this);
+            catch(OperationCanceledException)
+            {
+                if(!IsDisposed){transfer.Stage("Операция отменена",cancelled:true);Log("Отменено. Проверь программы перед повтором");}
+            }
+            catch(Exception ex)
+            {
+                if(!IsDisposed){transfer.Stage("Очередь остановлена: "+ex.Message,failed:true);Log("Очередь остановлена: "+ex.Message);}
+            }
+            finally
+            {
+                session=null;
+                secrets.Clear();
+                if(!IsDisposed)
+                {
+                    if(!cancelled&&transfer.WorkFinished&&!transfer.Snapshot.Failed)
+                        transfer.FinishOperation("Установка выбранных программ завершена.",success:true);
+                    var state=transfer.Snapshot;
+                    if(state.Active&&!state.Complete&&!state.Failed)
+                        transfer.FinishOperation(cancelled?"Операция отменена.":"Обработка выбранных программ завершена. Подробности в журнале.",cancelled:cancelled);
+                    Lock(false);
+                }
+            }
+            if(reboot&&!closeAfter&&!IsDisposed)await RestartOffer.Show(this);
+        }
+        internal async Task<SoftwarePackage> DownloadPackageAsync(SoftwarePackage package, Action<TransferProgress> report)
+        {
+            using(var download=new CancellationTokenSource())
+            using(var pause=new DownloadPause(transfer,download.Token))
+            {
+                bool backWasEnabled=back.Enabled;
+                downloadCancellation=download;
+                back.Enabled=true;
+                try
+                {
+                    return await Task.Run(()=>serviceInstaller
+                        ? ServiceSoftwareSource.Download(package,source,LogProgress,()=>cancelled,report,download.Token)
+                        : SoftwarePackageStorage.Download(package,source,LogProgress,()=>cancelled,report,download.Token));
+                }
+                finally
+                {
+                    downloadCancellation=null;
+                    if(!IsDisposed)back.Enabled=backWasEnabled;
+                }
+            }
+        }
+
+        private LibraryInstallResult InstallForCurrentUser(SoftwareInstallRequest request, SoftwarePackage package)
+        {
+            LibraryCancellation.Current=()=>cancelled;
+            try { return SoftwareInstaller.Install(request.Serialize(),package.File,Progress); }
+            finally { LibraryCancellation.Current=null; }
+        }
+
+        private async Task<bool> PublishServiceDesktopItems(SoftwareCheck check, SoftwarePackage package)
+        {
+            string desktop=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            string app=SoftwareCatalog.Find(package.Id).Name;
+            bool complete=true;
+            try
+            {
+                if(CreateServiceShortcut(check,desktop)) Log("Ярлык "+app+" создан на рабочем столе.");
+            }
+            catch(Exception error)
+            {
+                complete=false;
+                Log(app+" установлен. Не удалось создать ярлык: "+error.GetBaseException().Message);
+            }
+            if(package.Id=="telegram")
+            {
+                try
+                {
+                    string name=await Task.Run(()=>ServiceSoftwareArchive.CopyDesktopFile(package,desktop));
+                    Log("На рабочем столе сохранён файл «"+name+"».");
+                }
+                catch(Exception error)
+                {
+                    complete=false;
+                    Log("Telegram установлен. Не удалось скопировать файл на рабочий стол: "+error.GetBaseException().Message);
+                }
+            }
+            return complete;
+        }
+
+        internal static bool CreateServiceShortcut(SoftwareCheck check,string desktop)
+        {
+            if(check==null || (check.Id!="bandicam" && check.Id!="telegram") || check.State!=LibraryState.Installed)return false;
+            var app=SoftwareCatalog.Find(check.Id);
+            if(!String.Equals(Path.GetFileName(check.Executable),app.Exe,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Проверка "+app.Name+" вернула неожиданный исполняемый файл.");
+            ToolsDeployment.ProgramShortcutAt(app.Name,check.Executable,desktop);
+            return true;
         }
         private void OpenDefaultApps()
         {
@@ -362,7 +677,7 @@ namespace ServiceTool
         }
         private void FillPreview()
         {
-            foreach(var app in SoftwareCatalog.Apps){checks[app.Id]=new SoftwareCheck {Id=app.Id,Version=app.Id=="chrome"?"156.0.8078.48":app.Id=="notepad"?"8.9.8.1":"26.04",State=app.Id=="notepad"?LibraryState.Installed:LibraryState.Missing,Detail=app.Id=="notepad"?"Установлена, x64":"Не установлено"};packages[app.Id]=new SoftwarePackage {Id=app.Id,Version=app.Id=="chrome"?"156.0.8078.48":app.Id=="notepad"?"8.9.8.1":app.Id=="7zip"?"26.04":app.Id=="rudesktop"?"3.0.1563":"9.8",Architecture=app.Id=="anydesk"?"x86":"x64",Source=app.Id=="notepad"?"Официальный релиз на GitHub":"Локальный _soft"};}
+            foreach(var app in apps){checks[app.Id]=new SoftwareCheck {Id=app.Id,Version=app.Id=="chrome"?"156.0.8078.48":app.Id=="notepad"?"8.9.8.1":"26.04",State=app.Id=="notepad"?LibraryState.Installed:LibraryState.Missing,Detail=app.Id=="notepad"?"Установлена, x64":"Не установлено"};packages[app.Id]=new SoftwarePackage {Id=app.Id,Version=app.Id=="chrome"?"156.0.8078.48":app.Id=="notepad"?"8.9.8.1":app.Id=="7zip"?"26.04":app.Id=="rudesktop"?"3.0.1563":"9.8",Architecture=app.Id=="anydesk"?"x86":"x64",Source=app.Id=="notepad"?"Официальный релиз на GitHub":PackageSourceLabels.LocalBundle};}
             UpdateRows();Log("Проверка завершена. Для отсутствующих программ доступны установщики");
         }
     }

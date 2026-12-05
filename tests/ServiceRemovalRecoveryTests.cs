@@ -37,6 +37,17 @@ namespace ServiceTool
                 Check(ServiceRemovalRecovery.Removed(Snapshot(custom,unrelated),exe,second.Name),"Target deletion succeeds with sibling preserved");
                 Check(!ServiceRemovalRecovery.Removed(Snapshot(custom),exe,null),"Ordinary uninstall must remove all matching registrations");
                 Check(ServiceRemovalRecovery.Removed(Snapshot(unrelated),exe,null),"Unrelated service is preserved");
+                foreach(string file in new[]{"DKLinkMark.exe","Bars.PaymentProcessing.Service.exe","OtherVendorService.exe"})
+                {
+                    string selected=System.IO.Path.Combine(@"C:\Bars folder",file);
+                    var renamed=Entry("Manually installed "+file,"\""+selected+"\" --run");
+                    var foreign=Entry(file, System.IO.Path.Combine(@"C:\Other",file));
+                    Check(ServiceRemovalRecovery.Resolve(Snapshot(foreign,renamed),selected,new[]{renamed.Name},null)==renamed,
+                        "A manual registration is recovered regardless of the executable profile");
+                    ServiceManagement.VerifyRemovalExecutable(renamed.BinaryPath,selected);
+                    Refuses(()=>ServiceManagement.VerifyRemovalExecutable(foreign.BinaryPath,selected),
+                        "A different executable must never be removed");
+                }
                 ServiceManagement.VerifyRemovalExecutable(custom.BinaryPath,exe);
                 checks++;
                 Refuses(()=>ServiceManagement.VerifyRemovalExecutable(unrelated.BinaryPath,exe),"Retargeted registration is refused before SCM mutation");

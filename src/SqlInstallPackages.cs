@@ -4,6 +4,9 @@ using System.Diagnostics;
 using System.IO;
 
 using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
@@ -23,7 +26,10 @@ namespace ServiceTool
         {
             if (String.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative))
                 throw new InvalidDataException("Укажи относительный путь к установщику.");
-            string path = YandexBundleSource.LocalPath(folder, "/" + relative.Replace('\\', '/'));
+            string path;
+            try { path = YandexBundleSource.LocalPath(folder, "/" + relative.Replace('\\', '/')); }
+            catch (PathTooLongException error) { throw new IOException("Слишком длинный путь к файлу набора SQL «" + relative +
+                "» в папке «" + folder + "».", error); }
             string extension = Path.GetExtension(path);
             if (!extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) &&
                 !extension.Equals(".iso", StringComparison.OrdinalIgnoreCase) && !IsArchive(path))
@@ -33,13 +39,25 @@ namespace ServiceTool
 
         internal static ILookup<string,string> ExpectedFiles()
         {
-            return BundleCloudSource.Baseline().Where(item=>BundleSqlFolders.Name(item)!=null&&IsInstallerFile(item.Path))
-                .ToLookup(item=>BundleSqlFolders.Name(item),item=>String.Join("/",item.Path.Split('/').Skip(4)),StringComparer.OrdinalIgnoreCase);
+            var local = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "Microsoft® SQL Server® 2019", new[] { "SQLEXPRESS_x64_RUS.exe", "SQLServer2019-x64-RUS.iso", "SQLServer2019_Update-KB5063757-x64.exe" } },
+                { "Microsoft® SQL Server® 2022", new[] { "SQLServer2022-x64-RUS.iso", "SQLServer2022-KB5125472-x64.exe" } },
+                { "Microsoft® SQL Server® 2025", new[] { "SQLServer2025-x64-RUS.iso", "sqlserver2025-kb5129223-x64.exe" } },
+                { "SQL Server Management Studio", new[] { "SSMS 22.zip" } }
+            };
+            return BundleCloudSource.Baseline()
+                .Select(item => new { Folder = BundleSqlFolders.Name(item), File = Path.GetFileName(item.Path) })
+                .Where(item => item.Folder != null && !local.ContainsKey(item.Folder) && IsInstallerFile(item.File))
+                .Concat(local.SelectMany(group => group.Value.Select(file => new { Folder = group.Key, File = file })))
+                .ToLookup(item => item.Folder, item => item.File, StringComparer.OrdinalIgnoreCase);
         }
 
         internal static SqlInstallStep[] Read(string folder, ILookup<string,string> catalog=null)
         {
-            string manifest = YandexBundleSource.LocalPath(folder, "/" + ManifestName);
+            folder = Path.GetFullPath(folder);
+            string prefix = folder.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string manifest = WindowsFilePath.ForIo(YandexBundleSource.LocalPath(folder, "/" + ManifestName));
             if (File.Exists(manifest))
             {
                 if (new FileInfo(manifest).Length > 65536) throw new InvalidDataException("Манифест набора слишком большой.");
@@ -54,12 +72,33 @@ namespace ServiceTool
                 }
                 return steps;
             }
-            var expected = (catalog??ExpectedFiles())[Path.GetFileName(folder)];
-            return Discover(folder).Select(path => path.Substring(folder.Length + 1).Replace(Path.DirectorySeparatorChar, '/'))
-                .Concat(expected).Distinct(StringComparer.OrdinalIgnoreCase)
+            var expected = (catalog??ExpectedFiles())[Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar))];
+            var available = Discover(folder).Select(path => path.Substring(prefix.Length).Replace(Path.DirectorySeparatorChar, '/')).ToArray();
+            var present = new HashSet<string>(available.Select(InstallerName), StringComparer.OrdinalIgnoreCase);
+            foreach (string launcher in available.Where(path => Path.GetFileName(path).StartsWith("vs_SSMS", StringComparison.OrdinalIgnoreCase)))
+                foreach (string directory in launcher.Split('/').Take(launcher.Count(ch => ch == '/')))
+                    if (IsStudioArchive(directory + ".zip")) present.Add(InstallerName(directory + ".zip"));
+            return available.Concat(expected.Where(path => !present.Contains(InstallerName(path))))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Select(relative => new SqlInstallStep { file = relative, label = Path.GetFileName(relative) })
                 .OrderBy(step => Path.GetFileName(step.file).IndexOf("-KB", StringComparison.OrdinalIgnoreCase) >= 0)
                 .ThenBy(step => step.file, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        }
+
+        private static bool IsStudioArchive(string file)
+        {
+            return IsArchive(file) && (file.StartsWith("SSMS_", StringComparison.OrdinalIgnoreCase) ||
+                file.StartsWith("SSMS ", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string InstallerName(string path)
+        {
+            string file = Path.GetFileName(path);
+            if (IsStudioArchive(file)) return file.Replace('_', ' ');
+            // A present update replaces the missing-file hint for the same SQL Server year.
+            var update = Regex.Match(file, @"^SQLServer(?<year>[0-9]{4}).*-KB[0-9]+-x64\.exe$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            return update.Success ? "SQLServer" + update.Groups["year"].Value + "-KB-x64.exe" : file;
         }
 
         static bool IsInstallerFile(string path)
@@ -68,20 +107,21 @@ namespace ServiceTool
             return (name.StartsWith("SQLServer", StringComparison.OrdinalIgnoreCase) &&
                 (name.EndsWith(".iso", StringComparison.OrdinalIgnoreCase) || name.IndexOf("-KB", StringComparison.OrdinalIgnoreCase) >= 0 && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))) ||
                 name.Equals("SQLEXPRESS_x64_RUS.exe", StringComparison.OrdinalIgnoreCase) ||
-                name.StartsWith("SSMS_", StringComparison.OrdinalIgnoreCase) && IsArchive(name) ||
+                IsStudioArchive(name) ||
                 (name.StartsWith("SSMS-Setup", StringComparison.OrdinalIgnoreCase) || name.StartsWith("vs_SSMS", StringComparison.OrdinalIgnoreCase)) && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
         }
 
         static IEnumerable<string> Discover(string folder)
         {
-            foreach (var file in Directory.GetFiles(folder))
-                if (IsInstallerFile(file) && (File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
+            foreach (var file in WindowsFilePath.Files(folder))
+                if (IsInstallerFile(file) && !WindowsFilePath.IsReparsePoint(file))
                     yield return file;
             // An offline Visual Studio layout contains payload files, while its launcher is at the root.
-            if (File.Exists(Path.Combine(folder, "Layout.json")) && File.Exists(Path.Combine(folder, "Catalog.json")))
+            if (File.Exists(WindowsFilePath.ForIo(Path.Combine(folder, "Layout.json"))) &&
+                File.Exists(WindowsFilePath.ForIo(Path.Combine(folder, "Catalog.json"))))
                 yield break;
-            foreach (var child in Directory.GetDirectories(folder))
-                if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0)
+            foreach (var child in WindowsFilePath.Directories(folder))
+                if (!WindowsFilePath.IsReparsePoint(child))
                     foreach (var file in Discover(child)) yield return file;
         }
 
@@ -90,6 +130,9 @@ namespace ServiceTool
             foreach (var step in steps) Resolve(folder, step.file);
             string target = YandexBundleSource.LocalPath(folder, "/" + ManifestName);
             string temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            bool extended = WindowsFilePath.ForIo(temporary) != temporary;
+            temporary = WindowsFilePath.ForIo(temporary, extended);
+            target = WindowsFilePath.ForIo(target, extended);
             try
             {
                 File.WriteAllText(temporary, new JavaScriptSerializer().Serialize(new { steps }));
@@ -144,12 +187,29 @@ namespace ServiceTool
             return String.Equals(Path.GetExtension(path), ".zip", StringComparison.OrdinalIgnoreCase);
         }
 
-        internal static int Run(string path)
+        internal sealed class LaunchResult
         {
+            internal string MountedImage, StagingDirectory;
+        }
+
+        internal static LaunchResult Run(string path, CancellationToken token)
+        {
+            string original = path;
             bool mounted = false;
-            string image = Path.GetExtension(path).Equals(".iso", StringComparison.OrdinalIgnoreCase) ? path : null;
+            bool launched = false;
+            string stage = null;
+            string image = null;
             try
             {
+                if (RequiresShortPath(path))
+                {
+                    stage = Path.Combine(Path.GetTempPath(), "BarsSql-" + Guid.NewGuid().ToString("N").Substring(0, 10));
+                    ToolsDeployment.SafePath(stage);
+                    Directory.CreateDirectory(stage);
+                    path = StageMedia(original, stage, token);
+                }
+                token.ThrowIfCancellationRequested();
+                if (Path.GetExtension(path).Equals(".iso", StringComparison.OrdinalIgnoreCase)) image = path;
                 if (image != null)
                 {
                     string mountedByManager = DiskImage(image, "$image=Get-DiskImage -ImagePath $env:BARS_SQL_IMAGE;if(!$image.Attached){Mount-DiskImage -ImagePath $env:BARS_SQL_IMAGE | Out-Null;'mounted'}");
@@ -162,19 +222,125 @@ namespace ServiceTool
                 {
                     SoftwareTrust.Signature(path, "Microsoft Corporation");
                     string arguments=Path.GetFileName(path).StartsWith("vs_SSMS",StringComparison.OrdinalIgnoreCase)
-                        ? (File.Exists(Path.Combine(Path.GetDirectoryName(path),"Layout.json"))?"--wait --noWeb":"--wait") : "";
-                    using (var process = Process.Start(new ProcessStartInfo(path,arguments)
-                    { WorkingDirectory = Path.GetDirectoryName(path), UseShellExecute = true, Verb = "runas" }))
-                    {
-                        if (process == null) throw new IOException("Мастер установки не запущен.");
-                        process.WaitForExit();
-                        return process.ExitCode;
-                    }
+                        ? (File.Exists(Path.Combine(Path.GetDirectoryName(path),"Layout.json"))?"--noWeb":"") : "";
+                    token.ThrowIfCancellationRequested();
+                    LaunchInstaller(path, arguments, Process.Start);
+                    launched = true;
+                    return new LaunchResult { MountedImage = image, StagingDirectory = stage };
                 }
+            }
+            catch (Exception error)
+            {
+                if (error is OperationCanceledException) throw;
+                throw new IOException("Не удалось запустить мастер SQL из «" + original + "». " + error.Message, error);
             }
             finally
             {
-                if (mounted) DiskImage(image, "Dismount-DiskImage -ImagePath $env:BARS_SQL_IMAGE | Out-Null");
+                if (!launched)
+                {
+                    try { if (mounted) DiskImage(image, "Dismount-DiskImage -ImagePath $env:BARS_SQL_IMAGE | Out-Null"); }
+                    catch (IOException cleanup) { Trace.WriteLine("Не удалось отключить образ SQL. " + cleanup.Message); }
+                    if (stage != null) PackageZipExtraction.CleanupFolder(stage, "Не удалось удалить временный набор SQL: ", null);
+                }
+            }
+        }
+
+        internal static void LaunchInstaller(string path, string arguments, Func<ProcessStartInfo, Process> start)
+        {
+            var info = new ProcessStartInfo(path, arguments)
+            { WorkingDirectory = Path.GetDirectoryName(path), UseShellExecute = true, Verb = "runas" };
+            using (var process = start(info))
+                if (process == null) throw new IOException("Мастер установки не запущен.");
+        }
+
+        internal static bool RequiresShortPath(string path)
+        {
+            // Reserve room for paths constructed by SQL Setup and Visual Studio bootstrapper.
+            return path.Length > 180;
+        }
+
+        internal static string StageMedia(string source, string destination, CancellationToken token)
+        {
+            string target = Path.Combine(destination, Path.GetFileName(source));
+            if (Path.GetExtension(source).Equals(".iso", StringComparison.OrdinalIgnoreCase))
+                CopyMedia(source, target, token);
+            else
+                CopyLayout(Path.GetDirectoryName(source), destination, token);
+            return target;
+        }
+
+        private static void CopyLayout(string source, string destination, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            ToolsDeployment.SafePath(source);
+            Directory.CreateDirectory(WindowsFilePath.ForIo(destination));
+            foreach (string file in WindowsFilePath.Files(source))
+                CopyMedia(file, Path.Combine(destination, Path.GetFileName(file)), token);
+            foreach (string child in WindowsFilePath.Directories(source))
+                CopyLayout(child, Path.Combine(destination, Path.GetFileName(child)), token);
+        }
+
+        private static void CopyMedia(string source, string target, CancellationToken token)
+        {
+            ToolsDeployment.SafePath(source);
+            using (var input = File.OpenRead(WindowsFilePath.ForIo(source)))
+            using (var output = new FileStream(WindowsFilePath.ForIo(target), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                var buffer = new byte[128 * 1024];
+                int count;
+                while ((count = input.Read(buffer, 0, buffer.Length)) != 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                    output.Write(buffer, 0, count);
+                }
+            }
+        }
+
+        internal static bool ShowsKeys(string folder, string installer)
+        {
+            string package = Path.GetFileName(folder);
+            string file = Path.GetFileName(installer);
+            return !((package.IndexOf("2019", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                package.IndexOf("Express", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                file.StartsWith("SQLEXPRESS", StringComparison.OrdinalIgnoreCase) &&
+                package.IndexOf("2019", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                file.StartsWith("vs_SSMS", StringComparison.OrdinalIgnoreCase) ||
+                file.StartsWith("SSMS", StringComparison.OrdinalIgnoreCase) ||
+                file.IndexOf("-KB", StringComparison.OrdinalIgnoreCase) >= 0));
+        }
+
+        internal static string KeyFile(string folder, string installer)
+        {
+            if (!ShowsKeys(folder, installer)) return null;
+            foreach (string root in new[] { Path.GetDirectoryName(installer), folder }.Distinct(StringComparer.OrdinalIgnoreCase))
+                foreach (string name in new[] { "ket.txt", "key.txt", "Ключи установки.txt" })
+                {
+                    string path = YandexBundleSource.LocalPath(root, "/" + name);
+                    if (File.Exists(WindowsFilePath.ForIo(path))) return path;
+                }
+            return null;
+        }
+
+        internal static string ReadKeys(string path)
+        {
+            using (var stream = File.OpenRead(WindowsFilePath.ForIo(path)))
+            {
+                if (stream.Length > 64 * 1024) throw new InvalidDataException("Файл ключей больше 64 КБ.");
+                byte[] bytes = new byte[checked((int)stream.Length)];
+                int offset = 0;
+                while (offset < bytes.Length)
+                {
+                    int read = stream.Read(bytes, offset, bytes.Length - offset);
+                    if (read == 0) break;
+                    offset += read;
+                }
+                try
+                {
+                    using (var data = new MemoryStream(bytes, 0, offset))
+                    using (var reader = new StreamReader(data, new UTF8Encoding(false, true), true))
+                        return reader.ReadToEnd();
+                }
+                catch (DecoderFallbackException) { return Encoding.GetEncoding(1251).GetString(bytes, 0, offset); }
             }
         }
     }

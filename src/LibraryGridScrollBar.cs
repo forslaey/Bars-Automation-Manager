@@ -113,7 +113,7 @@ namespace ServiceTool
         }
         private void SetPosition(List<int> rows,int position)
         {
-            if(rows.Count==0||grid.Columns.GetColumnCount(DataGridViewElementStates.Visible)==0)return;
+            if(grid.ClientSize.Height <= (grid.ColumnHeadersVisible ? grid.ColumnHeadersHeight : 0) || rows.Count==0||grid.Columns.GetColumnCount(DataGridViewElementStates.Visible)==0)return;
             int index=rows[Math.Max(0,Math.Min(MaximumPosition(rows),position))];
             if(index!=grid.FirstDisplayedScrollingRowIndex)grid.FirstDisplayedScrollingRowIndex=index;
         }

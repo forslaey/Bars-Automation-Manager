@@ -1,11 +1,16 @@
-param(
+﻿param(
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
     [string]$Cargo = 'cargo.exe',
     [string]$ResourceCompiler = 'rsrc.exe',
     [switch]$Sign,
     [string]$CertificateThumbprint,
     [string]$TimestampServer = 'http://timestamp.digicert.com',
-    [switch]$EmbedWorkstationSettings
+    [switch]$EmbedWorkstationSettings,
+    [string]$WorkstationTemplate,
+    [string]$ReferenceAssemblies,
+    [switch]$InitializeServiceToolsPassword,
+    [string]$WorkstationTemplateCertificateThumbprint,
+    [string]$CashDeskKeyFile
 )
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
@@ -28,7 +33,8 @@ try {
         $env:RUSTUP_HOME = Join-Path $localRust 'rustup'
         $env:CARGO_HOME = Join-Path $localRust 'cargo'
     }
-    $options = @{OutputDirectory=$stage; Sign=$Sign; CertificateThumbprint=$CertificateThumbprint; TimestampServer=$TimestampServer; EmbedWorkstationSettings=$EmbedWorkstationSettings}
+    $options = @{OutputDirectory=$stage; Sign=$Sign; CertificateThumbprint=$CertificateThumbprint; TimestampServer=$TimestampServer; EmbedWorkstationSettings=$EmbedWorkstationSettings; WorkstationTemplate=$WorkstationTemplate; ReferenceAssemblies=$ReferenceAssemblies; InitializeServiceToolsPassword=$InitializeServiceToolsPassword; WorkstationTemplateCertificateThumbprint=$WorkstationTemplateCertificateThumbprint}
+    if ($CashDeskKeyFile) { $options.CashDeskKeyFile = $CashDeskKeyFile }
     & (Join-Path $project 'Build.ps1') @options
     $manager = Get-ChildItem -LiteralPath $stage -Filter 'Bars.Automation.Manager.*.exe' | Select-Object -First 1
     if (!$manager) { throw 'Не найден EXE встроенного менеджера.' }
@@ -47,7 +53,11 @@ try {
     if ($Sign) {
         & (Join-Path $PSScriptRoot 'Sign-File.ps1') -FilePath $launcher -CertificateThumbprint $CertificateThumbprint -TimestampServer $TimestampServer
     }
-    Copy-Item -LiteralPath $launcher -Destination (Join-Path $output $manager.Name) -Force
+    if ($output.TrimEnd('\') -eq 'C:\ServiceManager3000\releases') {
+        if (!$Sign) { throw 'В releases можно публиковать только подписанную сборку.' }
+        & 'C:\ServiceManager3000\tools\Publish-BarsRelease.ps1' -FilePath $launcher -ReleaseName $manager.Name -ReleaseDirectory $output
+    }
+    else { Copy-Item -LiteralPath $launcher -Destination (Join-Path $output $manager.Name) -Force }
 }
 finally {
     $env:BARS_EMBEDDED_MANAGER = $previous.BARS_EMBEDDED_MANAGER

@@ -66,6 +66,12 @@ namespace ServiceTool
                 Check(WindowsOperationQueue.WaitingMessage.Contains("fixture.exe"), "Detached holder is named.");
                 IDisposable next = null;
                 Check(!WindowsOperationQueue.TryEnter(out next), "External operation must retain the queue.");
+                using (WindowsOperationQueue.EnterAsync(delegate { }, resource: WindowsOperationQueue.Resource.BarsPrograms).GetAwaiter().GetResult())
+                using (WindowsOperationQueue.EnterAsync(delegate { }, resource: WindowsOperationQueue.Resource.Settings).GetAwaiter().GetResult())
+                {
+                    IDisposable restart;
+                    Check(!WindowsOperationQueue.TryEnterForRestart(out restart), "Restart waits for independent writers");
+                }
                 completion.SetResult(true);
                 Check(SpinWait.SpinUntil(() => WindowsOperationQueue.TryEnter(out next), 2000), "Queue released after process completion.");
                 next.Dispose();

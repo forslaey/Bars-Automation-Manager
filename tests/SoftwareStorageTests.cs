@@ -3,6 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace ServiceTool
 {
@@ -25,6 +29,59 @@ namespace ServiceTool
         }
         private static SoftwarePackage Publish(SoftwarePackage p,string folder,Action<string> log,Func<bool> cancelled)
         {return SoftwarePackageStorage.PublishVerified(p,folder,log,cancelled,x=>{SoftwareCatalog.Validate(x,true);if(SoftwareCatalog.Hash(x.File)!=x.Sha256)throw new InvalidDataException("Fixture hash mismatch");},Describe);}
+        private static void CheckResumeFallback()
+        {
+            string partialRoot=Area("resume-cache");
+            string target=Path.Combine(Area("resume-target"),"complete.bin");
+            var server=new TcpListener(IPAddress.Loopback,0);
+            server.Start();
+            try
+            {
+                var remote=new SoftwarePackage {Id="chrome",Version="1.0",File="chrome.msi",Url="http://"+server.LocalEndpoint+"/installer"};
+                Action<string,string> reply=(header,body)=>
+                {
+                    using(var client=server.AcceptTcpClient())
+                    using(var stream=client.GetStream())
+                    using(var reader=new StreamReader(stream,Encoding.ASCII,true,1024,true))
+                    {
+                        stream.ReadTimeout=5000;
+                        string line;
+                        do{line=reader.ReadLine();}while(!String.IsNullOrEmpty(line));
+                        byte[] bytes=Encoding.ASCII.GetBytes(header+"\r\nConnection: close\r\n\r\n"+body);
+                        stream.Write(bytes,0,bytes.Length);
+                    }
+                };
+                var responses=Task.Run(()=>
+                {
+                    reply("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"old\"","OLD!");
+                    reply("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\nETag: \"new\"","TAIL");
+                    reply("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"new\"","NEW-FILE");
+                });
+                var offsets=new List<long>();
+                Func<long,string,Func<HttpWebResponse,bool>,bool> fetch=(offset,etag,read)=>
+                {
+                    offsets.Add(offset);
+                    var request=(HttpWebRequest)WebRequest.Create(remote.Url);
+                    request.Proxy=null;
+                    request.Timeout=request.ReadWriteTimeout=5000;
+                    if(offset>0){request.AddRange(offset);request.Headers[HttpRequestHeader.IfRange]=etag;}
+                    return SoftwareSources.ReadResponse(request,CancellationToken.None,read);
+                };
+                bool interrupted=false;
+                try{SoftwarePartialDownload.Fetch(remote,partialRoot,target,()=>{},null,messages.Add,fetch);}
+                catch(IOException){interrupted=true;}
+                catch(WebException){interrupted=true;}
+                Check(interrupted&&!File.Exists(target),"Broken transfer retains a partial and does not publish");
+                SoftwarePartialDownload.Fetch(remote,partialRoot,target,()=>{},null,messages.Add,fetch);
+                Check(File.ReadAllText(target)=="NEW-FILE" && offsets.SequenceEqual(new long[]{0,4,0}),
+                    "A different ETag restarts the full download without mixing bytes");
+                Check(Directory.GetFiles(partialRoot,"download.part",SearchOption.AllDirectories).Length==0,
+                    "Successful completion consumes the partial download");
+                Check(responses.Wait(5000),"The loopback range fixture completed");
+            }
+            finally{server.Stop();}
+        }
+
         public static int Main(string[] args)
         {
             root=Path.Combine(Path.GetTempPath(),"bars-storage-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);
@@ -35,7 +92,9 @@ namespace ServiceTool
                     string library=Area("USB path Библиотеки");var remote=SoftwareSources.Latest("anydesk");
                     var saved=SoftwarePackageStorage.Download(remote,library,Console.WriteLine,()=>false);
                     Check(saved.File==Path.Combine(library,"_soft","AnyDesk.exe")&&File.Exists(saved.File),"Live download saved directly into newly created _soft");
-                    SoftwareTrust.Verify(saved,false);Check(Directory.GetDirectories(Path.Combine(library,"_soft")).Length==0,"Successful live download leaves no staging directories");
+                    SoftwareTrust.Verify(saved,false);Check(Directory.GetDirectories(Path.Combine(library,"_soft"),".bars-download-*").Length==0 &&
+                        Directory.GetFiles(library,"download.part",SearchOption.AllDirectories).Length==0,
+                        "Successful live download leaves no staging directory or partial bytes");
                     Console.WriteLine("PASS live save-to-_soft: "+saved.Version+" SHA256="+saved.Sha256+"; no installer executed.");return 0;
                 }
                 fixture=Path.Combine(Area("fixture"),"npp.8.9.8.1.Installer.x64.exe");File.WriteAllBytes(fixture,new byte[65536]);
@@ -83,6 +142,7 @@ namespace ServiceTool
                 Check(File.Exists(fresh.File)&&File.Exists(busyOld),"Busy old file does not destroy verified new installer");
                 Check(messages.Any(m=>m.Contains("прежний удалить не удалось")),"Incomplete old-file cleanup reported");
 
+                CheckResumeFallback();
                 Check(WebRequest.RegisterPrefix("https://",new NoHttp()),"Failure interceptor registered");
                 var unavailable=new SoftwarePackage{Id="anydesk",Version="9.8.2",Architecture="x86",File="AnyDesk.exe",Url="https://download.anydesk.com/AnyDesk.exe",Sha256=""};
                 bool downloadFailed=false;try{SoftwarePackageStorage.Download(unavailable,failed,messages.Add,()=>false);}catch(WebException){downloadFailed=true;}

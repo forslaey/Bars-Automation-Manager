@@ -63,6 +63,7 @@ internal static class PerformanceAudit
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
             product = Assembly.LoadFrom(Path.GetFullPath(args[0])); output = Path.GetFullPath(args[1]); Directory.CreateDirectory(output);
             if (args.Length > 2 && args[2] == "services") { ServiceStress(); return 0; }
+            if (args.Length > 2 && args[2] == "resources") { WindowResources(); return 0; }
             string[] names = { "ManagerHub", "MainForm", "SoftwareManagerForm", "LibraryManagerForm", "WindowsFeaturesForm", "ToolsDeploymentForm", "UserGuideForm" };
             foreach (string name in names) using (Form form = Create(name)) { Show(form); Theme(form, true); Theme(form, false); form.Close(); }
             var resources = new List<string> { "checkpoint,gdi,user,handles,managed_bytes,private_bytes", Resources("warm") };
@@ -112,6 +113,29 @@ internal static class PerformanceAudit
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+    }
+
+    private static void WindowResources()
+    {
+        foreach (string name in new[] { "ManagerHub", "MainForm", "SoftwareManagerForm", "LibraryManagerForm", "WindowsFeaturesForm", "ToolsDeploymentForm", "UserGuideForm" })
+        {
+            int warm = 0;
+            for (int i = 0; i < 14; i++)
+            {
+                using (Form form = Create(name))
+                {
+                    Show(form); Theme(form, i % 2 == 0); form.Close();
+                }
+                if (i != 3 && i != 13) continue;
+                Console.WriteLine(Resources(name + "/" + (i + 1)));
+                using (var process = Process.GetCurrentProcess())
+                {
+                    int gdi = GetGuiResources(process.Handle, 0);
+                    if (i == 3) warm = gdi;
+                    else if (gdi > warm + 4) throw new InvalidOperationException(name + " retained " + (gdi - warm) + " GDI objects across 10 closures.");
+                }
+            }
+        }
     }
 
     private static void ServiceStress()

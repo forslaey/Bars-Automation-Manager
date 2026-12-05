@@ -48,7 +48,7 @@ namespace ServiceTool
                         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
                         var paint = typeof(BrandButton).GetMethod("EnsureSurface", flags);
                         var field = typeof(BrandButton).GetField("surface", flags);
-                        paint.Invoke(button, new object[] { fill, edge, palette.Canvas, (float)dpi });
+                        paint.Invoke(button, new object[] { fill, edge, palette.Canvas, (float)dpi, null });
                         var image = (Bitmap)field.GetValue(button);
                         bool symmetric = true;
                         var shades = new HashSet<int>();
@@ -66,7 +66,7 @@ namespace ServiceTool
                         Check(image.GetPixel(middle, 0).ToArgb() == palette.Canvas.ToArgb() &&
                             image.GetPixel(middle, 1).ToArgb() == edge.ToArgb() &&
                             image.GetPixel(middle, 2).ToArgb() == fill.ToArgb(), "Straight border stays sharp without blur or halo");
-                        paint.Invoke(button, new object[] { fill, edge, palette.Canvas, (float)dpi });
+                        paint.Invoke(button, new object[] { fill, edge, palette.Canvas, (float)dpi, null });
                         Check(Object.ReferenceEquals(image, field.GetValue(button)), "Unchanged redraw reuses the surface cache");
                     }
                 }
@@ -234,9 +234,13 @@ namespace ServiceTool
                 BinaryPath = "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "inert-" + (i % 5) + ".exe") + "\"", State = "Stopped", StartMode = "Manual", StartupKnown = true });
             using (var form = new MainForm(null, false, delegate { return data; }))
             {
-                IntPtr handle = form.Handle;
-                await Refresh(form);
+                form.ShowInTaskbar = false;
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-16000, -16000);
+                form.Show();
                 var grid = Field<DataGridView>(form, "servicesGrid");
+                for (int i = 0; grid.Rows.Count < data.Entries.Count && i < 200; i++) await Task.Delay(10);
+                Check(grid.Rows.Count == 40 && grid.DisplayedRowCount(false) > 0, "Service grid is visible and populated before scrolling");
                 DataGridViewRow original = grid.Rows[0];
                 int removals = 0;
                 grid.RowsRemoved += delegate { removals++; };

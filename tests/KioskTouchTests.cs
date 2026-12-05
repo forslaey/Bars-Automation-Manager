@@ -63,7 +63,25 @@ namespace ServiceTool
                 show.Invoke(form,new object[]{"kiosk.Configured=1\nkiosk.Support=Supported\nkiosk.Backup=1\nkiosk.BackupState=Есть"});grid.CurrentCell=row.Cells[0];Check(restore.Enabled,"Valid backup enables restore");Check(Convert.ToString(row.Cells[2].Value).Contains("всех пользователей"),"Computer-wide status");
                 show.Invoke(form,new object[]{"kiosk.Configured=1\nkiosk.Support=Unconfirmed\nkiosk.Backup=1"});Check(Convert.ToString(row.Cells[2].Value).Contains("не подтверждено"),"Home warning visible");
                 show.Invoke(form,new object[]{"kiosk.Configured=0\nkiosk.Support=Unavailable\nkiosk.Backup=0"});grid.CurrentCell=grid.Rows[0].Cells[0];grid.CurrentCell=row.Cells[0];Check(!apply.Enabled&&!restore.Enabled,"Unsupported OS disables mutation");
-                foreach(var size in new[]{new Size(1080,840),new Size(1500,900),new Size(850,1100)}){form.ClientSize=new Size((int)(size.Width*scale),(int)(size.Height*scale));Application.DoEvents();Check(new[]{apply,restore}.All(button=>TextRenderer.MeasureText(button.Text,button.Font,new Size(Math.Max(1,button.Width-12),Int32.MaxValue),TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix).Height<=button.Height),"Actions remain readable");Check(!apply.Bounds.IntersectsWith(restore.Bounds),"Actions do not overlap");Check(grid.TouchScrollingEnabled,"Touch scrolling remains enabled");for(int tick=0;tick<3;tick++)Application.DoEvents();if(grid.ClientSize.Height>=grid.ColumnHeadersHeight+row.Height){grid.FirstDisplayedScrollingRowIndex=grid.RowCount-1;Application.DoEvents();Check(grid.GetRowDisplayRectangle(row.Index,false).Height>0,"Last setting reachable after resize");}else constrainedViewports++;}
+                foreach (var size in new[] { new Size(1080,840), new Size(1500,900), new Size(850,1100) })
+                {
+                    form.ClientSize = new Size((int)(size.Width * scale), (int)(size.Height * scale));
+                    Application.DoEvents();
+                    Check(new[] { apply, restore }.All(button => TextRenderer.MeasureText(button.Text, button.Font,
+                        new Size(Math.Max(1,button.Width - 12), Int32.MaxValue),
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height <= button.Height), "Actions remain readable");
+                    Check(!apply.Bounds.IntersectsWith(restore.Bounds), "Actions do not overlap");
+                    Check(grid.TouchScrollingEnabled, "Touch scrolling remains enabled");
+                    for (int tick = 0; tick < 3; tick++) Application.DoEvents();
+                    var last = grid.Rows[grid.RowCount - 1];
+                    if (grid.ClientSize.Height >= grid.ColumnHeadersHeight + last.Height)
+                    {
+                        grid.FirstDisplayedScrollingRowIndex = last.Index;
+                        Application.DoEvents();
+                        Check(grid.GetRowDisplayRectangle(last.Index, false).Height > 0, "Last setting reachable after resize");
+                    }
+                    else constrainedViewports++;
+                }
                 if(scale==1F){form.Size=new Size(1080,840);show.Invoke(form,new object[]{"kiosk.Configured=1\nkiosk.Support=Supported\nkiosk.Backup=1\nkiosk.BackupState=Есть"});grid.CurrentCell=row.Cells[0];for(int i=0;i<5;i++)Application.DoEvents();grid.FirstDisplayedScrollingRowIndex=row.Index;for(int i=0;i<5;i++)Application.DoEvents();Check(grid.GetRowDisplayRectangle(row.Index,false).Height>0,"Kiosk row reachable on final page");using(var image=new Bitmap(form.Width,form.Height)){form.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));image.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"kiosk-"+dark+".png"));}}
                 form.Close();
             }

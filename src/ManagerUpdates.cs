@@ -21,7 +21,7 @@ namespace ServiceTool
         private const string Repository = "forslaey/Bars-Automation-Manager";
         private const string ReleaseFilePrefix = "Bars.Automation.Manager.";
         internal const string RepositoryUrl = "https://github.com/" + Repository;
-        private const string Certificate = "5E05A9087A2BA3FF1186A72825CCA1B40B73B7EB";
+        private const string Certificate = "8901B18EC0CAF3F66D0A9601E86473FF342664C9";
         private static bool busy;
         internal static bool CheckInProgress { get { return busy; } }
         private static Version notified;
@@ -62,6 +62,7 @@ namespace ServiceTool
             public string name { get; set; }
             public string browser_download_url { get; set; }
             public long size { get; set; }
+            public string digest { get; set; }
         }
         private sealed class Client : WebClient
         {
@@ -267,6 +268,12 @@ namespace ServiceTool
 
         private sealed class UpdateProgressWindow : BrandWindow { }
 
+        private static bool HasDigest(Asset asset)
+        {
+            return asset.digest!=null&&asset.digest.Length==71&&asset.digest.StartsWith("sha256:",StringComparison.OrdinalIgnoreCase)&&
+                asset.digest.Substring(7).All(Uri.IsHexDigit);
+        }
+
         private static async Task Offer(Form owner, Version version, Asset asset)
         {
             const string title = "Обновление программы";
@@ -286,8 +293,7 @@ namespace ServiceTool
                 directory = Path.Combine(Path.GetTempPath(), "bars-update-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(directory);
                 string payload = Path.Combine(directory, "update.exe");
-                using (var client = new Client())
-                using (var timer = new Timer { Interval = 120000 })
+                using (var tokenSource = new System.Threading.CancellationTokenSource())
                 using (var progress = new UpdateProgressWindow { Text = title, ClientSize = new Size(510, 182),
                     StartPosition = FormStartPosition.Manual, FormBorderStyle = FormBorderStyle.FixedDialog,
                     MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false,
@@ -303,25 +309,19 @@ namespace ServiceTool
                     layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
                     layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
                     var bar = new DownloadProgressView { Dock = DockStyle.Fill, Palette = colors };
-                    Action<long> report = bytes => bar.Report(new TransferProgress { Stage = "Скачиваем обновление",
-                        File = asset.name, Key = asset.name, Bytes = bytes, NetworkBytes = bytes, Total = asset.size,
-                        Overall = Math.Min(.999, (double)bytes / asset.size) });
-                    report(0);
-                    client.DownloadProgressChanged += (sender, args) =>
+                    var token=tokenSource.Token;
+                    using(var pause=new DownloadPause(bar,token))
                     {
-                        if (args.BytesReceived > asset.size) client.CancelAsync();
-                        report(args.BytesReceived);
-                    };
+                    bar.Report(new TransferProgress {Stage="Соединяемся…",File=asset.name,Total=asset.size});
                     var stop = new BrandButton { Text = "Отменить", Palette = colors };
-                    stop.Click += delegate { client.CancelAsync(); };
+                    stop.Click += delegate { tokenSource.Cancel(); };
                     var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
                     footer.Controls.Add(stop);
                     ModuleNavigation.RightAlignedFooter(footer, stop);
                     layout.Controls.Add(bar, 0, 0);
                     layout.Controls.Add(footer, 0, 1);
                     progress.Controls.Add(layout);
-                    timer.Tick += delegate { timer.Stop(); client.CancelAsync(); };
-                    FormClosedEventHandler cancel = (sender, args) => client.CancelAsync();
+                    FormClosedEventHandler cancel = (sender, args) => tokenSource.Cancel();
                     owner.FormClosed += cancel;
                     progress.FormClosed += cancel;
                     Action center = () =>
@@ -332,12 +332,26 @@ namespace ServiceTool
                     };
                     progress.Shown += delegate { center(); };
                     center();
-                    try { progress.Show(owner); timer.Start(); await client.DownloadFileTaskAsync(new Uri(asset.browser_download_url), payload); }
+                    try
+                    {
+                        progress.Show(owner);
+                        string identity=String.Join("|",asset.browser_download_url,asset.size,asset.digest??"");
+                        await Task.Run(()=>SoftwarePartialDownload.Transfer(asset.name,identity,
+                            SoftwarePartialDownload.Cache(ApplicationStorage.DirectoryPath,identity),payload,
+                            token,bar.Report,null,(attempt,offset,etag,read)=>SoftwarePartialDownload.Http(
+                                new Uri(asset.browser_download_url),attempt,offset,etag,read,null,uri=>
+                                {
+                                    if(uri.Scheme!=Uri.UriSchemeHttps)throw new InvalidDataException("Неверное перенаправление обновления.");
+                                }),asset.size,asset.size,HasDigest(asset)));
+                    }
                     finally { owner.FormClosed -= cancel; }
+                    }
                 }
                 await Task.Run(() =>
                 {
                     if (new FileInfo(payload).Length != asset.size) throw new InvalidDataException("Файл скачан не полностью.");
+                    if(HasDigest(asset)&&!String.Equals(SoftwareCatalog.Hash(payload),asset.digest.Substring(7),StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("SHA-256 обновления не совпадает с опубликованным релизом.");
                     Verify(payload, version);
                 });
                 if (owner.IsDisposed || !owner.Visible) return;

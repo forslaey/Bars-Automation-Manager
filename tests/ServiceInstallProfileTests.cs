@@ -29,6 +29,13 @@ internal static class ServiceInstallProfileTests
         try
         {
             VerifyProfiles(); VerifyStore(); VerifyProtocol(); VerifyMetadata(); VerifyInstallerTree();
+            VerifyDkLinkMark();
+            string preference = Path.Combine(root, "last-directory.txt");
+            Check(ServiceFilePickerDirectory.Read(preference) == @"C:\", "First service picker opens the C drive root");
+            ServiceFilePickerDirectory.Save(root, preference);
+            Check(ServiceFilePickerDirectory.Read(preference) == root, "Service picker remembers the last confirmed folder");
+            File.WriteAllText(preference, Path.Combine(root, "missing"));
+            Check(ServiceFilePickerDirectory.Read(preference) == @"C:\", "Missing saved directory falls back to the C drive root");
             Console.WriteLine("PASS: " + checks + " install-profile assertions. No installer/helper, UAC or service operation executed.");
             return 0;
         }
@@ -213,6 +220,40 @@ internal static class ServiceInstallProfileTests
                 Check(process1.Account == ServiceProfileInstaller.AccountValue(kind), "Explicit built-in mapping " + kind);
             }
         }
+    }
+
+    private static void VerifyDkLinkMark()
+    {
+        var store = ServiceInstallProfileStore.CreateMemory();
+        var profile = store.Get(Path.Combine(root, "DKLinkMark.exe"));
+        var http = store.Get(Path.Combine(root, "HttpService.exe"));
+        Check(profile.UsesServiceControlManager && profile.Mode == ServiceInstallMode.ManagedDotNet,
+            "DKLinkMark uses the shared account profile and registers via SCM");
+        Check(!http.UsesServiceControlManager && http.Mode == ServiceInstallMode.ManagedDotNet,
+            "HttpService still uses its managed installer");
+        profile.Mode = ServiceInstallMode.Ordinary;
+        Check(store.Save(profile) && store.Get(profile.ExecutablePath).Mode == ServiceInstallMode.ManagedDotNet,
+            "An old ordinary DKLinkMark profile routes through the account dialog");
+        profile.Account = InstallAccountKind.User;
+        profile.UserName = WindowsAccountInfo.CurrentUserName();
+        foreach (bool uninstall in new[] { false, true })
+        {
+            byte[] request = ServiceProfileInstaller.SerializeRequest(profile, uninstall ? null : Secret, uninstall);
+            try
+            {
+                var parsed = ServiceProfileInstaller.DeserializeRequest(request);
+                Check(parsed.Profile.UsesServiceControlManager && parsed.Uninstall == uninstall &&
+                    parsed.Profile.UserName == profile.UserName && parsed.Password == (uninstall ? "" : Secret),
+                    "The elevated helper derives the DKLinkMark operation and receives credentials only on install");
+            }
+            finally { Array.Clear(request, 0, request.Length); }
+        }
+        Check(ServiceManagement.DkLinkMarkAccount(InstallAccountKind.LocalSystem, "") == null &&
+            ServiceManagement.DkLinkMarkAccount(InstallAccountKind.LocalService, "") == @"NT AUTHORITY\LocalService" &&
+            ServiceManagement.DkLinkMarkAccount(InstallAccountKind.NetworkService, "") == @"NT AUTHORITY\NetworkService" &&
+            ServiceManagement.DkLinkMarkAccount(InstallAccountKind.User, profile.UserName) == profile.UserName,
+            "SCM receives each account in its native format");
+        Throws(() => ServiceProfileInstaller.ApplyProfile(profile, Secret, false), "Incomplete DKLinkMark bundle is rejected before SCM");
     }
 
     private static void Check(bool condition, string message) { if (!condition) throw new Exception("FAIL: " + message); checks++; }

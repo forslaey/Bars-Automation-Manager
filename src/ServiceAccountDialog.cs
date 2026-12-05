@@ -11,9 +11,9 @@ namespace ServiceTool
         private readonly ServiceInstallProfile original;
         private readonly bool installing;
         private readonly ThemePalette colors;
-        private readonly ComboBox mode = new BrandComboBox();
-        private readonly ComboBox account = new BrandComboBox();
-        private readonly ComboBox username = new BrandComboBox();
+        private readonly ComboBox mode = new BrandComboBox { UseManagedPopup = true };
+        private readonly ComboBox account = new BrandComboBox { UseManagedPopup = true };
+        private readonly ComboBox username = new BrandComboBox { UseManagedPopup = true };
         private readonly TextBox password = new BrandTextBox();
         private readonly RefreshToggle remember = new RefreshToggle();
         private readonly Label accountDetail = new FlushLabel();
@@ -36,23 +36,26 @@ namespace ServiceTool
             Text = installing ? "Установка с учётной записью" : "Настройки установки службы";
             Font = new Font("Segoe UI", 10F);
             BackColor = colors.Canvas; ForeColor = colors.Text;
-            ClientSize = new Size(620, 532);
+            ClientSize = new Size(620, 552);
             AutoScaleDimensions = new SizeF(96F, 96F); AutoScaleMode = AutoScaleMode.Dpi;
             FormBorderStyle = FormBorderStyle.FixedSingle; Icon = BrandAssets.LoadIcon(); MaximizeBox = false; MinimizeBox = false;
             ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 18, 24, 16),
-                RowCount = 14, ColumnCount = 2, Margin = Padding.Empty };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 18, 24, 0),
+                RowCount = 12, ColumnCount = 2, Margin = Padding.Empty };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 158));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            float[] heights = { 34, 30, 42, 12, 42, 58, 38, 38, 30, 52, 48, 22, 12, 40 };
+            float[] heights = { 34, 30, 42, 12, 42, 58, 38, 38, 30, 52, 48, 22 };
             foreach (float height in heights) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
-            Label title = MakeLabel(installing ? "Установка .NET-службы" : "Как устанавливать эту службу", colors.Text);
+            string heading = installing ? (original.UsesServiceControlManager ? "Регистрация DKLinkMark" : "Установка .NET-службы") :
+                "Как устанавливать эту службу";
+            Label title = MakeLabel(heading, colors.Text);
             title.Font = titleFont; layout.Controls.Add(title, 0, 0); layout.SetColumnSpan(title, 2);
             Label file = MakeLabel(Path.GetFileName(original.ExecutablePath), colors.Muted);
             file.AutoEllipsis = true; layout.Controls.Add(file, 0, 1); layout.SetColumnSpan(file, 2);
             layout.Controls.Add(MakeLabel("Режим установки:", colors.Muted), 0, 2);
             ConfigureCombo(mode);
-            mode.Items.AddRange(new object[] { "Обычная (-i / -u)", ".NET с учётной записью" });
+            if (original.UsesServiceControlManager) mode.Items.Add("Windows · отложенный автозапуск");
+            else mode.Items.AddRange(new object[] { "Обычная (-i / -u)", ".NET с учётной записью" });
             layout.Controls.Add(mode, 1, 2);
             layout.Controls.Add(MakeLabel("Учётная запись:", colors.Muted), 0, 4);
             ConfigureCombo(account);
@@ -91,21 +94,23 @@ namespace ServiceTool
             error.Dock = DockStyle.Fill; error.ForeColor = colors.Danger; error.AutoEllipsis = true;
             error.Font = new Font("Segoe UI", 8.5F); error.Margin = Padding.Empty;
             layout.Controls.Add(error, 0, 11); layout.SetColumnSpan(error, 2);
-            var actions = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var actions = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 76,
+                Padding = new Padding(24, 12, 24, 24), Margin = Padding.Empty };
             var accept = new BrandButton { Text = installing ? "Установить" : "Сохранить", Palette = colors,
                 Primary = true, Size = new Size(144, 40), Margin = Padding.Empty };
             var cancel = new BrandButton { Text = "Отмена", Palette = colors, Size = new Size(144, 40),
                 Margin = new Padding(0, 0, 12, 0), DialogResult = DialogResult.Cancel };
             accept.Click += AcceptSettings;
             ModuleNavigation.StandardFooter(actions, cancel, accept);
-            layout.Controls.Add(actions, 0, 13); layout.SetColumnSpan(actions, 2);
-            Controls.Add(layout); AcceptButton = accept; CancelButton = cancel;
+            Controls.Add(layout);
+            Controls.Add(actions);
+            AcceptButton = accept; CancelButton = cancel;
             binding = true;
-            mode.SelectedIndex = (int)original.Mode; account.SelectedIndex = (int)InstallAccountKind.LocalSystem;
+            mode.SelectedIndex = original.UsesServiceControlManager ? 0 : (int)original.Mode; account.SelectedIndex = (int)InstallAccountKind.LocalSystem;
             LoadUsers(original.UserName); remember.Checked = original.HasSavedPassword;
             binding = false;
             ForgetChangedIdentity();
-            mode.Enabled = !installing;
+            mode.Enabled = !installing && !original.UsesServiceControlManager;
             mode.SelectedIndexChanged += delegate { UpdateAvailability(); };
             account.SelectedIndexChanged += delegate { ForgetChangedIdentity(); UpdateAvailability(); };
             username.SelectedIndexChanged += delegate { ForgetChangedIdentity(); UpdateAvailability(); };
@@ -157,7 +162,7 @@ namespace ServiceTool
 
         private void UpdateAvailability()
         {
-            bool managed = mode.SelectedIndex == (int)ServiceInstallMode.ManagedDotNet;
+            bool managed = original.UsesServiceControlManager || mode.SelectedIndex == (int)ServiceInstallMode.ManagedDotNet;
             bool user = managed && account.SelectedIndex == (int)InstallAccountKind.User;
             account.Enabled = managed; username.Enabled = password.Enabled = remember.Enabled = user;
             string[] descriptions = {
@@ -171,6 +176,8 @@ namespace ServiceTool
                 ? "Пароль уже сохранён. Оставь поле пустым, чтобы использовать его, или введи новый."
                 : user ? "Пароль вводится здесь. Если не сохранять его, он понадобится при следующей установке."
                 : "Для встроенных учётных записей пароль не нужен.";
+            if (user && original.UsesServiceControlManager)
+                accountDetail.Text = "Выбери пользователя Windows с правом «Вход в систему в качестве службы».";
             if (!managed) passwordDetail.Text = "Настройки самого установщика .exe используются без изменений.";
         }
 
@@ -179,7 +186,7 @@ namespace ServiceTool
             try
             {
                 ServiceInstallProfile result = original.Clone();
-                result.Mode = (ServiceInstallMode)mode.SelectedIndex;
+                result.Mode = original.UsesServiceControlManager ? original.Mode : (ServiceInstallMode)mode.SelectedIndex;
                 result.Account = (InstallAccountKind)account.SelectedIndex;
                 result.UserName = username.Text.Trim();
                 if (identityChanged) result.ProtectedPassword = String.Empty;

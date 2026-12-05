@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod setup;
+mod setup_ui;
 mod framework_cloud;
 mod protected_cache;
 
@@ -26,6 +27,7 @@ const INSTALLER: &str = "NDP48-x86-x64-AllOS-ENU.exe";
 const PACKAGE_FOLDER: &str = "_barsmanager";
 const MICROSOFT_PAGE: &str = "https://dotnet.microsoft.com/ru-ru/download/dotnet-framework/thank-you/net48-offline-installer";
 const SHA256: &str = "0a3a390c47e639d0f7fc65b21195fee6b7f65b066f80f70c60fab191d14b7e40";
+const REQUIRED_FRAMEWORK: u32 = 528040;
 
 fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(Some(0)).collect()
@@ -41,6 +43,11 @@ fn release() -> (u32, u32) {
             (&mut value as *mut u32).cast(), &mut size)
     };
     (value, status)
+}
+
+fn framework_ready() -> bool {
+    let (version, status) = release();
+    status == 0 && version >= REQUIRED_FRAMEWORK
 }
 
 fn local_package(folder: &Path) -> Option<PathBuf> {
@@ -195,7 +202,7 @@ fn main() {
     let (version, status) = release();
     trace.mark("native.framework-checked");
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-framework")) {
-        process::exit(if status == 0 && version >= 528040 { 0 } else { 2 });
+        process::exit(if status == 0 && version >= REQUIRED_FRAMEWORK { 0 } else { 2 });
     }
     if status != 0 && status != 2 && status != 3 {
         setup::show(None, &format!("Не удалось проверить .NET Framework. Код Windows: {status}."), false);
@@ -209,9 +216,19 @@ fn main() {
         }
     };
     let directory = executable.parent().unwrap_or(Path::new("."));
-    if version < 528040 {
-        setup::show(locate(directory), "Для запуска Менеджер автоматизации Барс нужен .NET Framework 4.8.", true);
-        process::exit(2);
+    if version < REQUIRED_FRAMEWORK {
+        let installed = setup::show(locate(directory), "Для запуска нужен .NET Framework 4.8.", true);
+        if !installed { process::exit(2); }
+        match Command::new(&executable).args(env::args_os().skip(1)).spawn() {
+            Ok(child) => {
+                unsafe { AllowSetForegroundWindow(child.id()); }
+                process::exit(0);
+            }
+            Err(error) => {
+                setup::show(None, &format!("Framework установлен, но менеджер не запустился. {error}"), false);
+                process::exit(1);
+            }
+        }
     }
     match start_manager(directory, executable.file_name().unwrap_or(std::ffi::OsStr::new("Bars.Automation.Manager.exe")), &mut trace) {
         Ok(code) => process::exit(code),

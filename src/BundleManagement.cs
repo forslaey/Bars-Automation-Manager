@@ -10,6 +10,15 @@ namespace ServiceTool
     internal sealed class BundlePackageIdentity
     {
         internal string Key, Version;
+        internal static bool IsDynamicLibraryArchive(string path)
+        { return VcArchivePackage.Matches(path) || LibraryDevExpress.MatchesArchive(path); }
+
+        internal static void ValidateLibraryArchive(string path, string expectedName)
+        {
+            if (LibraryDevExpress.MatchesArchive(expectedName)) VcArchivePackage.ValidateSevenZip(path, "DevExpress");
+            else VcArchivePackage.ValidateContainer(path);
+        }
+
         internal static BundlePackageIdentity Read(string path,string relative)
         {
             if(relative.StartsWith("/_tools/",StringComparison.OrdinalIgnoreCase)||BundleRemoteFile.IsBarsPackage(relative))return null;
@@ -18,6 +27,13 @@ namespace ServiceTool
                 var archive = VcArchivePackage.Describe(relative);
                 var profileId = archive.Id + "|x86";
                 return new BundlePackageIdentity { Key = "library|" + profileId + "|" + archive.Architecture, Version = archive.Version };
+            }
+            if (relative.StartsWith("/_libraries/", StringComparison.OrdinalIgnoreCase) && LibraryDevExpress.MatchesArchive(relative))
+            {
+                var profiles = LibraryDevExpress.DescribeArchives(relative).ToArray();
+                if (profiles.Length == 1)
+                    return new BundlePackageIdentity { Key = "library|" + profiles[0].Id, Version = profiles[0].Version };
+                return new BundlePackageIdentity { Key = "library|devexpress-combined", Version = profiles.Last().Version };
             }
             string ext=Path.GetExtension(relative);
             if(!ext.Equals(".exe",StringComparison.OrdinalIgnoreCase)&&!ext.Equals(".msi",StringComparison.OrdinalIgnoreCase))return null;
@@ -128,7 +144,14 @@ namespace ServiceTool
     {internal string Path,Hash;}
     internal static class BundleMaintenance
     {
-        internal static System.Collections.Generic.IEnumerable<string> PackageFiles(string root,CancellationToken token)
+        private static bool IsPackageEntry(string path)
+        {
+            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0; }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+        }
+
+        internal static System.Collections.Generic.IEnumerable<string> PackageFiles(string root,CancellationToken token, IdentityCache cache = null)
         {
             string full=Path.GetFullPath(root);YandexBundleSource.LocalPath(full,"/containment-check");
             if(!Directory.Exists(full))yield break;
@@ -136,22 +159,95 @@ namespace ServiceTool
             while(pending.Count>0)
             {
                 token.ThrowIfCancellationRequested();string dir=pending.Pop();
-                foreach(string child in Directory.GetDirectories(dir))
+                if (!IsPackageEntry(dir)) continue;
+                IdentityCache.Listing listing;
+                try { listing = cache == null ? IdentityCache.ListDirectory(dir) : cache.DirectoryEntries(dir); }
+                catch (DirectoryNotFoundException) { continue; }
+                foreach(string child in listing.Folders)
                 {
+                    token.ThrowIfCancellationRequested();
                     string name=Path.GetFileName(child);
-                    if(name.Equals(".bars-download",StringComparison.OrdinalIgnoreCase)||name.Equals("_tools",StringComparison.OrdinalIgnoreCase)||name.Equals("Журнал установки библиотек",StringComparison.OrdinalIgnoreCase)||(File.GetAttributes(child)&FileAttributes.ReparsePoint)!=0)continue;
+                    if(name.Equals(".bars-download",StringComparison.OrdinalIgnoreCase)||name.Equals(".bars-resume",StringComparison.OrdinalIgnoreCase)||name.Equals("_tools",StringComparison.OrdinalIgnoreCase)||name.Equals("Журнал установки библиотек",StringComparison.OrdinalIgnoreCase))continue;
                     pending.Push(child);
                 }
-                foreach(string path in Directory.GetFiles(dir))
+                foreach(string path in listing.Files)
                 {
                     token.ThrowIfCancellationRequested();if(++count>20000)throw new IOException("Превышен предел локального каталога");
-                    if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)continue;
-                    string ext=Path.GetExtension(path);if(ext.Equals(".exe",StringComparison.OrdinalIgnoreCase)||ext.Equals(".msi",StringComparison.OrdinalIgnoreCase))yield return path;
+                    string ext=Path.GetExtension(path);
+                    if((ext.Equals(".exe",StringComparison.OrdinalIgnoreCase)||ext.Equals(".msi",StringComparison.OrdinalIgnoreCase)) && IsPackageEntry(path)) yield return path;
                 }
             }
         }
-        internal sealed class IdentityCache
+        internal sealed class IdentityCache : IDisposable
         {
+            internal sealed class Listing
+            {
+                internal DateTime Written, Created;
+                internal string[] Files, Folders;
+                internal DirectoryChange Change;
+            }
+            // Directory timestamps alone can survive a restore or have coarse resolution.
+            // Watch name changes only. File contents are checked separately at publication.
+            internal sealed class DirectoryChange : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid
+            {
+                private DirectoryChange() : base(true) { }
+                [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+                internal static extern DirectoryChange FindFirstChangeNotification(string directory, bool subtree, uint filter);
+                [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+                private static extern uint WaitForSingleObject(DirectoryChange handle, uint timeout);
+                [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+                private static extern bool FindCloseChangeNotification(IntPtr handle);
+                internal bool Unchanged { get { return !IsInvalid && WaitForSingleObject(this, 0) == 258; } }
+                protected override bool ReleaseHandle() { return FindCloseChangeNotification(handle); }
+            }
+            private readonly System.Collections.Generic.Dictionary<string, Listing> directories =
+                new System.Collections.Generic.Dictionary<string, Listing>(StringComparer.OrdinalIgnoreCase);
+            internal static Listing ListDirectory(string path)
+            {
+                var info = new DirectoryInfo(path);
+                return new Listing { Written = info.LastWriteTimeUtc, Created = info.CreationTimeUtc,
+                    Files = Directory.GetFiles(path), Folders = Directory.GetDirectories(path) };
+            }
+            internal Listing DirectoryEntries(string path)
+            {
+                var info = new DirectoryInfo(path);
+                Listing cached;
+                if (directories.TryGetValue(path, out cached) && info.LastWriteTimeUtc == cached.Written &&
+                    info.CreationTimeUtc == cached.Created && cached.Change.Unchanged) return cached;
+                ForgetDirectory(path);
+                if (directories.Count >= 128) return ListDirectory(path);
+                var change = DirectoryChange.FindFirstChangeNotification(path, false, 3);
+                try
+                {
+                    var listing = ListDirectory(path);
+                    if (change.Unchanged)
+                    {
+                        listing.Change = change;
+                        directories[path] = listing;
+                        change = null;
+                    }
+                    return listing;
+                }
+                finally { if (change != null) change.Dispose(); }
+            }
+            private void ForgetDirectory(string path)
+            {
+                Listing existing;
+                if (!directories.TryGetValue(path, out existing)) return;
+                directories.Remove(path);
+                existing.Change.Dispose();
+            }
+            public void Dispose()
+            {
+                foreach (var listing in directories.Values) listing.Change.Dispose();
+                directories.Clear();
+                entries.Clear();
+            }
+            internal void Published(string file)
+            {
+                ForgetDirectory(Path.GetDirectoryName(file));
+                entries.Remove(file);
+            }
             private sealed class Entry
             {
                 internal long Length;
@@ -183,11 +279,14 @@ namespace ServiceTool
         {
             if(file.Group=="Утилиты")return;
             var incoming=BundlePackageIdentity.Read(staged,file.Path);if(incoming==null)return;
-            foreach(string local in PackageFiles(root,token))
+            foreach(string local in PackageFiles(root,token,identities))
             {
-                token.ThrowIfCancellationRequested();if((File.GetAttributes(local)&FileAttributes.ReparsePoint)!=0)continue;
+                token.ThrowIfCancellationRequested();if(!IsPackageEntry(local))continue;
                 string relative="/"+local.Substring(Path.GetFullPath(root).TrimEnd('\\','/').Length).TrimStart('\\','/').Replace('\\','/');
-                var existing=identities == null ? BundlePackageIdentity.Read(local,relative) : identities.Read(local,relative);
+                BundlePackageIdentity existing;
+                try { existing=identities == null ? BundlePackageIdentity.Read(local,relative) : identities.Read(local,relative); }
+                catch (FileNotFoundException) { continue; }
+                catch (DirectoryNotFoundException) { continue; }
                 if(existing!=null&&existing.Key==incoming.Key&&LibraryVersions.SameChannel(existing.Version,incoming.Version)&&LibraryVersions.Compare(existing.Version,incoming.Version)>0)
                     throw new IOException("В комплекте уже есть более новая версия продукта; понижение заблокировано: "+relative);
             }
@@ -203,10 +302,11 @@ namespace ServiceTool
                 System.Collections.Generic.List<BundlePackageIdentity> list;if(!known.TryGetValue(identity.Key,out list))known[identity.Key]=list=new System.Collections.Generic.List<BundlePackageIdentity>();list.Add(identity);
             }
             var result=new System.Collections.Generic.List<BundleOldFile>();
+            var currentPaths = new System.Collections.Generic.HashSet<string>(current.Select(f => BundleFolders.DownloadPath(f.Path)), StringComparer.OrdinalIgnoreCase);
             foreach(string path in PackageFiles(root,token))
             {
                     string relative="/"+path.Substring(Path.GetFullPath(root).TrimEnd('\\','/').Length).TrimStart('\\','/').Replace('\\','/');
-                    if(current.Any(f=>String.Equals(BundleFolders.DownloadPath(f.Path),relative,StringComparison.OrdinalIgnoreCase))||(File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)continue;
+                    if(currentPaths.Contains(relative)||(File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)continue;
                     string ext=Path.GetExtension(path);if(!ext.Equals(".exe",StringComparison.OrdinalIgnoreCase)&&!ext.Equals(".msi",StringComparison.OrdinalIgnoreCase))continue;
                     string hash=YandexBundleSource.Hash(path,token);var remote=new BundleRemoteFile {Path=relative,Sha256=hash};
                     if(!new BundleReceipts(root).CanReplace(remote,hash))continue;

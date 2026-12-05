@@ -99,7 +99,7 @@ namespace ServiceTool
                 var libraries = new LibraryManagerForm(true);
                 var services = new MainForm(null, true);
                 context.OpenModule(typeof(LibraryManagerForm), () => libraries);
-                var footerNames = new[] { "Открыть журнал", "Компоненты", "Перезагрузка", "В меню", "Закрыть" };
+                var footerNames = new[] { "Показать журнал", "Компоненты", "Перезагрузка", "В меню", "Закрыть" };
                 var footer = footerNames.Select(name => ButtonWithText(libraries, name)).ToArray();
                 foreach (var state in new[] { FormWindowState.Normal, FormWindowState.Maximized })
                 {
@@ -110,7 +110,7 @@ namespace ServiceTool
                         footer.Skip(1).Where((button, index) => button.Left - footer[index].Right != gap).Any())
                         throw new InvalidOperationException("Library footer buttons have unequal dimensions or gaps.");
                 }
-                ButtonWithText(libraries, "Проверить обновления .NET").PerformClick();
+                ButtonWithText(libraries, "Обновления .NET").PerformClick();
                 Application.DoEvents();
                 var updates = libraries.OwnedForms.OfType<DotNetUpdatesForm>().Single();
                 if (!hub.Enabled || libraries.Enabled || !updates.Enabled || updates.Modal)
@@ -120,6 +120,45 @@ namespace ServiceTool
                 ButtonWithText(updates, "Назад").PerformClick();
                 Application.DoEvents();
                 if (!libraries.Enabled) throw new InvalidOperationException("Returning from .NET did not unlock libraries.");
+                var fields = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                var installing = typeof(LibraryManagerForm).GetField("installing", fields);
+                var pending = typeof(LibraryManagerForm).GetField("pendingDotNetSource", fields);
+                installing.SetValue(libraries, true);
+                try
+                {
+                    var openUpdates = ButtonWithText(libraries, "Обновления .NET");
+                    openUpdates.PerformClick();
+                    Application.DoEvents();
+                    var parallelUpdates = libraries.OwnedForms.OfType<DotNetUpdatesForm>().Single();
+                    if (!libraries.Enabled || !parallelUpdates.Enabled || parallelUpdates.Modal)
+                        throw new InvalidOperationException("Checking .NET while installing must keep both windows active.");
+                    openUpdates.PerformClick();
+                    Application.DoEvents();
+                    if (libraries.OwnedForms.OfType<DotNetUpdatesForm>().Single() != parallelUpdates)
+                        throw new InvalidOperationException("Opening .NET twice must reuse the active window.");
+                    string bundle = AppDomain.CurrentDomain.BaseDirectory;
+                    var planning = new System.Threading.Tasks.TaskCompletionSource<bool>();
+                    var planField = typeof(LibraryManagerForm).GetField("libraryPlanReady", fields);
+                    var awaitPlan = typeof(LibraryManagerForm).GetMethod("WaitForLibraryPlan", fields);
+                    planField.SetValue(libraries, planning);
+                    var publication = System.Threading.Tasks.Task.Run(() => awaitPlan.Invoke(libraries,
+                        new object[] { System.Threading.CancellationToken.None }));
+                    bool premature;
+                    try { premature = publication.Wait(100); }
+                    finally { planning.TrySetResult(true); planField.SetValue(libraries, null); }
+                    if (premature || !publication.Wait(3000))
+                        throw new InvalidOperationException("Verified downloads must wait only until the current plan is fixed.");
+                    pending.SetValue(libraries, bundle);
+                    libraries.RefreshPendingDotNetAsync().GetAwaiter().GetResult();
+                    if (!Object.Equals(pending.GetValue(libraries), bundle))
+                        throw new InvalidOperationException("Downloaded installers must wait until the queue releases the catalogue.");
+                    parallelUpdates.Close();
+                    Application.DoEvents();
+                }
+                finally { installing.SetValue(libraries, false); }
+                libraries.RefreshPendingDotNetAsync().GetAwaiter().GetResult();
+                if (pending.GetValue(libraries) != null)
+                    throw new InvalidOperationException("The download refresh was not released after installation finished.");
 
                 using (var logs = new LogArchiveDialog(ThemePalette.Create(false), "Служба BARS",
                     new System.Collections.Generic.List<LogDateFolder>(), DateTime.Today))

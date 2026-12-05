@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -11,7 +11,7 @@ namespace ServiceTool
         {
             try
             {
-                using(var stream=File.OpenRead(path))
+                using(var stream=File.OpenRead(WindowsFilePath.ForIo(path)))
                 using(var archive=new ZipArchive(stream,ZipArchiveMode.Read))
                     return archive.Entries.Count>0;
             }
@@ -26,7 +26,7 @@ namespace ServiceTool
 
         internal static void CleanupFolder(string path,string message,Action<TransferProgress> report)
         {
-            try { if(Directory.Exists(path))Directory.Delete(path,true); }
+            try { path=WindowsFilePath.ForIo(path); if(Directory.Exists(path))Directory.Delete(path,true); }
             catch(IOException ex){ReportCleanup(path,message,report,ex);}
             catch(UnauthorizedAccessException ex){ReportCleanup(path,message,report,ex);}
         }
@@ -40,9 +40,44 @@ namespace ServiceTool
             catch(Exception ex){System.Diagnostics.Trace.TraceWarning(ex.Message);}
         }
 
-        internal static string[] Validate(Stream source, System.Threading.CancellationToken token)
+        internal static void PublishDirectory(string prepared, string target, string backup, bool replace,
+            System.Threading.CancellationToken token, Action<TransferProgress> report)
         {
-            using (var archive = new ZipArchive(source, ZipArchiveMode.Read, true))
+            token.ThrowIfCancellationRequested();
+            if (!replace || !Directory.Exists(WindowsFilePath.ForIo(target)))
+            {
+                MoveDirectory(prepared, target);
+                return;
+            }
+
+            MoveDirectory(target, backup);
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                MoveDirectory(prepared, target);
+            }
+            catch (Exception publicationError)
+            {
+                try { MoveDirectory(backup, target); }
+                catch (Exception recoveryError)
+                {
+                    throw new IOException("Не удалось восстановить прежнюю папку. Она сохранена здесь: " + backup,
+                        new AggregateException(publicationError, recoveryError));
+                }
+                throw;
+            }
+            CleanupPrevious(backup, report);
+        }
+
+        private static void MoveDirectory(string source, string destination)
+        {
+            bool extended = WindowsFilePath.ForIo(source) != source || WindowsFilePath.ForIo(destination) != destination;
+            Directory.Move(WindowsFilePath.ForIo(source, extended), WindowsFilePath.ForIo(destination, extended));
+        }
+
+        internal static string[] Validate(Stream source, System.Threading.CancellationToken token, System.Text.Encoding entryEncoding=null)
+        {
+            using (var archive = new ZipArchive(source, ZipArchiveMode.Read, true, entryEncoding))
             {
                 var entries = archive.Entries;
                 if (entries.Count == 0) throw new InvalidDataException("Архив пуст.");
@@ -54,18 +89,19 @@ namespace ServiceTool
             }
         }
 
-        internal static string Extract(string path,System.Threading.CancellationToken token=default(System.Threading.CancellationToken),Action<TransferProgress> report=null,bool replace=false,string destinationName=null)
+        internal static string Extract(string path,System.Threading.CancellationToken token=default(System.Threading.CancellationToken),Action<TransferProgress> report=null,bool replace=false,string destinationName=null,
+            string destinationParent=null,System.Text.Encoding entryEncoding=null)
         {
-            string parent = Path.GetDirectoryName(path);
+            string parent = destinationParent ?? Path.GetDirectoryName(path);
             string name = Path.GetFileNameWithoutExtension(path);
             string target = YandexBundleSource.LocalPath(parent, "/" + (destinationName ?? name));
-            if (!replace&&Directory.Exists(target)) throw new IOException("Папка уже существует: " + target + ".");
+            if (!replace&&Directory.Exists(WindowsFilePath.ForIo(target))) throw new IOException("Папка уже существует: " + target + ".");
             string staging = YandexBundleSource.LocalPath(parent, "/.s" + Guid.NewGuid().ToString("N").Substring(0,8));
-            Directory.CreateDirectory(staging);
+            Directory.CreateDirectory(WindowsFilePath.ForIo(staging));
             try
             {
-                using (var source = File.OpenRead(path))
-                using (var archive = new ZipArchive(source, ZipArchiveMode.Read))
+                using (var source = File.OpenRead(WindowsFilePath.ForIo(path)))
+                using (var archive = new ZipArchive(source, ZipArchiveMode.Read, false, entryEncoding))
                 {
                     if (archive.Entries.Count == 0) throw new InvalidDataException("Архив пуст.");
                     var checksums = ZipIntegrity.ReadChecksums(source, archive.Entries.Count, token);
@@ -88,12 +124,12 @@ namespace ServiceTool
                         {
                             ZipIntegrity.CopyEntry(entry, checksums[i], null, buffer, token);
                             if (relative.Length != 0)
-                                Directory.CreateDirectory(YandexBundleSource.LocalPath(staging, "/" + relative.TrimEnd('/')));
+                                Directory.CreateDirectory(WindowsFilePath.ForIo(YandexBundleSource.LocalPath(staging, "/" + relative.TrimEnd('/'))));
                             continue;
                         }
                         string destination = YandexBundleSource.LocalPath(staging, "/" + relative.TrimEnd('/'));
-                        Directory.CreateDirectory(Path.GetDirectoryName(destination));
-                        using (var output = new FileStream(destination, FileMode.CreateNew))
+                        Directory.CreateDirectory(WindowsFilePath.ForIo(Path.GetDirectoryName(destination)));
+                        using (var output = new FileStream(WindowsFilePath.ForIo(destination), FileMode.CreateNew))
                         {
                             ZipIntegrity.CopyEntry(entry, checksums[i], output, buffer, token, count =>
                             {
@@ -104,16 +140,7 @@ namespace ServiceTool
                     }
                     if(report!=null)report(new TransferProgress{Stage="Сохраняем распакованный комплект…",Bytes=written,Total=total});
                 }
-                token.ThrowIfCancellationRequested();
-                if(!replace||!Directory.Exists(target)) Directory.Move(staging,target);
-                else
-                {
-                    string previous=staging+"-old";
-                    Directory.Move(target,previous);
-                    try{Directory.Move(staging,target);}
-                    catch{Directory.Move(previous,target);throw;}
-                    CleanupPrevious(previous,report);
-                }
+                PublishDirectory(staging, target, staging + "-old", replace, token, report);
                 return target;
             }
             finally { CleanupFolder(staging,"Не удалось удалить временную папку: ",report); }

@@ -12,7 +12,6 @@ namespace ServiceTool
     internal static partial class LibraryDevExpress
     {
         internal const string FileName = "12.devexpress.7z";
-        internal const string Hash = "C8654B2D336E4CA1FCF6F75853BB07A562239F09B14472D97CD6F4BDF158BBBC";
         internal const string Removing = "Удаляем регистрацию библиотек...";
         private const string Installing = "Устанавливаем библиотеки...";
         private const string RegistryPath = @"SOFTWARE\BARS\Manager\DevExpress";
@@ -33,13 +32,68 @@ namespace ServiceTool
         [DllImport("fusion.dll")]
         private static extern int CreateAssemblyCache(out IAssemblyCache cache, int reserved);
 
-        internal static bool IsPackage(LibraryPackage package)
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibraryEx(string path, IntPtr reserved, int flags);
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Ansi)]
+        private static extern IntPtr GetProcAddress(IntPtr module, string name);
+        [DllImport("kernel32.dll")]
+        private static extern bool FreeLibrary(IntPtr module);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int CreateLegacyCache(out IAssemblyCache cache, int reserved);
+
+        internal static void VerifyPrerequisite(LibraryPackage package)
         {
-            return package.Kind == LibraryKind.Inno &&
-                   (package.Version == "15.1.4" || package.Version == "22.1.4") &&
-                   package.Id == LibraryDiscovery.Id(package) &&
-                   String.Equals(package.RelativePath, FileName, StringComparison.OrdinalIgnoreCase) &&
-                   String.Equals(package.Sha256, Hash, StringComparison.OrdinalIgnoreCase);
+            if (!IsArchive(package) || (package.Version != "8.2" && package.Version != "13.2.7")) return;
+            string identity = "System.Windows.Interactivity, Version=4.0.5.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35";
+            using (var cache = new AssemblyCache(ForVersion(package.Version), new[] { identity })) { }
+        }
+
+        private sealed class AssemblyCache : IDisposable
+        {
+            private readonly Profile profile;
+            private IntPtr module;
+            private IAssemblyCache modern, legacy;
+
+            internal AssemblyCache(Profile profile, IEnumerable<string> identities)
+            {
+                this.profile = profile;
+                try
+                {
+                    var scopes = identities.Select(id => UsesLegacyGac(profile, new AssemblyName(id))).Distinct().ToArray();
+                    if (scopes.Contains(false)) Marshal.ThrowExceptionForHR(CreateAssemblyCache(out modern, 0));
+                    if (scopes.Contains(true)) OpenLegacy();
+                }
+                catch { Dispose(); throw; }
+            }
+
+            private void OpenLegacy()
+            {
+                string folder = Environment.Is64BitProcess ? "Framework64" : "Framework";
+                string fusion = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    "Microsoft.NET", folder, "v2.0.50727", "fusion.dll");
+                module = LoadLibraryEx(fusion, IntPtr.Zero, 8); // LOAD_WITH_ALTERED_SEARCH_PATH
+                IntPtr entry = module == IntPtr.Zero ? IntPtr.Zero : GetProcAddress(module, "CreateAssemblyCache");
+                if (entry == IntPtr.Zero)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException("Не удалось открыть интерфейс GAC .NET Framework 2.0 для " + profile.Display +
+                        ". Включи .NET Framework 3.5 в разделе «Компоненты». Для установки без сети выбери " +
+                        "sources\\sxs с установочного носителя этой версии Windows. Код Windows " + error + ".");
+                }
+                var create = (CreateLegacyCache)Marshal.GetDelegateForFunctionPointer(entry, typeof(CreateLegacyCache));
+                Marshal.ThrowExceptionForHR(create(out legacy, 0));
+            }
+
+            internal IAssemblyCache For(string identity)
+            { return UsesLegacyGac(profile, new AssemblyName(identity)) ? legacy : modern; }
+
+            public void Dispose()
+            {
+                if (modern != null) { Marshal.ReleaseComObject(modern); modern = null; }
+                if (legacy != null) { Marshal.ReleaseComObject(legacy); legacy = null; }
+                if (module != IntPtr.Zero) { FreeLibrary(module); module = IntPtr.Zero; }
+            }
         }
 
         private static RegistryKey Machine()
@@ -58,7 +112,8 @@ namespace ServiceTool
         {
             var data = key == null ? null : key.GetValue(version) as string[];
             if (data == null) return null;
-            if (data.Length < 2 || (data[0] != "pending" && data[0] != "installed"))
+            if (data.Length < 2 || (data[0] != "pending" && data[0] != "installed") ||
+                data.Skip(1).Any(line => line.Length < 2 || (line[0] != '+' && line[0] != '-')))
                 throw new InvalidDataException("Не удалось прочитать запись установки DevExpress " + version);
             return new Receipt
             {
@@ -81,7 +136,14 @@ namespace ServiceTool
             return name.FullName + ", ProcessorArchitecture=" + name.ProcessorArchitecture;
         }
 
-        private static string RegisteredPath(string identity)
+        private static bool UsesLegacyGac(Profile profile, AssemblyName name)
+        {
+            // The 13.2.7 Silverlight Interactivity assembly is installed in the CLR 2.0 cache.
+            return profile.LegacyRuntime || (profile.Version == "13.2.7" && name.Name == "System.Windows.Interactivity" &&
+                name.Version.Equals(new Version(4, 0, 5, 0)));
+        }
+
+        private static string RegisteredPath(Profile profile, string identity)
         {
             var name = new AssemblyName(identity);
             string area = name.ProcessorArchitecture == ProcessorArchitecture.MSIL ? "GAC_MSIL" :
@@ -90,29 +152,30 @@ namespace ServiceTool
             string token = BitConverter.ToString(name.GetPublicKeyToken()).Replace("-", "").ToLowerInvariant();
             string culture = name.CultureInfo == null ? "" : name.CultureInfo.Name;
             string entry = name.Version + "_" + culture + "_" + token;
-            var modern = Path.Combine(windows, "Microsoft.NET", "assembly", area, name.Name, "v4.0_" + entry, name.Name + ".dll");
-            var legacy = Path.Combine(windows, "assembly", area, name.Name, entry, name.Name + ".dll");
-            return File.Exists(modern) ? modern : File.Exists(legacy) ? legacy : null;
+            string path = UsesLegacyGac(profile, name)
+                ? Path.Combine(windows, "assembly", area, name.Name, entry, name.Name + ".dll")
+                : Path.Combine(windows, "Microsoft.NET", "assembly", area, name.Name, "v4.0_" + entry, name.Name + ".dll");
+            return File.Exists(path) ? path : null;
         }
 
-        private static bool Registered(string identity) { return RegisteredPath(identity) != null; }
+        private static bool Registered(Profile profile, string identity) { return RegisteredPath(profile, identity) != null; }
 
         internal static LibraryCheck Check(LibraryPackage package)
         {
             if (!IsPackage(package)) return null;
+            var profile = ForVersion(package.Version);
             using (var machine = Machine())
             using (var key = machine.OpenSubKey(RegistryPath))
             {
                 var receipt = Read(key, package.Version);
                 if (receipt == null) return null;
-                if (receipt.Complete && receipt.Required.All(Registered))
+                if (receipt.Complete && receipt.Required.All(identity => Registered(profile, identity)) &&
+                    Inventory(profile).All(path => File.Exists(Path.Combine(InstallRoot, profile.Folder, path))))
                     return LibraryVersions.Known(package, package.Version, "Регистрация библиотек подтверждена");
                 return new LibraryCheck { Package = package, State = LibraryState.Missing, HasProduct = true,
                     Detail = "Установка прервана или часть библиотек отсутствует. Можно восстановить установку или удалить её." };
             }
         }
-
-        private static string Other(string version) { return version == "15.1.4" ? "22.1.4" : "15.1.4"; }
 
         private sealed class Legacy
         {
@@ -123,6 +186,7 @@ namespace ServiceTool
 
         private static Legacy LegacyRegistration(LibraryPackage package)
         {
+            var profile = ForVersion(package.Version);
             Legacy found = null;
             foreach (var view in LibraryDetection.Views())
             using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view))
@@ -130,7 +194,7 @@ namespace ServiceTool
             {
                 if (key == null || LibraryVersions.Compare(Convert.ToString(key.GetValue("DisplayVersion")), package.Version) != 0) continue;
                 string directory = Convert.ToString(key.GetValue("InstallLocation")).TrimEnd('\\');
-                if (!Path.IsPathRooted(directory) || !IdentityComparer.Equals(Path.GetFileName(directory), package.Name)) continue;
+                if (!Path.IsPathRooted(directory) || !profile.HasFolderName(Path.GetFileName(directory))) continue;
                 string expected = Path.Combine(directory, "unins000.exe");
                 if (!IdentityComparer.Equals(Convert.ToString(key.GetValue("UninstallString")).Trim().Trim('"'), expected)) continue;
                 bool missing = false;
@@ -147,12 +211,12 @@ namespace ServiceTool
         {
             if (!IsPackage(package)) return false;
             var legacy = LegacyRegistration(package);
-            return legacy == null ? Directory.Exists(Path.Combine(InstallRoot, package.Name)) : legacy.MissingUninstaller;
+            return legacy == null ? InstalledFolders(ForVersion(package.Version)).Any(Directory.Exists) : legacy.MissingUninstaller;
         }
 
         internal static LibraryCheck CheckRemainingFolder(LibraryPackage package)
         {
-            if (!CanRemoveWithoutInstaller(package) || !Directory.Exists(Path.Combine(InstallRoot, package.Name))) return null;
+            if (!CanRemoveWithoutInstaller(package) || !InstalledFolders(ForVersion(package.Version)).Any(Directory.Exists)) return null;
             return new LibraryCheck { Package = package, State = LibraryState.Missing, HasProduct = true,
                 Detail = "Папка библиотек найдена. Можно установить библиотеки или удалить папку выбранной версии." };
         }
@@ -169,10 +233,78 @@ namespace ServiceTool
                 uninstall.DeleteSubKeyTree(package.UninstallKey, false);
         }
 
-        internal static LibraryInstallResult Install(LibraryPackage package, string verified, Action<string> progress)
+        private static string ArchiveFolder(Profile profile, string extracted, bool combined)
         {
-            var legacy = LegacyRegistration(package);
-            if (legacy != null && !legacy.MissingUninstaller) legacy = null;
+            var matches = Directory.GetDirectories(extracted).Where(path => profile.HasFolderName(Path.GetFileName(path))).ToArray();
+            if (matches.Length == 1)
+            {
+                if (combined || (Directory.GetDirectories(extracted).Length == 1 && Directory.GetFiles(extracted).Length == 0))
+                    return matches[0];
+            }
+            if (!combined && matches.Length == 0 && File.Exists(SafePath(extracted, Inventory(profile)[0])))
+                return extracted;
+            throw new InvalidDataException("В архиве должна быть одна папка с библиотеками " + profile.Display + ".");
+        }
+
+        private static bool ExpectedIdentity(Profile profile, AssemblyName assembly, string file)
+        {
+            string name = Path.GetFileNameWithoutExtension(file);
+            if (profile.LegacyRuntime && LegacyWpfDesignNames.Contains(name))
+                name = name.Remove(name.IndexOf(".dll.", StringComparison.OrdinalIgnoreCase), 4);
+            if (!IdentityComparer.Equals(assembly.Name, name)) return false;
+            var token = BitConverter.ToString(assembly.GetPublicKeyToken() ?? new byte[0]).Replace("-", "").ToLowerInvariant();
+            return token == "b88d1754d700e49a" || token == "31bf3856ad364e35" || token == "4c3bc44151be4b47" ||
+                   token == "95fc6c5621878f0a" || token == "9b171c9fd64da1d1";
+        }
+
+        private static Dictionary<string, string> ArchiveAssemblies(Profile profile, string folder)
+        {
+            var files = new Dictionary<string, string>(IdentityComparer);
+            var version = new Version(profile.Version);
+            string core = "DevExpress.Data.v" + version.Major + "." + version.Minor;
+            foreach (string relative in Inventory(profile))
+            {
+                LibraryCancellation.Check();
+                string file = SafePath(folder, relative);
+                if (!File.Exists(file))
+                    throw new InvalidDataException("В " + profile.Display + " отсутствует библиотека " + relative + ".");
+                var assembly = AssemblyName.GetAssemblyName(file);
+                if (!ExpectedIdentity(profile, assembly, file) || (IdentityComparer.Equals(assembly.Name, core) &&
+                    (assembly.Version.Major != version.Major || assembly.Version.Minor != version.Minor ||
+                     (version.Build >= 0 && assembly.Version.Build != version.Build))))
+                    throw new InvalidDataException("В " + profile.Display + " найдена библиотека другой версии или с другим именем: " + relative + ".");
+                string identity = Identity(assembly);
+                string first;
+                if (!files.TryGetValue(identity, out first)) files.Add(identity, file);
+                else
+                {
+                    // The original 13.2.7 installer registers its Silverlight translations last.
+                    if (profile.Version == "13.2.7" && IdentityComparer.Equals(relative, @"Silverlight\ru\" + assembly.Name + ".dll") &&
+                        IdentityComparer.Equals(first, Path.Combine(folder, @"Framework\ru", assembly.Name + ".dll")))
+                    {
+                        files[identity] = file;
+                        continue;
+                    }
+                    if (!SameFile(file, first))
+                        throw new InvalidDataException("В архиве найдены разные сборки с одинаковым именем: " + relative + ".");
+                    if (IdentityComparer.Equals(assembly.Name, Path.GetFileNameWithoutExtension(file))) files[identity] = file;
+                }
+            }
+            return files;
+        }
+
+        internal static int ValidateExtracted(LibraryPackage package, string extracted)
+        {
+            var profile = ForVersion(package.Version);
+            if (!IsArchive(package)) throw new InvalidOperationException("Неизвестный архив DevExpress.");
+            return ArchiveAssemblies(profile, ArchiveFolder(profile, extracted, Combined(package.RelativePath))).Count;
+        }
+
+        internal static LibraryInstallResult Install(LibraryPackage package, string verified, Action<string> progress,
+            Func<LibraryInstallResult> removeLegacy)
+        {
+            if (!IsArchive(package)) throw new InvalidOperationException("Неизвестный архив DevExpress.");
+            var profile = ForVersion(package.Version);
             string extracted;
             var requested = LibraryCancellation.Current;
             using (var cancel = new CancellationTokenSource())
@@ -183,46 +315,47 @@ namespace ServiceTool
                 {
                     progress(Installing);
                     extracted = ToolArchives.Extract(verified, cancel.Token,
-                        p => { if (p.CleanupWarning) progress(p.Stage); }, false, "payload", package.Name);
+                        p => { if (p.CleanupWarning) progress(p.Stage); }, false, "payload",
+                        Combined(package.RelativePath) ? profile.Folder : null, useBundled7Zip: true);
                 }
                 finally { watcher.Dispose(done); done.WaitOne(); }
             }
             try
             {
-                string folder = Path.Combine(extracted, package.Name);
-                var files = new Dictionary<string, string>(IdentityComparer);
-                foreach (string relative in package.Version == "15.1.4" ? Files15 : Files22)
-                {
-                    string path = Path.Combine(folder, relative);
-                    files.Add(Identity(AssemblyName.GetAssemblyName(path)), path);
-                }
+                string folder = ArchiveFolder(profile, extracted, Combined(package.RelativePath));
+                var files = ArchiveAssemblies(profile, folder);
+                using (var cache = new AssemblyCache(profile, files.Keys))
                 using (var machine = Machine())
                 using (var key = machine.CreateSubKey(RegistryPath))
                 {
-                    var other = Read(key, Other(package.Version));
+                    var legacy = LegacyRegistration(package);
+                    if (legacy != null && !legacy.MissingUninstaller)
+                    {
+                        var result = removeLegacy();
+                        if (result != null) return result;
+                        legacy = LegacyRegistration(package);
+                        if (legacy != null && !legacy.MissingUninstaller)
+                            throw new IOException("Сначала выполни переустановку " + profile.Display + " из менеджера библиотек.");
+                    }
+                    var peerOwnership = new HashSet<string>(Peers(profile).Select(peer => Read(key, peer.Version))
+                        .Where(other => other != null).SelectMany(other => other.Owned), IdentityComparer);
                     var previous = Read(key, package.Version);
                     var receipt = new Receipt { Required = files.Keys.ToArray(), Owned = new HashSet<string>(IdentityComparer) };
                     foreach (string id in files.Keys)
-                        if ((previous != null && previous.Owned.Contains(id)) || (other != null && other.Owned.Contains(id)) ||
-                            !Registered(id) || legacy != null && SameLegacyFile(legacy, folder, files[id]))
+                        if ((previous != null && previous.Owned.Contains(id)) || peerOwnership.Contains(id) ||
+                            !Registered(profile, id) || legacy != null && SameLegacyFile(legacy, folder, files[id]))
                             receipt.Owned.Add(id);
                     Save(key, package.Version, receipt);
-                    PublishFiles(package, folder);
-                    IAssemblyCache cache;
-                    Marshal.ThrowExceptionForHR(CreateAssemblyCache(out cache, 0));
-                    try
+                    PublishFiles(profile, folder);
+                    foreach (var file in files)
                     {
-                        foreach (var file in files)
-                        {
-                            LibraryCancellation.Check();
-                            if (!Registered(file.Key)) Marshal.ThrowExceptionForHR(cache.InstallAssembly(0, file.Value, IntPtr.Zero));
-                        }
-                        if (!receipt.Required.All(Registered)) throw new IOException("Часть сборок DevExpress не зарегистрировалась.");
-                        receipt.Complete = true;
-                        Save(key, package.Version, receipt);
-                        RemoveLegacyRegistration(package, legacy);
+                        LibraryCancellation.Check();
+                        if (!Registered(profile, file.Key)) Marshal.ThrowExceptionForHR(cache.For(file.Key).InstallAssembly(0, file.Value, IntPtr.Zero));
                     }
-                    finally { Marshal.ReleaseComObject(cache); }
+                    if (!receipt.Required.All(id => Registered(profile, id))) throw new IOException("Часть сборок DevExpress не зарегистрировалась.");
+                    receipt.Complete = true;
+                    Save(key, package.Version, receipt);
+                    RemoveLegacyRegistration(package, legacy);
                 }
                 return Result(LibraryState.Installed, "Установка подтверждена повторной проверкой");
             }
@@ -261,9 +394,9 @@ namespace ServiceTool
             return full;
         }
 
-        private static void PublishFiles(LibraryPackage package, string folder)
+        private static void PublishFiles(Profile profile, string folder)
         {
-            string target = Path.Combine(InstallRoot, package.Name);
+            string target = Path.Combine(InstallRoot, profile.Folder);
             var copies = new Dictionary<string, string>(IdentityComparer);
             foreach (string source in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
             {
@@ -271,7 +404,9 @@ namespace ServiceTool
                 string relative = source.Substring(folder.Length + 1);
                 string name = Path.GetFileName(source);
                 if (IdentityComparer.Equals(name, "gacutil.exe") || IdentityComparer.Equals(name, "gacutil.exe.config") ||
-                    IdentityComparer.Equals(name, "gacutlrc.dll")) continue;
+                    IdentityComparer.Equals(name, "gacutlrc.dll") ||
+                    (name.StartsWith("unins", StringComparison.OrdinalIgnoreCase) &&
+                    (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".dat", StringComparison.OrdinalIgnoreCase)))) continue;
                 string path = SafePath(target, relative);
                 if (File.Exists(path))
                 {
@@ -298,10 +433,20 @@ namespace ServiceTool
 
         internal static void DeleteVersionFolder(string parent, string version)
         {
-            if (version != "15.1.4" && version != "22.1.4") throw new ArgumentException("Неизвестная версия DevExpress.");
-            string folder = SafePath(parent, "DevExpress " + version);
-            if (Directory.Exists(folder)) DeleteTree(folder);
+            var profile = ForVersion(version);
+            if (profile == null) throw new ArgumentException("Неизвестная версия DevExpress.");
+            foreach (string name in new[] { profile.Folder, profile.Display }.Distinct(IdentityComparer))
+            {
+                string folder = SafePath(parent, name);
+                if (Directory.Exists(folder)) DeleteTree(folder);
+            }
         }
+
+        private static IEnumerable<string> InstalledFolders(Profile profile)
+        { return new[] { profile.Folder, profile.Display }.Distinct(IdentityComparer).Select(name => Path.Combine(InstallRoot, name)); }
+
+        private static IEnumerable<Profile> Peers(Profile profile)
+        { return Profiles.Where(peer => !Object.ReferenceEquals(profile, peer) && peer.LegacyRuntime == profile.LegacyRuntime); }
 
         private static void DeleteTree(string folder)
         {
@@ -322,21 +467,20 @@ namespace ServiceTool
             Directory.Delete(folder, false);
         }
 
-        private static Receipt ReadLegacyFiles(LibraryPackage package, string folder)
+        private static Receipt ReadLegacyFiles(Profile profile, string folder, ISet<string> onlyNames = null)
         {
             var identities = new HashSet<string>(IdentityComparer);
-            foreach (string relative in package.Version == "15.1.4" ? Files15 : Files22)
+            foreach (string relative in Inventory(profile))
             {
                 LibraryCancellation.Check();
+                if (onlyNames != null && !onlyNames.Contains(Path.GetFileNameWithoutExtension(relative))) continue;
                 string file = SafePath(folder, relative);
                 if (!File.Exists(file)) continue;
                 AssemblyName assembly;
                 try { assembly = AssemblyName.GetAssemblyName(file); }
                 catch (BadImageFormatException) { continue; }
-                if (!IdentityComparer.Equals(assembly.Name, Path.GetFileNameWithoutExtension(file))) continue;
-                var token = BitConverter.ToString(assembly.GetPublicKeyToken() ?? new byte[0]).Replace("-", "").ToLowerInvariant();
-                if (token != "b88d1754d700e49a" && token != "31bf3856ad364e35" && token != "4c3bc44151be4b47") continue;
-                string identity = Identity(assembly), installed = RegisteredPath(identity);
+                if (!ExpectedIdentity(profile, assembly, file)) continue;
+                string identity = Identity(assembly), installed = RegisteredPath(profile, identity);
                 if (installed != null && SameFile(file, installed)) identities.Add(identity);
             }
             return new Receipt { Required = identities.ToArray(), Owned = identities };
@@ -344,6 +488,7 @@ namespace ServiceTool
 
         internal static LibraryInstallResult Remove(LibraryPackage package, Action<string> progress)
         {
+            var profile = ForVersion(package.Version);
             var legacy = LegacyRegistration(package);
             using (var machine = Machine())
             using (var key = machine.CreateSubKey(RegistryPath))
@@ -352,41 +497,49 @@ namespace ServiceTool
                 if (receipt == null)
                 {
                     if (!CanRemoveWithoutInstaller(package)) return null;
-                    receipt = ReadLegacyFiles(package, legacy == null ? Path.Combine(InstallRoot, package.Name) : legacy.Directory);
+                    var owned = new HashSet<string>((legacy == null ? InstalledFolders(profile) : new[] { legacy.Directory })
+                        .Where(Directory.Exists).SelectMany(folder => ReadLegacyFiles(profile, folder).Owned), IdentityComparer);
+                    receipt = new Receipt { Required = owned.ToArray(), Owned = owned };
                 }
                 if (legacy != null && !legacy.MissingUninstaller)
                     throw new IOException("Старый деинсталлятор снова доступен. Требуется повторная проверка.");
-                var other = Read(key, Other(package.Version));
-                var keep = new HashSet<string>(other == null ? new string[0] : other.Required, IdentityComparer);
-                var otherPackage = LibraryCatalog.All().First(p => IsPackage(p) && p.Version == Other(package.Version));
-                if (LegacyRegistration(otherPackage) != null || Directory.Exists(Path.Combine(InstallRoot, otherPackage.Name)))
-                    keep.UnionWith(receipt.Required.Where(id => new AssemblyName(id).Name == "System.Windows.Interactivity"));
-                progress(Removing);
-                IAssemblyCache cache;
-                Marshal.ThrowExceptionForHR(CreateAssemblyCache(out cache, 0));
-                try
+                var keep = new HashSet<string>(IdentityComparer);
+                var peers = Peers(profile).ToDictionary(peer => peer, peer => Read(key, peer.Version));
+                var names = new HashSet<string>(receipt.Owned.Select(id => new AssemblyName(id).Name), IdentityComparer);
+                foreach (var peer in peers)
                 {
-                    foreach (string id in receipt.Owned)
+                    if (peer.Value != null) { keep.UnionWith(peer.Value.Required); continue; }
+                    var otherLegacy = LegacyRegistration(peer.Key.Package(peer.Key.Archive));
+                    var folders = (otherLegacy == null ? InstalledFolders(peer.Key) : new[] { otherLegacy.Directory }).Where(Directory.Exists).ToArray();
+                    foreach (string folder in folders) keep.UnionWith(ReadLegacyFiles(peer.Key, folder, names).Required);
+                    if (folders.Length > 0 && profile.Order >= 11 && peer.Key.Order >= 11)
+                        keep.UnionWith(receipt.Required.Where(id => new AssemblyName(id).Name == "System.Windows.Interactivity"));
+                }
+                progress(Removing);
+                string[] remove = receipt.Owned.Where(id => !keep.Contains(id) && Registered(profile, id)).ToArray();
+                if (remove.Length > 0)
+                using (var cache = new AssemblyCache(profile, remove))
+                {
+                    foreach (string id in remove)
                     {
                         LibraryCancellation.Check();
-                        if (keep.Contains(id) || !Registered(id)) continue;
                         int disposition;
-                        Marshal.ThrowExceptionForHR(cache.UninstallAssembly(0, id.Replace(", ", ","), IntPtr.Zero, out disposition));
-                        if (Registered(id))
+                        Marshal.ThrowExceptionForHR(cache.For(id).UninstallAssembly(0, id.Replace(", ", ","), IntPtr.Zero, out disposition));
+                        if (Registered(profile, id))
                             throw new IOException("Не удалось снять регистрацию сборки " + new AssemblyName(id).Name);
                     }
-                    if (other != null)
-                    {
-                        other.Owned.UnionWith(receipt.Owned.Where(keep.Contains));
-                        Save(key, Other(package.Version), other);
-                    }
-                    RemoveInstalledFolder(package);
-                    RemoveLegacyRegistration(package, legacy);
-                    key.DeleteValue(package.Version + ".files", false);
-                    key.DeleteValue(package.Version, false);
-                    key.Flush();
                 }
-                finally { Marshal.ReleaseComObject(cache); }
+                foreach (var peer in peers.Where(item => item.Value != null))
+                {
+                    var required = new HashSet<string>(peer.Value.Required, IdentityComparer);
+                    peer.Value.Owned.UnionWith(receipt.Owned.Where(required.Contains));
+                    Save(key, peer.Key.Version, peer.Value);
+                }
+                RemoveInstalledFolder(package);
+                RemoveLegacyRegistration(package, legacy);
+                key.DeleteValue(package.Version + ".files", false);
+                key.DeleteValue(package.Version, false);
+                key.Flush();
                 return Result(LibraryState.Missing, "Регистрация библиотек снята");
             }
         }

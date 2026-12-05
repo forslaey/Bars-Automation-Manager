@@ -12,6 +12,8 @@ namespace ServiceTool
     {
         public const int RollbackFailed = 1003; // ERROR_CAN_NOT_COMPLETE; startup rollback needs manual verification.
         [DllImport("advapi32.dll",SetLastError=true)] [return:MarshalAs(UnmanagedType.Bool)] private static extern bool DeleteService(IntPtr service);
+        private const string DkLinkMarkServiceName = "DKLinkMark";
+        private const int ServiceDoesNotExist = 1060;
         private const int InvalidParameter = 87;
         private const int Timeout = 1460;
         private const int WaitMilliseconds = 30000;
@@ -55,6 +57,10 @@ namespace ServiceTool
         private static extern IntPtr OpenSCManager(string machine, string database, uint access);
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr OpenService(IntPtr scm, string name, uint access);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateService(IntPtr scm, string name, string displayName, uint access,
+            uint type, uint startType, uint errorControl, string binaryPath, string group, IntPtr tag,
+            string dependencies, string account, string password);
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern bool CloseServiceHandle(IntPtr handle);
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -199,6 +205,76 @@ namespace ServiceTool
                 if (service != IntPtr.Zero) CloseServiceHandle(service);
                 CloseServiceHandle(scm);
             }
+        }
+
+        internal static void RegisterDkLinkMark(ServiceInstallProfile profile, string password)
+        {
+            string path = ServiceInstallProfile.NormalizeExecutable(profile.ExecutablePath);
+            if (!ServiceInstallProfile.IsDkLinkMark(path))
+                throw new ArgumentException("Выбери DKLinkMark.exe.");
+            string directory = Path.GetDirectoryName(path);
+            foreach (string file in new[] { path, Path.Combine(directory, "DKLinkMark.dll"),
+                Path.Combine(directory, "DKLinkMark.runtimeconfig.json") })
+            {
+                if (!File.Exists(file))
+                    throw new FileNotFoundException("В комплекте DKLinkMark отсутствует файл " + Path.GetFileName(file) + ".", file);
+            }
+            string account = DkLinkMarkAccount(profile.Account, profile.UserName);
+            if (profile.Account == InstallAccountKind.User && String.IsNullOrEmpty(password))
+                throw new ArgumentException("Введи пароль учётной записи Windows.");
+            if (profile.Account != InstallAccountKind.User) password = null;
+
+            IntPtr scm = OpenSCManager(null, null, 0x0001u | 0x0002u);
+            if (scm == IntPtr.Zero) throw NativeError();
+            IntPtr service = IntPtr.Zero;
+            try
+            {
+                // Register as demand-start until the remaining settings can be applied.
+                const uint queryAndChangeConfigAndDelete = 0x0001u | 0x0002u | 0x00010000u;
+                const uint ownProcess = 0x10, demandStart = 3, autoStart = 2, normalError = 1;
+                service = CreateService(scm, DkLinkMarkServiceName, DkLinkMarkServiceName, queryAndChangeConfigAndDelete,
+                    ownProcess, demandStart, normalError, "\"" + path + "\"", null, IntPtr.Zero, null, account, password);
+                if (service == IntPtr.Zero) throw NativeError();
+                try
+                {
+                    WriteStartType(service, autoStart);
+                    WriteDelayed(service, true);
+                    StartupConfiguration current = ReadStartup(service);
+                    if (current.StartType != autoStart || !current.Delayed)
+                        throw new InvalidOperationException("Windows не подтвердила отложенный автозапуск DKLinkMark.");
+                }
+                catch (Exception error)
+                {
+                    if (!DeleteService(service))
+                        throw new InvalidOperationException("Не удалось откатить новую регистрацию DKLinkMark. " +
+                            NativeError().Message, error);
+                    throw;
+                }
+            }
+            finally
+            {
+                if (service != IntPtr.Zero) CloseServiceHandle(service);
+                CloseServiceHandle(scm);
+            }
+        }
+
+        internal static string DkLinkMarkAccount(InstallAccountKind account, string userName)
+        {
+            switch (account)
+            {
+                case InstallAccountKind.LocalSystem: return null;
+                case InstallAccountKind.LocalService: return @"NT AUTHORITY\LocalService";
+                case InstallAccountKind.NetworkService: return @"NT AUTHORITY\NetworkService";
+                case InstallAccountKind.User: return userName;
+                default: throw new ArgumentOutOfRangeException("account");
+            }
+        }
+
+        internal static void RemoveDkLinkMark(string executable)
+        {
+            if (!ServiceInstallProfile.IsDkLinkMark(executable)) throw new ArgumentException("Выбери DKLinkMark.exe.");
+            try { Execute(DkLinkMarkServiceName, "delete-matching", EncodeExpectedExecutable(executable)); }
+            catch (Win32Exception error) { if (error.NativeErrorCode != ServiceDoesNotExist) throw; }
         }
 
         internal enum RunningStep { Done, Wait, Start, Stop, Invalid }

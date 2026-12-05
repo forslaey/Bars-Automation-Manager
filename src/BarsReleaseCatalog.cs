@@ -129,31 +129,14 @@ namespace ServiceTool
             string staging = Path.Combine(folder, ".bars-" + Guid.NewGuid().ToString("N").Substring(0, 12) + ".tmp");
             try
             {
-                Read("/api/artifacts/" + item.artifactId + "/download", null, token, response =>
-                {
-                    long expected = item.sizeBytes > 0 ? item.sizeBytes : response.ContentLength;
-                    if (expected > 0 && response.ContentLength > 0 && expected != response.ContentLength)
-                        throw new InvalidDataException("Размер файла не совпадает с каталогом.");
-                    using (var input = response.GetResponseStream())
-                    using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    {
-                        var buffer = new byte[65536];
-                        int read;
-                        while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
-                        {
-                            token.ThrowIfCancellationRequested();
-                            output.Write(buffer, 0, read);
-                            report(new TransferProgress { Stage = "Скачиваем пакет", File = item.fileName, Key = item.fileName,
-                                Bytes = output.Length, NetworkBytes = output.Length, Total = expected,
-                                Overall = expected > 0 ? Math.Min(.99, (double)output.Length / expected) : -1 });
-                        }
-                        if (output.Length == 0)
-                            throw new InvalidDataException(services ? "Архив пуст или повреждён." : "Файл установщика пуст.");
-                        if (expected > 0 && expected != output.Length)
-                            throw new InvalidDataException("Файл скачан не полностью.");
-                    }
-                    return true;
-                }, "Не удалось скачать файл с официального репозитория.");
+                string identity=String.Join("|","bars",item.artifactId,item.Version,item.sha256,item.sizeBytes);
+                SoftwarePartialDownload.Transfer(item.fileName,identity,SoftwarePartialDownload.Cache(folder,identity),staging,
+                    token,report,null,(attempt,offset,etag,read)=>SoftwarePartialDownload.Http(
+                        new Uri(Endpoint+"/api/artifacts/"+item.artifactId+"/download"),attempt,offset,etag,read,
+                        request=>{request.CookieContainer=cookies;request.AllowAutoRedirect=false;}),
+                    item.sizeBytes>0?item.sizeBytes:-1,item.sizeBytes>0?item.sizeBytes:8L*1024*1024*1024,
+                    !String.IsNullOrEmpty(item.sha256));
+                if(new FileInfo(staging).Length==0)throw new InvalidDataException("Скачанный файл пуст.");
                 report(new TransferProgress { Stage = "Проверяем скачанный файл", File = item.fileName });
                 if (services)
                 {

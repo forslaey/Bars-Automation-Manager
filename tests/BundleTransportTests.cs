@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -28,11 +28,11 @@ namespace ServiceTool
    var file=new BundleRemoteFile {Path="/fixture.bin",Size=data.Length,Sha256=Hash(data)};
    var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((IPEndPoint)listener.LocalEndpoint).Port;int requests=0;
    var server=Task.Run(()=>{
-    int needed=mode=="bad"?4:mode=="retry"||mode=="short"?2:1;
+    int needed=mode=="bad"?4:mode=="retry"||mode=="short"||mode=="malformed"?2:1;
     for(int n=0;n<needed;n++)using(var client=listener.AcceptTcpClient())using(var stream=client.GetStream())
     {
      requests++;string headers="";int b;while((b=stream.ReadByte())>=0){headers+=(char)b;if(headers.EndsWith("\r\n\r\n"))break;}
-     bool retry=mode=="retry"&&n==0;int offset=mode=="range"||mode=="malformed"?12000:mode=="short"&&n>0?12000:0;
+     bool retry=mode=="retry"&&n==0;int offset=mode=="range"||mode=="malformed"&&n==0?12000:mode=="short"&&n>0?12000:0;
      if(mode=="range")Check(headers.IndexOf("Range: bytes=12000-",StringComparison.OrdinalIgnoreCase)>=0,"Range header");
      string response=retry?"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n":"HTTP/1.1 "+(offset>0?"206 Partial Content":"200 OK")+"\r\nContent-Length: "+(data.Length-offset)+"\r\n"+(offset>0?"Content-Range: bytes "+offset+"-"+(data.Length-1)+"/"+(mode=="malformed"?data.Length+1:data.Length)+"\r\n":"")+"Connection: close\r\n\r\n";
      byte[] prefix=System.Text.Encoding.ASCII.GetBytes(response);stream.Write(prefix,0,prefix.Length);
@@ -46,10 +46,11 @@ namespace ServiceTool
     try{new BundleTransfer((f,t)=>new Uri("http://127.0.0.1:"+port+"/fixture")).Download(file,root,null,x=>{lastProgress=x;if(x==file.Size&&!File.Exists(BundleFolders.PackageDestination(root,file.Path)))earlyComplete=true;},CancellationToken.None,n=>network+=n,null);}catch(IOException){failed=true;}
     Check(server.Wait(10000),"Server completed");
     string target=BundleFolders.PackageDestination(root,file.Path);
-    if(mode=="bad"||mode=="malformed")Check(failed&&!File.Exists(target),"Invalid content not published");
+    if(mode=="bad")Check(failed&&!File.Exists(target),"Invalid content not published");
     else{Check(!failed&&File.Exists(target),"Published "+mode);Check(Path.GetDirectoryName(target)==Path.Combine(root,"_libraries")&&BundlePublication.Matches(root,file,CancellationToken.None),"Saves and validates the same local package path");Check(YandexBundleSource.Hash(target,CancellationToken.None)==file.Sha256,"Verified "+mode);}
     Check(!earlyComplete,"No completion before verified publication");if(!failed){Check(lastProgress==file.Size,"Final progress complete");Check(network==data.Length-(mode=="range"?12000:0),"Network bytes exclude resumed prefix");}
     if(mode=="short")Check(requests==2,"Short response resumed automatically");
+    if(mode=="malformed")Check(requests==2,"A malformed range triggers a clean request from zero");
     if(mode=="retry")Check(requests==2,"Retry count");
    }finally{listener.Stop();}
   }

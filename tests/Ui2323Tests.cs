@@ -33,8 +33,8 @@ namespace ServiceTool
                     {
                         form.ClientSize=size;Application.DoEvents();
                         Check(form.RectangleToScreen(form.ClientRectangle).Contains(back.RectangleToScreen(back.ClientRectangle)),"Back immediately reachable without outer scroll");
-                        Check(back.PointToScreen(Point.Empty).Y>=log.PointToScreen(new Point(0,log.Height)).Y,"Journal above footer");
-                        Check(!All(form).OfType<FillContentPanel>().Any(p=>p.Contains(back)||p.Contains(log)),"Navigation and journal never scroll with working area");
+                        Check(!log.Visible,"Detached journal takes no space above the footer");
+                        Check(!All(form).OfType<FillContentPanel>().Any(p=>p.Contains(back)),"Navigation never scrolls with working area");
                         int required=grid.ColumnHeadersHeight+grid.Rows.Cast<DataGridViewRow>().Sum(row=>row.Height);
                         if(grid.ClientSize.Height>=required)Check(grid.DisplayedRowCount(false)==5,"Five rows visible when their measured height fits");
                         else {
@@ -49,8 +49,11 @@ namespace ServiceTool
                 using(var form=new MainForm(null,true)){
                     form.SetTheme(dark,false);Show(form);var log=Field<TextBox>(form,"log");int initial=log.TextLength;
                     for(int i=0;i<30;i++)form.GetType().GetMethod("AppendLog",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(form,new object[]{"Проверка действия "+i});
-                    Check(log.TextLength>initial&&((JournalTextBox)log).FirstVisibleLine>0,"Service action log automatically follows newest entry");
-                    Check(All(form).OfType<Label>().Any(c=>c.Text=="Журнал текущего сеанса"),"Session journal heading retained");Capture(form,"services2323-"+dark);
+                    All(form).OfType<Button>().Single(b=>b.Text=="Показать журнал").PerformClick(); Application.DoEvents();
+                    var journal=form.OwnedForms.Single();
+                    var live=All(journal).OfType<JournalTextBox>().Single();
+                    Check(log.TextLength>initial && live.Text==log.Text && live.FirstVisibleLine>0,"Service action log automatically follows newest entry");
+                    Check(journal.Text=="Журнал текущего сеанса","Session journal heading retained"); journal.Close(); Capture(form,"services2323-"+dark);
                 }
                 using(var hub=new ManagerHub()){hub.SetTheme(dark,false);Show(hub);Capture(hub,"hub2323-"+dark);}
                 foreach(float scale in new[]{1.25F,1.5F,2F})using(var form=new SoftwareManagerForm(true))
@@ -59,8 +62,9 @@ namespace ServiceTool
                     form.WindowState=FormWindowState.Maximized;Application.DoEvents();form.PerformLayout();Application.DoEvents();
                     var back=Field<BrandButton>(form,"back");var log=Field<JournalTextBox>(form,"journal");
                     Check(form.RectangleToScreen(form.ClientRectangle).Contains(back.RectangleToScreen(back.ClientRectangle)),"Back remains on screen at large text scale");
-                    Check(form.RectangleToScreen(form.ClientRectangle).Contains(log.RectangleToScreen(log.ClientRectangle)),"Journal remains on screen at large text scale");
-                    var work=All(form).OfType<FillContentPanel>().Single();work.AutoScrollPosition=new Point(0,Int32.MaxValue);Application.DoEvents();
+                    Check(!log.Visible,"Detached journal takes no table space at large text scale");
+                    var grid=Field<ServiceGrid>(form,"grid");grid.TouchPan(new Point(40,120),true,false);
+                    grid.TouchPan(new Point(40,20),false,true);Application.DoEvents();
                     Check(form.RectangleToScreen(form.ClientRectangle).Contains(back.RectangleToScreen(back.ClientRectangle)),"Scrolling work area never moves navigation");
                 }
                 foreach(string text in new[]{"Перезагрузить компьютер сейчас?\r\nСохрани открытые документы.",LibraryManagerForm.CancelWarning})

@@ -4,6 +4,11 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -15,13 +20,179 @@ namespace ServiceTool
         private static void Check(bool value,string message){if(!value)throw new Exception(message);count++;}
         private static void Reject(Action action,string message){try{action();}catch(Exception){count++;return;}throw new Exception(message);}
         private static IEnumerable<Control> Children(Control parent){foreach(Control child in parent.Controls){yield return child;foreach(var nested in Children(child))yield return nested;}}
+        private static void CheckPackageSources()
+        {
+            var local = new SoftwarePackage { Version = "9.8", Architecture = "x64", Source = "Локальный _soft" };
+            var official = new SoftwarePackage { Version = "9.8.0", Architecture = "x64", Source = "Официальный релиз на GitHub" };
+            var yandex = new SoftwarePackage { Version = "0.0", Architecture = "x64", Source = "Яндекс Диск", Sha256 = new string('A', 64) };
+            Check(SoftwareManagerForm.FormatAvailability(local, local, null).EndsWith(" / Локальный комплект"),
+                "Only local packages use the usual local source caption");
+            Check(SoftwareManagerForm.FormatAvailability(official, null, official).EndsWith(" / Официальный релиз на GitHub"),
+                "An online-only package lists the checked official source");
+            Check(SoftwareManagerForm.FormatAvailability(official, local, official).EndsWith(" / Локальный комплект / Официальный релиз на GitHub"),
+                "Matching versions present both local and official sources");
+            official.Version = "10.0";
+            var descriptions = SoftwareManagerForm.FormatAvailability(official, local, official).Split(new[] { "\r\n" }, StringSplitOptions.None);
+            Check(descriptions.Length == 2 && descriptions[0].StartsWith("10.0,") &&
+                descriptions[0].EndsWith(official.Source) && descriptions[1].StartsWith("9.8,") &&
+                descriptions[1].EndsWith(PackageSourceLabels.LocalBundle), "Different versions retain their respective sources");
+            local.Sha256 = yandex.Sha256;
+            Check(SoftwareManagerForm.FormatAvailability(local, local, yandex).EndsWith(" / Локальный комплект / Яндекс Диск"),
+                "The same archive by SHA-256 lists both sources when the catalogue has no version");
+        }
+
         private static void Show(Form form){form.ShowInTaskbar=false;form.StartPosition=FormStartPosition.Manual;form.Location=form is SoftwareRemoteDialog ? Screen.PrimaryScreen.WorkingArea.Location : new Point(-20000,-20000);form.Show();Application.DoEvents();}
+        private static void CheckDownloadCancellation()
+        {
+            foreach(bool stallAfterHeaders in new[]{false,true})
+            using(var cancel=new CancellationTokenSource())
+            using(var waiting=new ManualResetEventSlim())
+            {
+                var server=new TcpListener(IPAddress.Loopback,0);
+                server.Start();
+                var peer=Task.Run(()=>
+                {
+                    using(var client=server.AcceptTcpClient())
+                    using(var stream=client.GetStream())
+                    {
+                        if(stallAfterHeaders)
+                        {
+                            byte[] header=Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n");
+                            stream.Write(header,0,header.Length);
+                        }
+                        else waiting.Set();
+                        Thread.Sleep(2600);
+                    }
+                });
+                try
+                {
+                    var request=(HttpWebRequest)WebRequest.Create("http://"+server.LocalEndpoint+"/installer.msi");
+                    request.Proxy=null;
+                    request.Timeout=request.ReadWriteTimeout=10000;
+                    var download=Task.Run(()=>
+                    {
+                        try
+                        {
+                            return SoftwareSources.ReadResponse(request,cancel.Token,response=>
+                            {
+                                waiting.Set();
+                                using(var input=response.GetResponseStream())return input.ReadByte();
+                            });
+                        }
+                        catch(OperationCanceledException){return -2;}
+                    });
+                    Check(waiting.Wait(2000),"The local server reached the stalled download phase");
+                    cancel.Cancel();
+                    Check(download.Wait(1800)&&download.Result==-2,
+                        "Cancellation interrupts the HTTP request before its timeout or the server closing");
+                }
+                finally{server.Stop();peer.Wait(4000);}
+            }
+
+            using(var form=new SoftwareManagerForm(true))
+            using(var cancel=new CancellationTokenSource())
+            {
+                Show(form);
+                var fields=BindingFlags.Instance|BindingFlags.NonPublic;
+                typeof(SoftwareManagerForm).GetField("busy",fields).SetValue(form,true);
+                typeof(SoftwareManagerForm).GetField("downloadCancellation",fields).SetValue(form,cancel);
+                Children(form).OfType<BrandButton>().Single(button=>button.Text=="Закрыть").PerformClick();
+                Check(form.IsDisposed&&cancel.IsCancellationRequested,
+                    "Closing the module during a download immediately cancels and releases the window");
+            }
+        }
+
+        private static void CheckBandicamShortcut()
+        {
+            string root=Path.Combine(Path.GetTempPath(),"bars-bandicam-link-"+Guid.NewGuid().ToString("N"));
+            string desktop=Path.Combine(root,"Desktop");
+            string executable=Path.Combine(Directory.CreateDirectory(root).FullName,"bdcam.exe");
+            File.WriteAllText(executable,"inert shortcut target");
+            try
+            {
+                foreach(string id in new[]{"winrar","startallback"})
+                    Check(!SoftwareManagerForm.CreateServiceShortcut(new SoftwareCheck{Id=id,State=LibraryState.Installed},desktop),
+                        id+" does not get a shortcut");
+                var bandicam=new SoftwareCheck{Id="bandicam",Executable=executable,State=LibraryState.Unknown};
+                Check(!SoftwareManagerForm.CreateServiceShortcut(bandicam,desktop),"Unconfirmed Bandicam does not get a shortcut");
+                bandicam.State=LibraryState.Installed;
+                Check(SoftwareManagerForm.CreateServiceShortcut(bandicam,desktop),"Confirmed Bandicam gets a shortcut");
+                SoftwareManagerForm.CreateServiceShortcut(bandicam,desktop);
+                string path=Directory.GetFiles(desktop,"*.lnk").Single();
+                Check(Path.GetFileName(path)=="Bandicam.lnk","Repeated installation keeps one Bandicam shortcut");
+                object shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true)), link=null;
+                try
+                {
+                    link=shell.GetType().InvokeMember("CreateShortcut",BindingFlags.InvokeMethod,null,shell,new object[]{path});
+                    Check(Convert.ToString(link.GetType().InvokeMember("TargetPath",BindingFlags.GetProperty,null,link,null))==executable,
+                        "Bandicam shortcut targets the installed executable");
+                    Check(Convert.ToString(link.GetType().InvokeMember("IconLocation",BindingFlags.GetProperty,null,link,null)).Replace(", ",",")==executable+",0",
+                        "Bandicam shortcut uses its application icon");
+                }
+                finally
+                {
+                    if(link!=null)System.Runtime.InteropServices.Marshal.FinalReleaseComObject(link);
+                    System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);
+                }
+            }
+            finally { Directory.Delete(root,true); }
+        }
+
         [STAThread] public static int Main()
         {
             Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
             try
             {
+                CheckPackageSources();
                 Check(SoftwareCatalog.Apps.Length==5&&!SoftwareCatalog.Apps.Any(a=>a.Id.Contains("atol")),"Only four requested programs, no ATOL");
+                Check(SoftwareDetection.DisplayVersion("winrar","WinRAR 7.30 бета 1 (64-разрядная)",new Version("7.30.1"))=="7.30 beta 1",
+                    "WinRAR shows its registered beta label rather than a numeric build suffix");
+                Check(SoftwareDetection.DisplayVersion("bandicam","Bandicam 27.0.6.2686",new Version("27.0.6.2686"))=="27.0.6 (сборка 2686)",
+                    "Bandicam separates the release number and build");
+                var known=SoftwareCatalog.Find("bandicam").Installers[0];
+                var current=SoftwareCatalog.Find("bandicam").FindInstaller("Bandicam 27.0.7.2687.exe");
+                var cloud=new BundleRemoteFile {Path=ServiceSoftwareSource.Branch+"/"+known.Name,Sha256=known.Sha256.ToLowerInvariant()};
+                var listed=ServiceSoftwareSource.Packages(new[]{cloud},_=>{});
+                Check(listed.Length==1 && listed[0].YandexFile==cloud && listed[0].Version==known.Version,
+                    "Yandex catalog uses the approved version, checksum and download metadata");
+                var currentCloud=new BundleRemoteFile {Path=ServiceSoftwareSource.Branch+"/"+current.Name,Sha256=current.Sha256};
+                Check(ServiceSoftwareSource.Packages(new[]{cloud,currentCloud},_=>{}).Single().Version=="27.0.7.2687",
+                    "The newest verified Bandicam build wins when both versions are available");
+                cloud.Sha256=new string('a',64);
+                Check(ServiceSoftwareSource.Packages(new[]{cloud},_=>{}).Length==0,"A different installer with the same name is not approved");
+                foreach (var app in SoftwareCatalog.ServiceApps.Where(definition => definition.Installers != null))
+                {
+                    var archive = app.Installers.Single(profile => profile.PayloadName != null);
+                    var executable = app.FindInstaller(archive.PayloadName);
+                    Check(executable != null && archive.Version == executable.Version && archive.Sha256 != executable.Sha256,
+                        app.Name + " archive and extracted EXE have separate checksums for the same installed version");
+                    var archiveCloud = new BundleRemoteFile {Path=ServiceSoftwareSource.Branch+"/"+archive.Name,Sha256=archive.Sha256};
+                    var executableCloud = new BundleRemoteFile {Path=ServiceSoftwareSource.Branch+"/"+executable.Name,Sha256=executable.Sha256};
+                    var selected = ServiceSoftwareSource.Packages(new[]{executableCloud,archiveCloud},_=>{}).Single();
+                    Check(selected.YandexFile == archiveCloud, app.Name + " prefers the verified archive at the same version");
+                    archiveCloud.Sha256=executable.Sha256;
+                    Check(ServiceSoftwareSource.Packages(new[]{archiveCloud},_=>{}).Length==0,
+                        app.Name + " rejects an archive whose SHA-256 does not match");
+                }
+                var telegram = SoftwareCatalog.Find("telegram");
+                var newTelegram = new BundleRemoteFile {Path=ServiceSoftwareSource.Branch+"/Telegram.7z",Sha256=new string('b',64)};
+                Check(ServiceSoftwareSource.Packages(new[]{newTelegram},_=>{}).Single().Version=="0.0",
+                    "A new universal cloud archive is listed before its inner version is known");
+                Check(ServiceSoftwareArchive.SelectInstaller(telegram,new[]{"td-setup-win-x64-9.2.1.exe",ServiceSoftwareArchive.DesktopFile}).Groups["version"].Value=="9.2.1",
+                    "The Telegram archive recognizes a different installer version and ignores the extra file");
+                Reject(()=>ServiceSoftwareArchive.SelectInstaller(telegram,new[]{"td-setup-win-x64-7.5.1.exe","td-setup-win-x64-8.0.0.exe"}),
+                    "An ambiguous Telegram archive must not run an installer");
+                var installedTelegram=new SoftwareCheck {Id="telegram",State=LibraryState.Installed,Version="7.5.1"};
+                var telegramPackage=new SoftwarePackage {Id="telegram",Version="7.5.1"};
+                Check(SoftwareMaintenance.CanInstall(installedTelegram,telegramPackage) &&
+                    SoftwareDetection.ShouldInstall(installedTelegram,telegramPackage),
+                    "Selecting the same Telegram version still runs the installer and desktop post-install actions");
+                telegramPackage.Version="7.5.0";
+                Check(!SoftwareMaintenance.CanInstall(installedTelegram,telegramPackage) &&
+                    !SoftwareDetection.ShouldInstall(installedTelegram,telegramPackage),
+                    "Telegram does not downgrade an installed version");
+                CheckBandicamShortcut();
+                CheckDownloadCancellation();
                 string chromeRollout="{\"releases\":[{\"version\":\"158.0.8127.37\",\"fraction\":0,\"serving\":{}},{\"version\":\"158.0.8127.36\",\"fraction\":0.005,\"serving\":{}},{\"version\":\"158.0.8127.35\",\"fraction\":1,\"serving\":{\"endTime\":\"2026-11-15T00:00:00Z\"}},{\"version\":\"157.0.8103.79\",\"fraction\":1,\"serving\":{\"startTime\":\"2026-11-11T19:50:36Z\"}}]}";
                 var stableChrome=SoftwareSources.ParseChrome(chromeRollout);
                 Check(stableChrome.Version=="157.0.8103.79","Chrome ignores zero, partial and ended rollouts");
@@ -43,10 +214,15 @@ namespace ServiceTool
                 Reject(()=>SoftwareSources.VerifyReleaseVersion(chromeRelease,"158.0.8127.38"),"Pinned Chrome release still requires exact version");
                 Check(SoftwareCatalog.Compare("26.04","26.4.0.0")==0,"Version normalization");Check(SoftwareCatalog.Compare("8.9.8.1","8.9.8")>0,"Revision comparison");Reject(()=>SoftwareCatalog.Compare("unknown","1.0"),"Unknown versions aren't guessed");
                 string digest=new string('a',64),json="{\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"npp.8.9.8.1.Installer.x64.exe\",\"digest\":\"sha256:"+digest+"\",\"browser_download_url\":\"https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.8.1/npp.8.9.8.1.Installer.x64.exe\"}]}";
+                string block = "<li><a href=\"/ip7z/7zip/releases/download/26.06/7z2606-x64.exe\">7z</a><span>sha256:" + digest + "</span></li>";
+                Check(SoftwareSources.ParseReleaseAssets("7zip","ip7z/7zip","26.06",block).Sha256==digest,"Digest belongs to the matching asset");
+                Reject(()=>SoftwareSources.ParseReleaseAssets("7zip","ip7z/7zip","26.06",block.Replace("</a>","</a></li><li>")),"Digest from another asset rejected");
                 var npp=SoftwareSources.ParseGitHub("notepad",json);Check(npp.Version=="8.9.8.1"&&npp.Architecture=="x64"&&npp.Sha256==digest,"Notepad++ x64 release parsed from GitHub, no website dependency");
                 Reject(()=>SoftwareSources.ParseGitHub("notepad",json.Replace("\"prerelease\":false","\"prerelease\":true")),"Preview rejected");Reject(()=>SoftwareSources.ParseGitHub("notepad",json.Replace("sha256:","md5:")),"Missing digest rejected");Reject(()=>SoftwareSources.ParseGitHub("notepad",json.Replace("https://github.com/","http://github.com/")),"Non-HTTPS release rejected");Reject(()=>SoftwareSources.ParseGitHub("notepad",json.Replace("/notepad-plus-plus/notepad-plus-plus/releases/","/evil/repo/releases/")),"Wrong repo rejected");Reject(()=>SoftwareSources.ParseGitHub("notepad",json.Replace("Installer.x64.exe","Installer.arm64.exe")),"ARM package not mistaken for x64");
                 foreach(string url in new[]{"http://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/a/file.exe","https://github.com.evil.test/notepad-plus-plus/notepad-plus-plus/releases/download/a/file.exe","https://user:pass@github.com/notepad-plus-plus/notepad-plus-plus/releases/download/a/file.exe","https://notepad-plus-plus.org/downloads/","https://github.com/evil/repo/releases/download/a/file.exe"})Check(!SoftwareSources.Allowed("notepad",new Uri(url)),"Unapproved source rejected");
                 var ru=SoftwareSources.ParseRuDesktop("<a href='https://storage.rudesktop.ru/download/rudesktop-3.0.1563-x64.msi'>a</a><a href='https://storage.rudesktop.ru/download/rudesktop-3.0.1500-x64.msi'>b</a><a href='https://storage.rudesktop.ru/download/rudesktop-4.0.0-x32.msi'>c</a>");Check(ru.Version=="3.0.1563"&&ru.Architecture=="x64","Latest x64 RuDesktop selected; x86 ignored");Reject(()=>SoftwareSources.ParseRuDesktop("https://malicious.example/rudesktop-3.0.1563-x64.msi"),"Third-party download rejected");
+                var ruCurrent = SoftwareSources.ParseRuDesktop("<a href='https://rudesktop.ru/download/rudesktop-3.1.278-x64.msi'>Windows</a>");
+                Check(ruCurrent.Version == "3.1.278" && SoftwareSources.Allowed("rudesktop", new Uri(ruCurrent.Url)), "Current official site serves x64 MSI from its main host");
                 Check(SoftwareDetection.NormalizePath("\"C:\\Program Files (x86)\\AnyDesk\"")==@"C:\Program Files (x86)\AnyDesk", "Quoted InstallLocation accepted");
                 Check(SoftwareDetection.NormalizePath("C:\\bad\"path")==null && SoftwareDetection.NormalizePath("relative/path")==null, "Broken registry paths don't crash inventory");
                 Check(SoftwareDetection.NormalizeVersion("anydesk","ad 9.8.1")=="9.8.1", "AnyDesk vendor ARP prefix normalized without losing patch version");

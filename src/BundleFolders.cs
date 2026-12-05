@@ -22,10 +22,10 @@ namespace ServiceTool
             if(!String.IsNullOrWhiteSpace(preferred)&&Path.IsPathRooted(preferred))
             {
                 for(string folder=Path.GetFullPath(preferred);!String.IsNullOrEmpty(folder);folder=Path.GetDirectoryName(folder))
-                    if(Directory.Exists(folder))return folder;
+                    if(Directory.Exists(WindowsFilePath.ForIo(folder)))return folder;
             }
             string saved=BundlePreferences.Load();
-            return Directory.Exists(saved)?saved:Directory.Exists(DefaultRoot)?DefaultRoot:ExecutableDirectory;
+            return Directory.Exists(WindowsFilePath.ForIo(saved))?saved:Directory.Exists(DefaultRoot)?DefaultRoot:ExecutableDirectory;
         }
         internal static string Find(string executableDirectory, string section)
         {

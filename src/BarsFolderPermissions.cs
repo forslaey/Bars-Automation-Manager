@@ -7,8 +7,13 @@ namespace ServiceTool
         {
             return @"$ErrorActionPreference='Stop';
 $errors=0;$issues=New-Object 'System.Collections.Generic.List[string]';$auditErrors=0;$auditSkipped=0;
+$stop=if($env:BARS_SETTINGS_CANCEL){[Threading.EventWaitHandle]::OpenExisting($env:BARS_SETTINGS_CANCEL)};
+function Assert-BarsFolderNotCancelled {
+ if($stop -and $stop.WaitOne(0)){throw 'Операция отменена между изменениями разрешений.'}
+}
 $roots=New-Object 'System.Collections.Generic.List[string]';
 foreach($drive in [IO.DriveInfo]::GetDrives()){
+ Assert-BarsFolderNotCancelled;
  try{
   if(-not $drive.IsReady -or $drive.DriveType -notin @([IO.DriveType]::Fixed,[IO.DriveType]::Removable)){continue}
   foreach($name in @('DataKrat','Bars')){
@@ -24,6 +29,7 @@ foreach($drive in [IO.DriveInfo]::GetDrives()){
 function GrantBarsFolder($root){
  $pending=New-Object 'System.Collections.Generic.Stack[string]';$pending.Push($root);$changed=0;$failed=0;$skipped=0;
  while($pending.Count -gt 0){
+  Assert-BarsFolderNotCancelled;
   $path=$pending.Pop();$item=$null;
   try{
    $item=Get-Item -LiteralPath $path -Force;
@@ -56,6 +62,7 @@ foreach($root in $roots){'Папка: '+$root;
 " : @"
  $pending=New-Object 'System.Collections.Generic.Stack[string]';$pending.Push($root);
  while($pending.Count -gt 0){
+  Assert-BarsFolderNotCancelled;
   $path=$pending.Pop();$item=$null;
   try{
    $item=Get-Item -LiteralPath $path -Force;

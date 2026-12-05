@@ -22,7 +22,9 @@ namespace ServiceTool
 
         public static ServiceInstallProfile Default(string executable)
         {
-            return new ServiceInstallProfile { ExecutablePath = NormalizeExecutable(executable) };
+            string path = NormalizeExecutable(executable);
+            return new ServiceInstallProfile { ExecutablePath = path,
+                Mode = IsDkLinkMark(path) ? ServiceInstallMode.ManagedDotNet : ServiceInstallMode.Ordinary };
         }
 
         public ServiceInstallProfile Clone()
@@ -34,6 +36,7 @@ namespace ServiceTool
         public void Validate()
         {
             ExecutablePath = NormalizeExecutable(ExecutablePath);
+            if (UsesServiceControlManager && Mode == ServiceInstallMode.Ordinary) Mode = ServiceInstallMode.ManagedDotNet;
             if (!Enum.IsDefined(typeof(ServiceInstallMode), Mode) || !Enum.IsDefined(typeof(InstallAccountKind), Account))
                 throw new ArgumentException("Неизвестный режим установки или тип учётной записи.");
             UserName = (UserName ?? String.Empty).Trim();
@@ -49,6 +52,13 @@ namespace ServiceTool
                 UserName = String.Empty;
                 ProtectedPassword = String.Empty;
             }
+        }
+
+        internal bool UsesServiceControlManager { get { return IsDkLinkMark(ExecutablePath); } }
+
+        internal static bool IsDkLinkMark(string path)
+        {
+            return String.Equals(Path.GetFileName(path), "DKLinkMark.exe", StringComparison.OrdinalIgnoreCase);
         }
 
         public bool HasSavedPassword { get { return !String.IsNullOrEmpty(ProtectedPassword); } }

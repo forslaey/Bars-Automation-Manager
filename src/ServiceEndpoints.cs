@@ -1,10 +1,61 @@
 ﻿using System;using System.Collections.Generic;using System.ComponentModel;using System.Linq;using System.Net;using System.Runtime.InteropServices;using System.IO;using System.Text.RegularExpressions;
 namespace ServiceTool{
-internal sealed class ServiceListener{internal uint Pid;internal string Address;internal int Port;internal string Display {get{return Address+":"+Port;}}}
+internal sealed class ServiceListener{internal uint Pid;internal string Address;internal int Port;internal bool Udp;internal string Display {get{return Address+":"+Port;}}}
 internal sealed class ServiceEndpointInfo{internal string Summary;internal List<string> HttpAddresses=new List<string>();internal uint Pid;internal List<ServiceListener> Listeners=new List<ServiceListener>();internal List<string> Checks=new List<string>();}
 internal static class ServiceEndpoints{
 [DllImport("iphlpapi.dll",SetLastError=true)]static extern uint GetExtendedTcpTable(IntPtr table,ref int size,bool order,int family,int kind,uint reserved);
-internal static List<ServiceListener> Listeners(uint pid){var result=new List<ServiceListener>();foreach(int family in new[]{2,23}){int size=0;uint error=GetExtendedTcpTable(IntPtr.Zero,ref size,false,family,3,0);if(error!=122&&error!=0)throw new Win32Exception((int)error);IntPtr memory=IntPtr.Zero;try{for(int retry=0;retry<4;retry++){if(memory!=IntPtr.Zero)Marshal.FreeHGlobal(memory);memory=Marshal.AllocHGlobal(Math.Max(4,size));error=GetExtendedTcpTable(memory,ref size,false,family,3,0);if(error!=122)break;}if(error!=0)throw new Win32Exception((int)error);int count=Marshal.ReadInt32(memory),stride=family==2?24:56;if(count<0||count>(size-4)/stride)throw new IOException("Некорректный размер таблицы TCP Windows.");for(int n=0;n<count;n++){int start=4+n*stride;uint owner=unchecked((uint)Marshal.ReadInt32(memory,start+(family==2?20:52)));if(owner!=pid)continue;int portOffset=start+(family==2?8:20);int port=Marshal.ReadByte(memory,portOffset)*256+Marshal.ReadByte(memory,portOffset+1);byte[] address=new byte[family==2?4:16];Marshal.Copy(IntPtr.Add(memory,start+(family==2?4:0)),address,0,address.Length);string ip=new IPAddress(address).ToString();result.Add(new ServiceListener{Pid=owner,Address=family==23?"["+ip+"]":ip,Port=port});}}finally{if(memory!=IntPtr.Zero)Marshal.FreeHGlobal(memory);}}return result;}
+[DllImport("iphlpapi.dll", SetLastError = true)]
+private static extern uint GetExtendedUdpTable(IntPtr table, ref int size, bool order, int family, int kind, uint reserved);
+
+internal static List<ServiceListener> Listeners(uint? pid, bool udp = false)
+{
+    const int ipv4 = 2, ipv6 = 23;
+    const uint insufficientBuffer = 122;
+    var result = new List<ServiceListener>();
+    TableReader read = udp ? (TableReader)GetExtendedUdpTable : GetExtendedTcpTable;
+    int kind = udp ? 1 : 3; // UDP_TABLE_OWNER_PID / TCP_TABLE_OWNER_PID_LISTENER
+    foreach (int family in new[] { ipv4, ipv6 })
+    {
+        bool v6 = family == ipv6;
+        int stride = udp ? (v6 ? 28 : 12) : (v6 ? 56 : 24);
+        int addressOffset = v6 || udp ? 0 : 4;
+        int portOffset = v6 ? 20 : (udp ? 4 : 8);
+        int size = 0;
+        uint error = read(IntPtr.Zero, ref size, false, family, kind, 0);
+        if (error == 50 || error == 232) continue;
+        if (error != insufficientBuffer && error != 0) throw new Win32Exception((int)error);
+        IntPtr memory = IntPtr.Zero;
+        try
+        {
+            for (int retry = 0; retry < 4; retry++)
+            {
+                if (memory != IntPtr.Zero) Marshal.FreeHGlobal(memory);
+                memory = Marshal.AllocHGlobal(Math.Max(4, size));
+                error = read(memory, ref size, false, family, kind, 0);
+                if (error != insufficientBuffer) break;
+            }
+            if (error == 232) continue;
+            if (error != 0) throw new Win32Exception((int)error);
+            int count = Marshal.ReadInt32(memory);
+            if (count < 0 || count > (size - 4) / stride) throw new IOException("Некорректный размер таблицы портов Windows.");
+            for (int n = 0; n < count; n++)
+            {
+                int row = 4 + n * stride;
+                uint owner = unchecked((uint)Marshal.ReadInt32(memory, row + stride - 4));
+                if (pid.HasValue && pid.Value != owner) continue;
+                int port = Marshal.ReadByte(memory, row + portOffset) * 256 + Marshal.ReadByte(memory, row + portOffset + 1);
+                byte[] address = new byte[v6 ? 16 : 4];
+                Marshal.Copy(IntPtr.Add(memory, row + addressOffset), address, 0, address.Length);
+                var ip = v6 ? new IPAddress(address, unchecked((uint)IPAddress.NetworkToHostOrder(Marshal.ReadInt32(memory, row + 16)))) : new IPAddress(address);
+                result.Add(new ServiceListener { Pid = owner, Address = v6 ? "[" + ip + "]" : ip.ToString(), Port = port, Udp = udp });
+            }
+        }
+        finally { if (memory != IntPtr.Zero) Marshal.FreeHGlobal(memory); }
+    }
+    return result;
+}
+
+private delegate uint TableReader(IntPtr table, ref int size, bool order, int family, int kind, uint reserved);
 internal static string TcpAddress(ServiceListener listener){return new UriBuilder("tcp",listener.Address=="[::]"?"::1":listener.Address.StartsWith("[")?listener.Address.Trim('[',']'):listener.Address=="0.0.0.0"?"127.0.0.1":listener.Address,listener.Port).Uri.AbsoluteUri;}
 internal static void AddTcpChecks(ServiceEndpointInfo info){foreach(var listener in info.Listeners){string url=TcpAddress(listener);Uri uri;if(Uri.TryCreate(url,UriKind.Absolute,out uri)&&uri.IsLoopback&&!info.Checks.Contains(url))info.Checks.Add(url);}}
 internal static ServiceEndpointInfo Inspect(string name){var snapshot=ServiceCatalog.ReadSnapshot();if(!snapshot.Complete)throw new IOException("Не удалось надёжно прочитать список служб. Повтори проверку.");var service=snapshot.Entries.FirstOrDefault(s=>s.Name==name);var result=new ServiceEndpointInfo();if(service==null){result.Summary="Служба больше не зарегистрирована.";return result;}return InspectCore(name,service.BinaryPath,service.ProcessId,snapshot.Entries.Count(s=>s.ProcessId==service.ProcessId));}

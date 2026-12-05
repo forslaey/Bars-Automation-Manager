@@ -23,6 +23,7 @@ signing.json
 *.p12
 *.key
 *.snk
+*.pwd
 
 # Local installer payloads and catalog cache
 Библиотеки/

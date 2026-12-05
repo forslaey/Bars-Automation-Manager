@@ -15,12 +15,20 @@ public static class BarsReleaseIcons {
 }
 "@
 if([BarsReleaseIcons]::ExtractIconEx($exe,-1,0,0,0) -lt 1){throw 'Missing EXE icon'}
-$png=Join-Path ([IO.Path]::GetTempPath()) ('bars-release-preview-'+[guid]::NewGuid()+'.png')
-try{
- $p=Start-Process -FilePath $exe -ArgumentList "--preview-hub `"$png`" dark" -WindowStyle Hidden -PassThru
- try{
-  if(!$p.WaitForExit(15000)){[void]$p.CloseMainWindow();throw 'Launcher timed out'}
-  if($p.ExitCode -ne 0 -or !(Test-Path -LiteralPath $png)){throw 'Embedded manager did not render preview'}
- }finally{$p.Dispose()}
-}finally{[IO.File]::Delete($png)}
+$temp = Join-Path ([IO.Path]::GetTempPath()) ('bars-release-preview-' + [Guid]::NewGuid().ToString('N'))
+$png = $temp + '.png'
+$runner = $temp + '.exe'
+$project = Split-Path -Parent $PSScriptRoot
+try {
+    & (Join-Path $project 'tools\Build-TestDesktopRunner.ps1') -OutputPath $runner
+    & $runner $exe 15000 --preview-hub $png dark
+    if ($LASTEXITCODE -eq 124) { throw 'Launcher timed out' }
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $png -PathType Leaf)) {
+        throw 'Embedded manager did not render preview'
+    }
+}
+finally {
+    [IO.File]::Delete($png)
+    [IO.File]::Delete($runner)
+}
 'PASS: Rust EXE version, icon, signature when requested and embedded manager preview'

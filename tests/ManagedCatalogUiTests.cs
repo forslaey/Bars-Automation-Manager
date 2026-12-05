@@ -37,7 +37,7 @@ namespace ServiceTool
                             await AggregateAndSelectAsync();
                             await SingleRestoredRowAsync();
                             await ExplicitUnregisteredFileAsync();
-                            await RestoredCatalogAndDirtyModeAsync();
+                            await RestoredCatalogAndStartupSelectionAsync();
                             await ErrorsAndConfirmedRemovalAsync();
                             await PartialReadAsync();
                             await PersistedCatalogAsync();
@@ -151,13 +151,26 @@ namespace ServiceTool
             }
         }
 
-        private static async Task RestoredCatalogAndDirtyModeAsync()
+        private static async Task RestoredCatalogAndStartupSelectionAsync()
         {
             ManagedServiceStore store = ManagedServiceStore.CreateMemory();
             store.Remember(executableA); store.Remember(executableB);
-            int reads = 0;
-            using (MainForm form = NewForm(delegate { reads++; return Both(); }, store))
+            int calls = 0;
+            string startMode = "Manual", request = null;
+            var completion = new TaskCompletionSource<int>();
+            using (MainForm form = new MainForm(null, false, delegate
             {
+                var snapshot = Both();
+                snapshot.Entries[0].StartMode = startMode;
+                return snapshot;
+            }, store, ServiceInstallProfileStore.CreateMemory(), (name, action, mode) =>
+            {
+                calls++;
+                request = name + "/" + action + "/" + mode;
+                return completion.Task;
+            }))
+            {
+                IntPtr handle = form.Handle;
                 await InvokeAsync(form, "RefreshStatusAsync", false);
                 Assert(Grid(form).Rows.Count == 2, "Remembered registrations appear without choosing another .exe");
                 Assert(String.IsNullOrEmpty(Field<string>(form, "selectedPath")), "Startup rebinding does not silently select an .exe");
@@ -166,13 +179,36 @@ namespace ServiceTool
                 Select(form, "bars-A");
                 ComboBox mode = Field<ComboBox>(form, "startupCombo");
                 mode.SelectedIndex = 3;
-                Assert(Field<bool>(form, "startupDirty") && Field<Button>(form, "applyStartupButton").Enabled, "A changed startup choice is pending");
+                Assert(calls == 0, "Programmatic startup selection does not run the helper");
                 await InvokeAsync(form, "RefreshStatusAsync", true);
                 Assert(SelectedName(form) == "bars-A", "Auto refresh preserves selected service identity");
-                Assert(mode.SelectedIndex == 3 && Field<bool>(form, "startupDirty") && Field<Button>(form, "applyStartupButton").Enabled,
-                    "Auto refresh preserves an unapplied startup choice");
-                Assert(Field<string>(form, "selectedPath") == executableA && reads == 2, "Refresh keeps the chosen executable and uses one catalog query");
+                Assert(mode.SelectedIndex == 2 && calls == 0, "Auto refresh displays the Windows mode and never runs the helper");
+                var commit = typeof(ComboBox).GetMethod("OnSelectionChangeCommitted", BindingFlags.Instance | BindingFlags.NonPublic);
+                commit.Invoke(mode, new object[] { EventArgs.Empty });
+                Assert(calls == 0, "Choosing the current mode does not run the helper");
+                mode.SelectedIndex = 3;
+                commit.Invoke(mode, new object[] { EventArgs.Empty });
+                Assert(calls == 1 && request == "bars-A/startup/disabled" && !mode.Enabled, "Choosing a new mode runs one helper against the selected service and locks the picker");
+                commit.Invoke(mode, new object[] { EventArgs.Empty });
+                Assert(calls == 1, "No repeat operation while the first one is in progress");
+                completion.SetResult(5);
+                await AwaitStartupRefresh(mode);
+                Assert(mode.SelectedIndex == 2 && SelectedName(form) == "bars-A", "A failed change restores the actual mode");
+                completion = new TaskCompletionSource<int>();
+                mode.SelectedIndex = 3;
+                commit.Invoke(mode, new object[] { EventArgs.Empty });
+                startMode = "Disabled";
+                completion.SetResult(0);
+                await AwaitStartupRefresh(mode);
+                Assert(calls == 2 && mode.SelectedIndex == 3, "A successful change is displayed after reading back Windows state");
             }
+        }
+
+        private static async Task AwaitStartupRefresh(ComboBox mode)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!mode.Enabled && DateTime.UtcNow < deadline) await Task.Delay(10);
+            Assert(mode.Enabled, "The picker re-enabled after refreshing the service catalog");
         }
 
         private static async Task ErrorsAndConfirmedRemovalAsync()

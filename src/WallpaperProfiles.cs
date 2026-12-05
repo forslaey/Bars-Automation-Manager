@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.IO;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
@@ -13,23 +11,61 @@ namespace ServiceTool
     {
         internal static string SaveImage(string source)
         {
+            return SavePreparedImage(source, Path.Combine(ApplicationStorage.DirectoryPath, "Wallpapers"));
+        }
+
+        internal static LibraryInstallResult ApplyPreparedImage(string source, string excludeSid = null)
+        {
+            if (!Path.IsPathRooted(source) ||
+                !Regex.IsMatch(Path.GetFileName(source), @"\ADesktop-[0-9A-F]{64}\.bmp\z", RegexOptions.IgnoreCase))
+                throw new InvalidDataException("Ожидалось подготовленное изображение менеджера.");
             string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Web", "Wallpaper", "BARS");
+            string saved = SavePreparedImage(source, folder);
+            string[] failures = Apply(saved, excludeSid);
+            return new LibraryInstallResult
+            {
+                ExitCode = 0, State = LibraryState.Unknown,
+                Message = failures.Length == 0 ? "" :
+                    "Не удалось применить обои для пользователей Windows: " + String.Join(", ", failures) + "."
+            };
+        }
+
+        private static string SavePreparedImage(string source, string folder)
+        {
+            ToolsDeployment.SafePath(source);
             ToolsDeployment.SafePath(folder);
             Directory.CreateDirectory(folder);
             ToolsDeployment.SafePath(folder);
             string temporary = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".bmp");
-            string destination = Path.Combine(folder, "Desktop.bmp");
             try
             {
-                using (Image image = Image.FromFile(source)) image.Save(temporary, ImageFormat.Bmp);
-                if (File.Exists(destination)) File.Replace(temporary, destination, null);
-                else File.Move(temporary, destination);
+                string hash;
+                using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (input.Length < 54 || input.Length > 256L * 1024 * 1024 || input.ReadByte() != 'B' || input.ReadByte() != 'M')
+                        throw new InvalidDataException("Подготовленный файл обоев не является поддерживаемым BMP.");
+                    input.Position = 0;
+                    hash = LibraryCancellation.Hash(input);
+                    input.Position = 0;
+                    using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        input.CopyTo(output);
+                }
+                string destination = Path.Combine(folder, "Desktop-" + hash + ".bmp");
+                ToolsDeployment.SafePath(destination);
+                try { File.Move(temporary, destination); }
+                catch (IOException)
+                {
+                    if (!File.Exists(destination)) throw;
+                    using (var existing = File.OpenRead(destination))
+                        if (!String.Equals(LibraryCancellation.Hash(existing), hash, StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Сохранённое изображение обоев повреждено. " + destination);
+                }
+                return destination;
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
-            return destination;
         }
 
-        internal static string[] Apply(string wallpaper)
+        internal static string[] Apply(string wallpaper, string excludeSid = null)
         {
             var failures = new List<string>();
             using (var profiles = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"))
@@ -37,6 +73,7 @@ namespace ServiceTool
                 if (profiles == null) throw new IOException("Windows не вернула список профилей.");
                 foreach (string sid in profiles.GetSubKeyNames())
                 {
+                    if (String.Equals(sid, excludeSid, StringComparison.OrdinalIgnoreCase)) continue;
                     if (!Regex.IsMatch(sid, @"\AS-1-(?:5-21-\d+-\d+-\d+-\d+|12-1-\d+-\d+-\d+-\d+)\z")) continue;
                     using (var profile = profiles.OpenSubKey(sid))
                     {

@@ -4,6 +4,51 @@ using System.Security;
 
 namespace ServiceTool
 {
+    internal static class ServiceFilePickerDirectory
+    {
+        private const string DefaultDirectory = @"C:\";
+        private const string FileName = "service-executable-directory.txt";
+
+        internal static string Read(string storage = null)
+        {
+            try
+            {
+                string path = File.ReadAllText(storage ?? ApplicationStorage.FilePath(FileName)).Trim();
+                if (Path.IsPathRooted(path) && Directory.Exists(path)) return path;
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is UnauthorizedAccessException || error is SecurityException || error is ArgumentException))
+                    throw;
+            }
+            return DefaultDirectory;
+        }
+
+        internal static void Save(string path, string storage = null)
+        {
+            if (!Directory.Exists(path)) return;
+            storage = storage ?? ApplicationStorage.FilePath(FileName);
+            string temporary = storage + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(storage));
+                File.WriteAllText(temporary, path);
+                if (File.Exists(storage)) File.Replace(temporary, storage, null);
+                else File.Move(temporary, storage);
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is UnauthorizedAccessException || error is SecurityException)) throw;
+            }
+            finally
+            {
+                try { File.Delete(temporary); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
     internal static class ApplicationStorage
     {
         private static readonly string Parent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BARS");

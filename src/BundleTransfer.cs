@@ -44,6 +44,12 @@ namespace ServiceTool
             if (File.Exists(previous)) File.Move(previous, destination);
         }
 
+        private void ValidateDownloadUri(Uri uri)
+        {
+            if(uri.Scheme!=Uri.UriSchemeHttps&&!(testLoopback&&uri.IsLoopback))
+                throw new IOException("Требуется HTTPS.");
+        }
+
         private static void Quarantine(string root, string part)
         {
             string name = Guid.NewGuid().ToString("N").Substring(0, 16) + ".bad";
@@ -53,12 +59,12 @@ namespace ServiceTool
 
         internal void Download(BundleRemoteFile file,string root,string originalHash,Action<long> progress,CancellationToken token)
         { Download(file,root,originalHash,progress,token,null,null); }
-        internal void Download(BundleRemoteFile file,string root,string originalHash,Action<long> progress,CancellationToken token,Action<long> received,Action<string> stage,Action<string> verify = null,BundleMaintenance.IdentityCache identities = null)
+        internal void Download(BundleRemoteFile file,string root,string originalHash,Action<long> progress,CancellationToken token,Action<long> received,Action<string> stage,Action<string> verify = null,BundleMaintenance.IdentityCache identities = null,string cacheRoot=null)
         {
             for(int attempt=0;;attempt++)
             {
                 token.ThrowIfCancellationRequested();
-                try { DownloadOnce(file,root,originalHash,progress,token,received,stage,verify,identities);return; }
+                try { DownloadOnce(file,root,originalHash,progress,token,received,stage,verify,identities,cacheRoot);return; }
                 catch(BundleTransientException)
                 {
                     if(attempt>=3)throw;
@@ -90,7 +96,7 @@ namespace ServiceTool
                 if(token.WaitHandle.WaitOne(Math.Min(1000,remaining)))token.ThrowIfCancellationRequested();
             }
         }
-        void DownloadOnce(BundleRemoteFile file,string root,string originalHash,Action<long> progress,CancellationToken token,Action<long> received,Action<string> stage,Action<string> verify = null,BundleMaintenance.IdentityCache identities = null)
+        void DownloadOnce(BundleRemoteFile file,string root,string originalHash,Action<long> progress,CancellationToken token,Action<long> received,Action<string> stage,Action<string> verify = null,BundleMaintenance.IdentityCache identities = null,string cacheRoot=null)
         {
             string destination=BundleFolders.PackageDestination(root,file.Path),part=PartPath(root,file);
             Directory.CreateDirectory(Path.GetDirectoryName(part));
@@ -107,42 +113,29 @@ namespace ServiceTool
             progress(offset==file.Size&&file.Size>0?file.Size-1:offset);
             if(offset<file.Size)
             {
-                if(stage!=null)stage("Скачивание");
-                Uri link=linkProvider(file,token);
-                if(link.Scheme!=Uri.UriSchemeHttps&&!(testLoopback&&link.IsLoopback))throw new IOException("Требуется HTTPS");
-                var request=(HttpWebRequest)WebRequest.Create(link);request.Timeout=90000;request.ReadWriteTimeout=30000;request.ServicePoint.ConnectionLimit=6;request.UserAgent="Bars-Automation-Manager";
-                if(offset>0)request.AddRange(offset);
-                using(token.Register(()=>request.Abort()))
+                string identity=String.Join("|",file.Path,file.Sha256??file.TransferId,file.Size);
+                string cache=SoftwarePartialDownload.Cache(cacheRoot??root,identity);
+                long network=0;
+                try
                 {
-                    token.ThrowIfCancellationRequested();
-                    using(var response=(HttpWebResponse)request.GetResponse())
-                    {
-                        if(response.ResponseUri.Scheme!=Uri.UriSchemeHttps&&!(testLoopback&&response.ResponseUri.IsLoopback))throw new IOException("Небезопасное перенаправление загрузки");
-                        if(offset>0&&response.StatusCode==HttpStatusCode.PartialContent)
+                    SoftwarePartialDownload.Transfer(Path.GetFileName(file.Path),identity,cache,part,token,
+                        value=>
                         {
-                            string range=response.Headers["Content-Range"];
-                            int code=(int)response.StatusCode;System.Text.RegularExpressions.Match parsed=null;
-                            if(range!=null)parsed=System.Text.RegularExpressions.Regex.Match(range,@"^bytes (\d+)-(\d+)/(\d+)$");
-                            long first,last,length;
-                            if(parsed==null||!parsed.Success||!Int64.TryParse(parsed.Groups[1].Value,out first)||!Int64.TryParse(parsed.Groups[2].Value,out last)||!Int64.TryParse(parsed.Groups[3].Value,out length)||first!=offset||last!=file.Size-1||length!=file.Size)throw new IOException("Некорректный ответ докачки");
-                        }
-                        else if(response.StatusCode==HttpStatusCode.OK){offset=0;progress(0);}
-                        else throw new IOException("Неожиданный ответ сервера скачивания");
-                        if(response.ContentLength>=0&&response.ContentLength!=file.Size-offset)throw new IOException("Размер ответа не совпадает с каталогом");
-                        using(var input=response.GetResponseStream())using(var output=new FileStream(part,offset==0?FileMode.Create:FileMode.Append,FileAccess.Write,FileShare.None))
+                            if(stage!=null && (value.NetworkBytes==0||value.Bytes==value.Total))stage(value.Stage);
+                            long delta=value.NetworkBytes>=network?value.NetworkBytes-network:value.NetworkBytes;
+                            network=value.NetworkBytes;
+                            if(received!=null&&delta>0)received(delta);
+                            progress(value.Bytes==file.Size&&file.Size>0?file.Size-1:value.Bytes);
+                        },stage,
+                        (attempt,start,etag,read)=>
                         {
-                            var buffer=new byte[128*1024];int count;
-                            while(true)
-                            {
-                                try{count=input.Read(buffer,0,buffer.Length);}catch(IOException ex){throw new BundleTransientException("Сетевое чтение прервано",ex);}
-                                if(count==0)break;
-                                token.ThrowIfCancellationRequested();if(offset+count>file.Size)throw new IOException("Файл больше заявленного размера");
-                                output.Write(buffer,0,count);offset+=count;if(received!=null)received(count);progress(offset==file.Size&&file.Size>0?file.Size-1:offset);
-                            }
-                            output.Flush(true);
-                        }
-                    }
+                            Uri uri=linkProvider(file,attempt);
+                            ValidateDownloadUri(uri);
+                            return SoftwarePartialDownload.Http(uri,attempt,start,etag,read,
+                                request=>{request.Timeout=90000;request.ServicePoint.ConnectionLimit=6;},ValidateDownloadUri);
+                        },file.Size,file.Size,file.Sha256!=null,part);
                 }
+                catch(IOException ex){throw new BundleTransientException("Сетевое чтение прервано.",ex);}
             }
             token.ThrowIfCancellationRequested();
             if(new FileInfo(part).Length!=file.Size)throw new BundleTransientException("Передача оборвалась до получения полного файла: "+file.Path,null);
@@ -158,9 +151,9 @@ namespace ServiceTool
                 try { ToolArchives.ValidateDownload(part,file.Path,token); }
                 catch(InvalidDataException ex){throw new BundleArchiveException("Скачанный архив не удалось прочитать.",ex);}
             }
-            if (file.Group == "Библиотеки" && VcArchivePackage.Matches(file.Path))
+            if (file.Group == "Библиотеки" && BundlePackageIdentity.IsDynamicLibraryArchive(file.Path))
             {
-                try { VcArchivePackage.ValidateContainer(part); }
+                try { BundlePackageIdentity.ValidateLibraryArchive(part, file.Path); }
                 catch (InvalidDataException error)
                 {
                     File.Delete(part);
@@ -177,9 +170,11 @@ namespace ServiceTool
             lock(BundlePublication.Gate)
             {
                 BundleMaintenance.ValidateAgainstLocal(root,part,file,token,identities);
-                if(originalHash!=null&&!BundleRemoteFile.IsBarsPackage(file.Path)&&!(file.Group=="Утилиты"&&ToolArchives.Supports(file.Path)))BundlePackageIdentity.ValidateUpgrade(destination,part,file.Path);
+                bool opaqueSoft=BundleRemoteFile.IsSoftContent(file.Path) && SoftwareCatalog.PackageId(file.Path)==null;
+                if(originalHash!=null&&!BundleRemoteFile.IsBarsPackage(file.Path)&&!opaqueSoft&&!(file.Group=="Утилиты"&&ToolArchives.Supports(file.Path)))BundlePackageIdentity.ValidateUpgrade(destination,part,file.Path);
                 if(stage!=null)stage("Публикация");
                 BundlePublication.Publish(part,destination,originalHash,token,null);
+                if (identities != null) identities.Published(destination);
             }
             progress(file.Size);
         }

@@ -63,6 +63,13 @@ namespace ServiceTool
         "Parallel cleanup cannot remove active transfer");
    }
    Check(System.IO.File.Exists(finished)&&!System.IO.Directory.Exists(System.IO.Path.Combine(cleanupRoot,".bars-download")),"Cleanup removes only temporary download folder");
+   var partial=System.IO.Path.Combine(cleanupRoot,".bars-resume","download.part");
+   System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(partial));
+   System.IO.File.WriteAllText(partial,"saved prefix");
+   BundleSession.CleanIdle(cleanupRoot,null);
+   Check(System.IO.File.ReadAllText(partial)=="saved prefix","Partial bytes survive bundle session cleanup");
+   System.IO.File.Delete(partial);
+   System.IO.Directory.Delete(System.IO.Path.GetDirectoryName(partial));
    var cleanupState=BundleSession.StateFolder(cleanupRoot);
    Check(new BundleReceipts(cleanupRoot).CanReplace(receiptFile,receiptFile.Sha256),"Verified package receipt outlives temporary root");
    Check(System.IO.Directory.GetFiles(System.IO.Path.Combine(cleanupState,"recovery")).Any(path =>
@@ -70,7 +77,7 @@ namespace ServiceTool
    System.IO.File.Delete(finished);
    System.IO.Directory.Delete(cleanupRoot);
    System.IO.Directory.Delete(cleanupState,true);
-   using(var confirm=new BrandMessageDialog("Остановить загрузку? Готовые файлы сохранятся. Недокачанные файлы будут удалены.","Загрузка комплекта",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2,ThemePalette.Create(true),true)){
+   using(var confirm=new BrandMessageDialog("Остановить загрузку? Готовые файлы сохранятся. Частичные загрузки сохранятся для докачки, если источник подтвердит тот же файл.","Загрузка комплекта",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2,ThemePalette.Create(true),true)){
     confirm.Show();Application.DoEvents();
     Check(Children(confirm).OfType<BrandButton>().All(button=>confirm.ClientRectangle.Contains(confirm.RectangleToClient(button.RectangleToScreen(button.ClientRectangle)))),"Cancel confirmation shows full button bounds");
     confirm.Close();

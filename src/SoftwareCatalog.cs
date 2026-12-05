@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -17,19 +17,69 @@ namespace ServiceTool
     internal sealed class SoftwareDefinition
     {
         public string Id, Name, Exe, Folder, Publisher;
+        public SoftwareInstallerProfile[] Installers;
+        public string ArchiveName, PayloadPattern, PayloadProduct;
+        public bool IsServicePackage { get { return ArchiveName != null; } }
         public bool Remote;
+
+        internal SoftwareInstallerProfile FindInstaller(string file)
+        {
+            return Installers == null ? null : Installers.SingleOrDefault(installer =>
+                String.Equals(installer.Name, Path.GetFileName(file), StringComparison.OrdinalIgnoreCase));
+        }
+    }
+    internal sealed class SoftwareInstallerProfile
+    {
+        internal readonly string Name, Version, Sha256, PayloadName;
+        internal SoftwareInstallerProfile(string name, string version, string sha256, string payloadName = null)
+        { Name = name; Version = version; Sha256 = sha256; PayloadName = payloadName; }
     }
     internal sealed class SoftwarePackage
     {
         public string Id, Version, Architecture, File, Sha256, Source, Url;
+        internal BundleRemoteFile YandexFile;
+        internal string PayloadName, InstallerVersion;
     }
     internal sealed class SoftwareCheck
     {
         public string Id, Version, Executable, Detail;
+        public string VersionLabel;
         public LibraryState State;
     }
     internal static class SoftwareCatalog
     {
+        internal static readonly SoftwareDefinition[] ServiceApps = {
+            new SoftwareDefinition { Id="bandicam", Name="Bandicam", Exe="bdcam.exe", Folder="Bandicam", ArchiveName="Bandicam.7z",
+                PayloadPattern=@"^Bandicam (?<version>\d+(?:\.\d+){1,3})\.exe$", PayloadProduct="Bandicam", Installers=new[] {
+                new SoftwareInstallerProfile("Bandicam 8.3.1.2537.exe", "8.3.1.2537",
+                    "7E6816217E66151BB01EC782F5AE361F736CA15F680E7426D7752F18A0795757"),
+                new SoftwareInstallerProfile("Bandicam 27.0.7.2687.exe", "27.0.7.2687",
+                    "4FFF365B956A0A500B8341A4D0209235DD4E96E8DA001079880AF1CB13E1FE5B"),
+                new SoftwareInstallerProfile("Bandicam 27.0.7.2687.7z", "27.0.7.2687",
+                    "05E9F7B40E1B890F9E520B508962FABE71788F04599E565B18DE483DF48B1B47", "Bandicam 27.0.7.2687.exe") } },
+            new SoftwareDefinition { Id="startallback", Name="StartAllBack", Exe="StartAllBackCfg.exe", Folder="StartAllBack", ArchiveName="StartBack AiO.7z",
+                PayloadPattern=@"^StartBack AiO (?<version>\d+(?:\.\d+){1,3})\.exe$", PayloadProduct="StartBack",
+                Installers=new[] { new SoftwareInstallerProfile("StartBack AiO 1.0.145.1.exe","3.9.29",
+                    "9709EECCAC07CE71A9282E42CEC3E6842A6933F71080404552279B6977A71501"),
+                new SoftwareInstallerProfile("StartBack AiO 1.0.145.7z", "3.9.29",
+                    "AF2036635AD25611ACD34657B8BC61333D6DC03FCB87332BC48745E6F6D38630", "StartBack AiO 1.0.145.1.exe") } },
+            new SoftwareDefinition { Id="winrar", Name="WinRAR", Exe="WinRAR.exe", Folder="WinRAR", ArchiveName="WinRAR.7z",
+                PayloadPattern=@"^WinRAR (?<version>\d+(?:\.\d+){1,3})\.exe$", PayloadProduct="WinRAR",
+                Installers=new[] { new SoftwareInstallerProfile("WinRAR 7.23.exe","7.23",
+                    "2D1A2AD5D0690B620EF0C335BC7166FB6AE66E99425F4B3DB2984B22B58D9784"),
+                new SoftwareInstallerProfile("WinRAR 7.7z", "7.23",
+                    "E823103C0EB5C7956AA5712E2A5CA733A88BB3A3FB8760B507483F879022999F", "WinRAR 7.23.exe") } },
+            new SoftwareDefinition { Id="telegram", Name="Telegram", Exe="Telegram.exe", Folder="Telegram Desktop",
+                ArchiveName="Telegram.7z", PayloadProduct="Telegram Desktop", Publisher="Telegram FZ-LLC",
+                PayloadPattern=@"^td-setup-win-x64-(?<version>\d+(?:\.\d+){1,3})\.exe$" },
+        };
+        internal static SoftwareDefinition FindServicePackage(string file)
+        {
+            string name = Path.GetFileName(file);
+            return ServiceApps.SingleOrDefault(app => app.FindInstaller(name) != null ||
+                String.Equals(app.ArchiveName, name, StringComparison.OrdinalIgnoreCase));
+        }
+
         internal static readonly SoftwareDefinition[] Apps = {
             new SoftwareDefinition { Id="chrome", Name="Google Chrome", Exe="chrome.exe", Folder=@"Google\Chrome\Application", Publisher="Google LLC" },
             new SoftwareDefinition { Id="notepad", Name="Notepad++", Exe="notepad++.exe", Folder="Notepad++", Publisher="NOTEPAD++" },
@@ -38,7 +88,7 @@ namespace ServiceTool
             new SoftwareDefinition { Id="rudesktop", Name="RuDesktop", Exe="rudesktop.exe", Folder="RuDesktop", Publisher="Advanced Technologies LLC", Remote=true },
         };
         internal static SoftwareDefinition Find(string id)
-        { var value = Apps.SingleOrDefault(a => a.Id == id); if (value == null) throw new InvalidDataException("Неизвестная программа"); return value; }
+        { var value = Apps.Concat(ServiceApps).SingleOrDefault(a => a.Id == id); if (value == null) throw new InvalidDataException("Неизвестная программа"); return value; }
         internal static string Hash(string file)
         { using (var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read)) return LibraryCancellation.Hash(input, null); }
         internal static string Architecture(string file)
@@ -60,6 +110,17 @@ namespace ServiceTool
         }
         internal static SoftwarePackage Describe(string id, string file, string source)
         {
+            var service = ServiceApps.SingleOrDefault(item => item.Id == id);
+            if (service != null)
+            {
+                if (String.Equals(Path.GetFileName(file), service.ArchiveName, StringComparison.OrdinalIgnoreCase))
+                    return ServiceSoftwareArchive.Describe(service, file, source);
+                var profile = service.FindInstaller(file);
+                if (profile == null)
+                    throw new InvalidDataException("Имя файла не соответствует проверенному установщику " + service.Name + ".");
+                return new SoftwarePackage { Id=id, File=Path.GetFullPath(file), Version=profile.Version,
+                    Architecture="x64", Sha256=Hash(file), Source=source };
+            }
             var app = Find(id); ToolsDeployment.SafePath(file); var info = new FileInfo(file);
             if (!info.Exists || info.Length < 65536 || info.Length > 300L*1024*1024) throw new InvalidDataException("Некорректный размер установщика");
             string name = info.Name, version, arch;
@@ -108,12 +169,16 @@ namespace ServiceTool
         internal static List<SoftwarePackage> Local(string folder, Action<string> progress, string sourceLabel="Локальный _soft")
         { return Local(folder,progress,sourceLabel,true); }
         internal static List<SoftwarePackage> Local(string folder, Action<string> progress, string sourceLabel, bool onlineDigest)
+        { return Local(folder,progress,sourceLabel,onlineDigest,false); }
+        internal static List<SoftwarePackage> Local(string folder, Action<string> progress, string sourceLabel, bool onlineDigest, bool serviceOnly)
         {
             var packages = new List<SoftwarePackage>(); if (String.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return packages;
             ToolsDeployment.SafePath(folder);
             foreach (string file in Directory.GetFiles(folder))
             {
-                LibraryCancellation.Check();string id=PackageId(file);
+                LibraryCancellation.Check();
+                var service = serviceOnly ? FindServicePackage(file) : null;
+                string id = serviceOnly ? (service == null ? null : service.Id) : PackageId(file);
                 if (id == null) continue;
                 try { var package = Describe(id,file,sourceLabel); SoftwareTrust.Verify(package, onlineDigest); packages.Add(package); }
                 catch (OperationCanceledException) { throw; }
@@ -135,20 +200,64 @@ namespace ServiceTool
         [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] private struct FileInfo { public uint Size; [MarshalAs(UnmanagedType.LPWStr)] public string Path; public IntPtr Handle, Subject; }
         [StructLayout(LayoutKind.Sequential)] private struct TrustData { public uint Size; public IntPtr Callback, Sip; public uint UI, Revocation, Union; public IntPtr File; public uint State; public IntPtr StateData, Url; public uint Flags, Context; }
         [DllImport("wintrust.dll",ExactSpelling=true,PreserveSig=true)] private static extern int WinVerifyTrust(IntPtr window, ref Guid action, ref TrustData data);
+        [DllImport("wintrust.dll",ExactSpelling=true)] private static extern IntPtr WTHelperProvDataFromStateData(IntPtr state);
+        [DllImport("wintrust.dll",ExactSpelling=true)] private static extern IntPtr WTHelperGetProvSignerFromChain(IntPtr data, uint index, [MarshalAs(UnmanagedType.Bool)] bool counterSigner, uint counterIndex);
+        [DllImport("wintrust.dll",ExactSpelling=true)] private static extern IntPtr WTHelperGetProvCertFromChain(IntPtr signer, uint index);
+        [StructLayout(LayoutKind.Sequential)] private struct ProviderCertHeader { public uint Size; public IntPtr Certificate; }
         internal static void Signature(string file, string publisher)
         {
-            var entry = new FileInfo { Size=(uint)Marshal.SizeOf(typeof(FileInfo)), Path=file };
+            VerifySignature(file, publisher, null, IntPtr.Zero);
+        }
+
+        internal static void PinnedSignature(string file, FileStream input, params string[] certificateHashes)
+        {
+            VerifySignature(file, null, certificateHashes, input.SafeFileHandle.DangerousGetHandle());
+            GC.KeepAlive(input);
+        }
+
+        private static void VerifySignature(string file, string publisher, string[] certificateHashes, IntPtr handle)
+        {
+            var entry = new FileInfo { Size=(uint)Marshal.SizeOf(typeof(FileInfo)), Path=file, Handle=handle };
             IntPtr pointer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(FileInfo))); Marshal.StructureToPtr(entry,pointer,false);
             var data = new TrustData { Size=(uint)Marshal.SizeOf(typeof(TrustData)), UI=2, Union=1, File=pointer, State=1, Flags=0x1000|0x10 };
             Guid action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
             try
             {
-                if (WinVerifyTrust(new IntPtr(-1),ref action,ref data) != 0) throw new InvalidDataException("Цифровая подпись установщика не подтверждена Windows");
-                using (var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(file)))
-                    if (!String.Equals(cert.GetNameInfo(X509NameType.SimpleName,false),publisher,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Неожиданный издатель установщика");
+                int result = WinVerifyTrust(new IntPtr(-1),ref action,ref data);
+                if (certificateHashes != null)
+                {
+                    const int untrustedRoot = unchecked((int)0x800B0109);
+                    if ((result != 0 && result != untrustedRoot) || data.StateData == IntPtr.Zero)
+                        throw new InvalidDataException("Подпись winac.exe не подтверждена.");
+                    VerifyPinnedPublisher(data.StateData, certificateHashes);
+                }
+                else
+                {
+                    if (result != 0) throw new InvalidDataException("Цифровая подпись установщика не подтверждена Windows");
+                    using (var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(file)))
+                        if (!String.Equals(cert.GetNameInfo(X509NameType.SimpleName,false),publisher,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Неожиданный издатель установщика");
+                }
             }
             finally { data.State=2; WinVerifyTrust(new IntPtr(-1),ref action,ref data); Marshal.DestroyStructure(pointer,typeof(FileInfo)); Marshal.FreeHGlobal(pointer); }
         }
+
+        private static void VerifyPinnedPublisher(IntPtr state, string[] expected)
+        {
+            IntPtr provider = WTHelperProvDataFromStateData(state);
+            IntPtr signer = provider == IntPtr.Zero ? IntPtr.Zero : WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+            IntPtr item = signer == IntPtr.Zero ? IntPtr.Zero : WTHelperGetProvCertFromChain(signer, 0);
+            if (item == IntPtr.Zero) throw new InvalidDataException("Издатель winac.exe не подтверждён.");
+            var header = (ProviderCertHeader)Marshal.PtrToStructure(item, typeof(ProviderCertHeader));
+            if (header.Certificate == IntPtr.Zero) throw new InvalidDataException("Издатель winac.exe не подтверждён.");
+            using (var cert = new X509Certificate2(header.Certificate))
+            using (var sha256 = SHA256.Create())
+            {
+                string actual = BitConverter.ToString(sha256.ComputeHash(cert.RawData)).Replace("-", "");
+                if (!expected.Contains(actual, StringComparer.OrdinalIgnoreCase))
+                    throw new InvalidDataException("winac.exe подписан другим сертификатом.");
+            }
+        }
+        private static readonly Dictionary<string,string> sessionDigests = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         private static string ApprovalFolder { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"BARS\Manager\SoftwareApprovals"); } }
         private static bool Approved(SoftwarePackage package)
         {
@@ -194,14 +303,34 @@ namespace ServiceTool
         internal static void Verify(SoftwarePackage package, bool onlineDigest)
         {
             if (!String.Equals(SoftwareCatalog.Hash(package.File),package.Sha256,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Файл изменился после проверки SHA-256");
+            var definition = SoftwareCatalog.Find(package.Id);
+            if (definition.IsServicePackage)
+            {
+                if (String.Equals(Path.GetFileName(package.File), definition.ArchiveName, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (String.IsNullOrEmpty(package.PayloadName))
+                        throw new InvalidDataException("Содержимое архива установщика не проверено.");
+                    return;
+                }
+                var profile = definition.FindInstaller(package.File);
+                if (profile==null || profile.Version!=package.Version || !String.Equals(package.Sha256,profile.Sha256,StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("SHA-256 отличается от установщика, проверенного в виртуальной машине.");
+                return;
+            }
             if (package.Id == "7zip")
             {
                 if (String.Equals(package.Sha256,Local7ZipHash,StringComparison.OrdinalIgnoreCase)) return;
+                lock (sessionDigests)
+                {
+                    string version;
+                    if (sessionDigests.TryGetValue(package.Sha256, out version) && version == package.Version) return;
+                }
                 if (Approved(package)) return;
                 if (!onlineDigest) throw new InvalidDataException("Для этой неподписанной версии 7-Zip нужен SHA-256 из официального релиза");
                 var release = SoftwareSources.GitHubVersion(package.Version);
                 if (!String.Equals(release.Sha256,package.Sha256,StringComparison.OrdinalIgnoreCase) || SoftwareCatalog.Compare(release.Version,package.Version)!=0) throw new InvalidDataException("7-Zip не совпадает с официальным релизом");
                 Remember(package);
+                lock (sessionDigests) sessionDigests[package.Sha256] = package.Version;
                 return;
             }
             Signature(package.File,SoftwareCatalog.Find(package.Id).Publisher);

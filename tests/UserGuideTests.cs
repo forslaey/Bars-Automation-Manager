@@ -39,10 +39,13 @@ namespace ServiceTool
                 Check(UserGuide.Sections.Select(section => section.Title).Distinct().Count() == UserGuide.Sections.Length &&
                     UserGuide.Sections.Any(section => section.Title == "Собрать логи программы или службы"),
                     "Guide combines related tasks without duplicate menu entries");
+                Check(UserGuide.Sections.All(section => section.Title != "Служебные программы" &&
+                    section.Document.IndexOf("winac.exe", StringComparison.OrdinalIgnoreCase) < 0),
+                    "The public guide omits internal workflows");
                 Check(new[] { "Найденные комплекты", "Выбрать комплект", "Новая папка", "в текущем сеансе" }
                     .All(term => start.Contains(term)), "Guide explains automatic discovery, choice, session scope and folder creation");
                 var bars = UserGuide.Sections.Single(section => section.Title == "Программы Барс, службы и агенты").Body;
-                Check(new[] { "Официальный репозиторий", "Яндекс Диск", "Локальный источник", "2.168, 1.168, 0.168",
+                Check(new[] { "Локальный комплект / Официальный репозиторий", "Локальный комплект / Яндекс Диск", "2.168, 1.168, 0.168",
                     "группы свёрнуты", "_custom", "SHA-256", @"_Soft\2.12.xx.168\168.2", @"_Services\_bin\168.2" }
                     .All(term => bars.Contains(term)), "Guide documents both sources, collapsed groups and the current storage layout");
                 Check(UserGuide.Find("Отмена ОТМЕНА", "отмена").SequenceEqual(new[] { 0, 7 }), "Case-insensitive search");
@@ -72,7 +75,11 @@ namespace ServiceTool
                 foreach (bool dark in new[] { false, true }) foreach (float scale in new[] { 1F, 1.25F, 1.5F, 2F })
                 using (var guide = new UserGuideForm())
                 {
-                    guide.SetTheme(dark, false); Show(guide, scale);
+                    guide.SetTheme(dark, false); Show(guide, 1F);
+                    float nativeScale = guide.CurrentAutoScaleDimensions.Width / 96F;
+                    if (Math.Abs(scale - nativeScale) > .001F)
+                        guide.Scale(new SizeF(scale / nativeScale, scale / nativeScale));
+                    Application.DoEvents();
                     var search = Field<BrandTextBox>(guide, "search"); var list = Field<ListBox>(guide, "sections"); var reader = Field<RichTextBox>(guide, "reader");
                     Check(list.BorderStyle == BorderStyle.None, "Section menu has no native hover border");
                     list.Focus(); Application.DoEvents();
@@ -84,7 +91,9 @@ namespace ServiceTool
                         Check(actual.ToArgb()==(dark?palette.Selection:palette.Accent).ToArgb(),"Selected section uses strong brand background in light theme");
                     }
                     Check(reader.ReadOnly && reader.WordWrap, "Guide is read-only and wraps text");
-                    foreach (var button in All(guide).OfType<BrandButton>()) Check(button.Parent.ClientRectangle.Contains(button.Bounds), "Guide button fits at scale " + scale);
+                    foreach (var button in All(guide).OfType<BrandButton>())
+                        Check(button.Parent.ClientRectangle.Contains(button.Bounds), "Guide button fits at scale " + scale + ": " +
+                            button.Text + " " + button.Bounds + " within " + button.Parent.ClientRectangle);
                     search.Text = "служб"; Application.DoEvents();
                     int total = UserGuide.Sections.Sum(section => UserGuide.Find(section.Document, "служб").Count);
                     Check(total > list.Items.Count && list.Items.Count > 1, "Search covers section bodies");
@@ -104,6 +113,24 @@ namespace ServiceTool
                     guide.ClientSize = new Size((int)(940 * scale), (int)(660 * scale)); Application.DoEvents();
                     Check(reader.Width > 300 * scale && reader.Height >= Math.Min(250 * scale,Screen.FromControl(guide).WorkingArea.Height*0.4), "Reading area usable at minimum size scale="+scale+" reader="+reader.Size+" window="+guide.ClientSize);
                     if (scale == 1F) Capture(guide, "guide-min-" + (dark ? "dark" : "light"));
+                    if (scale == 2F)
+                    {
+                        guide.MinimumSize = Size.Empty;
+                        guide.ClientSize = new Size(1008, 690);
+                        search.Text = "служб"; Application.DoEvents();
+                        var visible = reader.RectangleToScreen(reader.ClientRectangle);
+                        for (Control parent = reader.Parent; parent != null; parent = parent.Parent)
+                            visible.Intersect(parent.RectangleToScreen(parent.ClientRectangle));
+                        Check(visible.Width >= 500 && visible.Height >= 290,
+                            "Readable guide with an active search at 200% in a 1024x768 viewport. Visible " + visible.Size);
+                        var theme = All(guide).OfType<ThemeToggleButton>().Single();
+                        Check(theme.Visible && theme.Parent.ClientRectangle.Contains(theme.Bounds), "Theme switch fits the compact guide");
+                        foreach (var button in All(guide).OfType<BrandButton>().Where(control => control.Visible))
+                            Check(button.Parent.ClientRectangle.Contains(button.Bounds), "Compact guide button fits: " + button.Text);
+                        Check(Field<BrandButton>(guide, "next").Enabled && Field<Label>(guide, "results").Visible,
+                            "Search navigation and result count stay available in the compact guide");
+                        Capture(guide, "guide-200-compact-" + (dark ? "dark" : "light"));
+                    }
                     guide.Close();
                 }
                 foreach (bool dark in new[] { false, true }) using (var form = new MainForm(null, true))

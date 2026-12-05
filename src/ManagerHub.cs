@@ -43,6 +43,41 @@ namespace ServiceTool
             theme.Click += delegate { SetTheme(!Colors.Dark, true); }; header.Controls.Add(theme, 2, 0); Root.Controls.Add(header, 0, 0);
         }
         protected void HideThemeSelector(){theme.Visible=false;theme.Enabled=false;}
+        protected void EnableCompactBanner(int normalHeight, TableLayoutPanel compactHeader = null, bool keepLogo = false)
+        {
+            Action update = delegate
+            {
+                if (!IsHandleCreated || WindowState == FormWindowState.Minimized) return;
+                float scale;
+                using (var graphics = CreateGraphics()) scale = graphics.DpiY / 96F;
+                SetResponsiveBanner(compactHeader, ClientSize.Height / scale < 770, scale, normalHeight, keepLogo);
+            };
+            Shown += delegate { update(); };
+            ClientSizeChanged += delegate { update(); };
+        }
+
+        protected void SetResponsiveBanner(TableLayoutPanel compactHeader, bool compact, float scale, int normalHeight = 82, bool keepLogo = false)
+        {
+            var header = (TableLayoutPanel)Root.GetControlFromPosition(0, 0);
+            bool moveToggle = compact && compactHeader != null;
+            int height = (int)Math.Round((moveToggle ? 0 : compact ? (keepLogo ? 66 : 46) : normalHeight) * scale);
+            var destination = moveToggle ? compactHeader : header;
+            if (Root.RowStyles[0].Height == height && theme.Parent == destination) return;
+            Root.SuspendLayout();
+            try
+            {
+                Root.RowStyles[0].Height = height;
+                logo.Visible = !compact || keepLogo;
+                header.Visible = !moveToggle;
+                header.Margin = new Padding(0, 0, 0, (int)Math.Round((compact ? 4 : 12) * scale));
+                header.Padding = new Padding(0, (int)Math.Round((compact ? 0 : 8) * scale), 0, 0);
+                theme.Anchor = moveToggle ? AnchorStyles.Right : AnchorStyles.None;
+                theme.Size = new Size((int)Math.Round(86 * scale), (int)Math.Round((compact ? 30 : 40) * scale));
+                theme.Margin = Padding.Empty;
+                if (theme.Parent != destination) destination.Controls.Add(theme, moveToggle ? 1 : 2, 0);
+            }
+            finally { Root.ResumeLayout(true); }
+        }
         protected override void OnLoad(EventArgs e)
         {
             if(!initialScaleApplied)
@@ -120,12 +155,35 @@ namespace ServiceTool
         {
             FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false; MinimumSize = new Size(870, 740); ClientSize = new Size(1120, 770);
             Root.Padding = new Padding(20, 8, 20, 10); Root.RowStyles[0].Height = 84;
-            var launcherHeader=(TableLayoutPanel)Root.GetControlFromPosition(0,0);launcherHeader.Padding=new Padding(0,18,0,0);
-            Root.AutoScroll=true;
-            var body = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Margin = Padding.Empty, MinimumSize=new Size(0,670) };
+            Root.AutoScroll=false;
+            var body = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty, MinimumSize=new Size(0,602) };
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 62)); body.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); body.RowStyles.Add(new RowStyle(SizeType.Absolute, 0)); body.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
-            var title = new InheritedThemeLabel {Text="ИНСТРУМЕНТЫ АВТОМАТИЗАЦИИ",Dock=DockStyle.Fill}; title.Font = new Font("Segoe UI", 17, FontStyle.Bold); title.TextAlign = ContentAlignment.MiddleCenter; title.Margin = new Padding(0, 0, 0, 20); body.Controls.Add(title, 0, 0);
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 62)); body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var banner = Root.GetControlFromPosition(0, 0);
+            var titleHost = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 12) };
+            var title = new LauncherTitleButton
+            {
+                Text = "ИНСТРУМЕНТЫ АВТОМАТИЗАЦИИ",
+                AccessibleName = "О программе",
+                Font = new Font("Segoe UI Semibold", 17, FontStyle.Regular)
+            };
+            Describe(title, title.AccessibleName);
+            title.Click += delegate { ModuleNavigation.ShowOwnedAsync(this, new AboutDialog(Colors, Icon)); };
+            titleHost.Controls.Add(title);
+            titleHost.Layout += delegate
+            {
+                int preferred = TextRenderer.MeasureText(title.Text, title.Font,
+                    Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width + title.Font.Height;
+                int width = Math.Min(titleHost.ClientSize.Width, preferred);
+                if (width <= 0) return;
+                int center = titleHost.ClientSize.Width / 2;
+                if (titleHost.IsHandleCreated && banner.IsHandleCreated)
+                    center = titleHost.PointToClient(banner.PointToScreen(new Point(banner.ClientSize.Width / 2, 0))).X;
+                int left = Math.Max(0, Math.Min(titleHost.ClientSize.Width - width, center - width / 2));
+                title.SetBounds(left, 0, width, titleHost.ClientSize.Height);
+            };
+            banner.SizeChanged += delegate { titleHost.PerformLayout(); };
+            body.Controls.Add(titleHost, 0, 0);
             var modules = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3, Margin = Padding.Empty };
             for (int i = 0; i < 3; i++)
             {
@@ -141,7 +199,9 @@ namespace ServiceTool
                 bool matches = true;
                 for (int i = 0; i < 3; i++)
                     matches &= modules.ColumnStyles[i].SizeType == SizeType.Absolute &&
-                        modules.ColumnStyles[i].Width == width / 3 + (i < width % 3 ? 1 : 0);
+                        modules.ColumnStyles[i].Width == width / 3 + (i < width % 3 ? 1 : 0) &&
+                        modules.RowStyles[i].SizeType == SizeType.Absolute &&
+                        modules.RowStyles[i].Height == modules.Height / 3 + (i < modules.Height % 3 ? 1 : 0);
                 if (matches) return;
                 columnsPending = true;
                 modules.BeginInvoke((MethodInvoker)delegate
@@ -156,6 +216,8 @@ namespace ServiceTool
                             var column = modules.ColumnStyles[i];
                             column.SizeType = SizeType.Absolute;
                             column.Width = current / 3 + (i < current % 3 ? 1 : 0);
+                            modules.RowStyles[i].SizeType = SizeType.Absolute;
+                            modules.RowStyles[i].Height = modules.Height / 3 + (i < modules.Height % 3 ? 1 : 0);
                         }
                         modules.ResumeLayout(true);
                     }
@@ -170,15 +232,16 @@ namespace ServiceTool
             modules.Controls.Add(ModuleCard("Первичные системные настройки", "Политики и защита Windows.\r\nПрава папок и режим КСО.", "Открыть настройки", delegate { OpenModule(() => new InitialSystemSettingsForm()); }), 0, 0);
             modules.Controls.Add(ModuleCard("Логи программ", "Удобный сбор логов для модулей Барс.", "ЛОГИ ПРОГРАММ", delegate { OpenModule(() => new ApplicationLogsForm()); }), 2, 2);
             modules.Controls.Add(ModuleCard("SQL Server и SQL Server Management Studio", "Комплекты SQL Server и SSMS.", "SQL Server и SSMS", delegate { OpenBundleModule(BundleSection.Sql, () => new SqlModuleForm()); }), 0, 1);
-            modules.Controls.Add(ModuleCard("Программы Барс", "Загрузка и тихая установка программ.", "Программы Барс", delegate { OpenBundleModule(BundleSection.BarsPrograms, () => new BarsProgramsForm()); }), 1, 1);
+            modules.Controls.Add(ModuleCard("Программы и приложения", "Тихая установка программ Барс.\r\nРаспаковка и копирование Android-приложений.", "Программы и приложения", delegate { OpenBundleModule(BundleSection.BarsPrograms, () => new BarsProgramsForm()); }), 1, 1);
             modules.Controls.Add(ModuleCard("Службы и агенты Барс", "Загрузка и распаковка архивов служб.", "Службы и агенты Барс", delegate { OpenBundleModule(BundleSection.BarsServices, () => new BarsServicesForm()); }), 2, 1);
             body.Controls.Add(modules, 0, 1);
-            var footer = new Panel { Dock = DockStyle.Fill, Margin = new Padding(5, 0, 5, 0), Padding = new Padding(0, 12, 0, 12) };
-            var about = Button("ⓘ", false);
-            about.AccessibleName = "О программе";
-            Describe(about, about.AccessibleName);
-            about.Font = new Font(Font.FontFamily, 13, FontStyle.Bold);
-            about.Click += delegate { ModuleNavigation.ShowOwnedAsync(this, new AboutDialog(Colors, Icon)); };
+            var content = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+            content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+            content.Controls.Add(new FillContentPanel(body) { Margin = Padding.Empty }, 0, 0);
+            var footer = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, 12, 0, 12) };
+
             var guide = Button("Инструкция", false);
             guide.AccessibleName = "Открыть инструкцию";
             guide.Click += async delegate
@@ -191,7 +254,7 @@ namespace ServiceTool
             var exit = Button("Закрыть программу", false);
             exit.Click += delegate { Close(); };
 
-            var footerButtons = new[] { about, guide, bundle, exit };
+            var footerButtons = new[] { guide, bundle, exit };
             foreach (var button in footerButtons)
             {
                 button.Dock = DockStyle.None;
@@ -199,34 +262,39 @@ namespace ServiceTool
                 footer.Controls.Add(button);
             }
             bool layingOutFooter = false;
-            footer.Layout += delegate
+            EventHandler alignFooter = delegate
             {
-                if (layingOutFooter) return;
+                if (layingOutFooter || !footer.IsHandleCreated || !modules.IsHandleCreated) return;
                 layingOutFooter = true;
                 try
                 {
                     var area = footer.DisplayRectangle;
-                    float scale = body.RowStyles[3].Height / 68F;
+                    float scale = content.RowStyles[1].Height / 68F;
                     int height = Math.Min(area.Height, (int)Math.Round(ModuleNavigation.FooterButtonHeight * scale));
-                    int gap = Math.Max(1, (int)Math.Round(10F * scale));
-                    int remaining = area.Width - height - 3 * gap;
-                    if (height < 1 || remaining < 3) return;
-                    int width = remaining / 3;
-                    int remainder = remaining % 3;
-                    int left = area.Left;
+                    if (height <= 0) return;
                     int top = area.Top + (area.Height - height) / 2;
-                    for (int i = 0; i < footerButtons.Length; i++)
+                    for (int column = 0; column < footerButtons.Length; column++)
                     {
-                        int buttonWidth = i == 0 ? height : width;
-                        footerButtons[i].SetBounds(left, top, buttonWidth, height);
-                        left += buttonWidth + gap + (i < remainder ? 1 : 0);
+                        Control card = modules.GetControlFromPosition(column, 0);
+                        if (card == null || card.Width <= 0) continue;
+                        int left = footer.PointToClient(modules.PointToScreen(card.Location)).X;
+                        footerButtons[column].SetBounds(left, top, card.Width, height);
                     }
                 }
                 finally { layingOutFooter = false; }
             };
+            footer.Layout += delegate { alignFooter(footer, EventArgs.Empty); };
+            for (int column = 0; column < footerButtons.Length; column++)
+            {
+                Control card = modules.GetControlFromPosition(column, 0);
+                card.LocationChanged += alignFooter;
+                card.SizeChanged += alignFooter;
+            }
+            Shown += alignFooter;
 
-            body.Controls.Add(footer, 0, 3);
-            Root.Controls.Add(body, 0, 1);
+            content.Controls.Add(footer, 0, 1);
+            Root.Controls.Add(content, 0, 1);
+            EnableCompactBanner(84, keepLogo:true);
             LimitContent(new Size(1260, 860));
             FormClosed += delegate { if (bundleSearch != null) bundleSearch.Cancel(); };
             SetTheme(Colors.Dark, false);

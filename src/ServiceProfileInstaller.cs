@@ -159,8 +159,7 @@ namespace ServiceTool
                     ProfileInstallResult result;
                     try
                     {
-                        InstallAssembly(request.Profile, request.Password, request.Uninstall);
-                        result = new ProfileInstallResult { ExitCode = 0, Message = request.Uninstall ? "Регистрация удалена." : "Установка .NET завершена." };
+                        result = ApplyProfile(request.Profile, request.Password, request.Uninstall);
                     }
                     catch (Exception ex)
                     {
@@ -302,7 +301,7 @@ namespace ServiceTool
         internal static string ResolveHelperExecutable(string managerExe, string targetExe)
         {
             ServiceInstallProfile.NormalizeExecutable(managerExe);
-            string architecture = ReadManagedArchitecture(targetExe);
+            string architecture = ServiceInstallProfile.IsDkLinkMark(targetExe) ? "anycpu" : ReadManagedArchitecture(targetExe);
             return EmbeddedHelpers.Prepare(architecture == "anycpu" ? (Environment.Is64BitProcess ? "x64" : "x86") : architecture);
         }
 
@@ -341,6 +340,22 @@ namespace ServiceTool
                 if (machine != 0x14C) throw new BadImageFormatException("Архитектура службы не поддерживается этим установщиком.");
                 return (flags & 2) != 0 || (flags & 1) == 0 ? "x86" : "anycpu";
             }
+        }
+
+        internal static ProfileInstallResult ApplyProfile(ServiceInstallProfile profile, string password, bool uninstall)
+        {
+            if (profile.UsesServiceControlManager)
+            {
+                if (uninstall)
+                {
+                    ServiceManagement.RemoveDkLinkMark(profile.ExecutablePath);
+                    return new ProfileInstallResult { Message = "Регистрация DKLinkMark удалена. Файлы службы сохранены." };
+                }
+                ServiceManagement.RegisterDkLinkMark(profile, password);
+                return new ProfileInstallResult { Message = "DKLinkMark зарегистрирована. Отложенный автозапуск подтверждён." };
+            }
+            InstallAssembly(profile, password, uninstall);
+            return new ProfileInstallResult { Message = uninstall ? "Регистрация удалена." : "Установка .NET завершена." };
         }
 
         private static void InstallAssembly(ServiceInstallProfile profile, string password, bool uninstall, CancellationToken cancellation = default(CancellationToken))

@@ -9,63 +9,137 @@ namespace ServiceTool
     internal sealed class InitialSystemSettingsForm : UtilityModuleForm
     {
         private readonly bool preview;
-        private bool kioskBackup, kioskAvailable=true;
+        private bool kioskBackup, kioskAvailable=true, powerBackup, attachmentBackup;
         private readonly ServiceGrid grid=new ServiceGrid();
         private readonly LibraryGridScrollBar gridScroll=new LibraryGridScrollBar();
         private readonly JournalTextBox journal=new JournalTextBox();
-        private readonly BrandButton refresh,applyButton,standardButton;
+        private readonly BrandButton refresh,applyButton,standardButton,wallpaper,applyAll,cancelOperation;
+        private readonly Func<string, Task<LibraryInstallResult>> querySettings;
+        private Task settingsCheck = Task.CompletedTask;
+        private bool wallpaperOpen;
         private readonly Font headerFont=new Font("Segoe UI",10.5F,FontStyle.Bold);
         private static readonly string[][] Settings={
+            new[]{"admin","Сделать себя настоящим Администратором","Отключает контроль учётных записей (UAC) для существующих администраторов. После изменения требуется перезагрузка.","Применить политики","Вернуть стандартные политики"},
             new[]{"passwords","Политика паролей системы Windows","Профиль BARS по согласованному списку. Существующие пароли не изменяются.","Применить политики","Вернуть стандартные политики"},
-            new[]{"admin","Контроль учётных записей","Для существующих администраторов. После изменения требуется перезагрузка.","Применить политики","Вернуть стандартные политики"},
             new[]{"firewall","Брандмауэр Windows","Все профили: доменный, частный и общедоступный.","Отключить все профили","Включить все профили"},
             new[]{"smartscreen","SmartScreen для приложений","Предупреждения при запуске загруженных приложений. Для всех пользователей компьютера.","Применить политики","Вернуть стандартные политики"},
             new[]{"folders","Права папок DataKrat и Bars","Полный доступ всем пользователям. Папки и файлы на локальных дисках и флешках.","Выдать полный доступ","Проверить папки"},
-            new[]{"kiosk","Сенсорный режим КСО","Запрет краевых жестов и центра уведомлений для всех пользователей. Прокрутка внутри программ сохраняется.","Применить настройки КСО","Вернуть прежние настройки"}
+            new[]{"kiosk","Сенсорный режим КСО","Запрет краевых жестов и центра уведомлений для всех пользователей. Прокрутка внутри программ сохраняется.","Применить настройки КСО","Вернуть прежние настройки"},
+            new[]{"power","Схема питания Windows","Профиль Барс для максимальной производительности при питании от сети.","Применить схему","Вернуть прежнюю схему"},
+            new[]{"attachments","Предупреждение при открытии программ","Диспетчер вложений Windows. Исключение для исполняемых файлов программ действует в текущей учётной записи.","Отключить предупреждение","Вернуть прежнюю политику"},
+            new[]{"desktop","Значок «Этот компьютер»","Системный значок на рабочем столе текущего пользователя Windows.","Показать значок","Скрыть значок"}
         };
-        internal InitialSystemSettingsForm(bool previewMode=false):base("Первичные системные настройки",new Size(1080,840))
+
+        // Current-user changes are handled separately in the same apply-all action.
+        internal static readonly string[] BatchSystemGroups = { "passwords", "firewall", "smartscreen", "folders", "power" };
+        internal InitialSystemSettingsForm(bool previewMode=false, Func<string, Task<LibraryInstallResult>> querySettings=null)
+            :base("Первичные системные настройки",new Size(1080,840))
         {
-            FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=true;preview=previewMode;MinimumSize=new Size(950,680);Root.AutoScroll=false;Root.RowStyles[0].Height=72;Body.MinimumSize=Size.Empty;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            preview = previewMode;
+            this.querySettings = querySettings ?? (group => Execute("initial-settings", "query:" +
+                (group ?? (PerformanceTrace.Enabled ? "all-profile" : "all")), ""));
+            MinimumSize = new Size(620, 460);
+            Root.AutoScroll = false;
+            var heading = Body.GetControlFromPosition(0, 0);
+            var headingRow = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
+            headingRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            headingRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            headingRow.Controls.Add(heading, 0, 0);
+            Body.Controls.Add(headingRow, 0, 0);
+            EnableCompactBanner(72, headingRow);
             Body.RowCount=5;Body.RowStyles.Clear();
             Body.RowStyles.Add(new RowStyle(SizeType.Absolute,42));Body.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-            Body.RowStyles.Add(new RowStyle(SizeType.Absolute,66));Body.RowStyles.Add(new RowStyle(SizeType.Absolute,130));Body.RowStyles.Add(new RowStyle(SizeType.Absolute,54));
-            var footer=(TableLayoutPanel)Body.GetControlFromPosition(0,3);Body.SetRow(footer,4);footer.Padding=new Padding(0,14,0,0);Activity.AutoEllipsis=true;Activity.Margin=Padding.Empty;Activity.TextAlign=ContentAlignment.MiddleLeft;Back.Dock=DockStyle.None;Back.Anchor=AnchorStyles.Right|AnchorStyles.Bottom;
+            Body.RowStyles.Add(new RowStyle(SizeType.Absolute,112));Body.RowStyles.Add(new RowStyle(SizeType.Absolute,68));Body.RowStyles.Add(new RowStyle(SizeType.Absolute,54));
+            var oldFooter = Body.GetControlFromPosition(0, 3);
+            var close = Back.Parent.Controls.OfType<Button>().Single(button => button != Back);
+            var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, 10, 0, 0) };
+            Activity.AutoEllipsis = true;
+            Activity.Margin = Padding.Empty;
+            Activity.TextAlign = ContentAlignment.MiddleLeft;
+            footer.Controls.Add(Activity);
+            var liveJournal = new ModuleJournalPopup(this, journal, () => Colors);
+            var showJournal = Button("Показать журнал", false);
+            showJournal.Click += delegate { liveJournal.Show(); };
+            ModuleNavigation.RightAlignedFooter(footer, showJournal, Back, close);
+            oldFooter.Dispose();
+            Body.Controls.Add(footer, 0, 4);
             ConfigureGrid();
-            var table=new Panel{Dock=DockStyle.Fill,Padding=Padding.Empty,Margin=Padding.Empty};
-            var slot=new Panel{Dock=DockStyle.Fill,Margin=Padding.Empty};gridScroll.Dock=DockStyle.Right;gridScroll.Width=14;gridScroll.AlignToRows=true;gridScroll.Bind(grid);slot.Controls.Add(grid);table.Controls.Add(slot);Body.Controls.Add(table,0,1);gridScroll.Dock=DockStyle.None;Controls.Add(gridScroll);Action alignScroll=()=>{if(!IsHandleCreated||table.IsDisposed)return;var point=PointToClient(table.PointToScreen(new Point(table.ClientSize.Width,0)));gridScroll.Bounds=new Rectangle(point.X,point.Y,Math.Max(1,(int)Math.Round(14F*Font.Height/16F)),grid.Height);gridScroll.BringToFront();};Layout+=delegate{alignScroll();};table.SizeChanged+=delegate{alignScroll();};table.LocationChanged+=delegate{alignScroll();};slot.LocationChanged+=delegate{alignScroll();};Root.Layout+=delegate{if(IsHandleCreated)BeginInvoke((MethodInvoker)delegate{if(!IsDisposed)alignScroll();});};grid.SizeChanged+=delegate{alignScroll();};Shown+=delegate{alignScroll();};
-            var actions=new BufferedLayoutPanel{Dock=DockStyle.Fill,ColumnCount=5,RowCount=1,Margin=new Padding(0,12,0,12)};
-            for(int i=0;i<5;i++)actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,20));actions.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-            applyButton=Button("Применить профиль",true);applyButton.Margin=new Padding(0,0,6,0);applyButton.Click+=async delegate{await Apply(SelectedGroup,false);};
-            standardButton=Button("Стандарт Windows",false);standardButton.Margin=new Padding(6,0,6,0);standardButton.Click+=async delegate{if(SelectedGroup=="folders")await Check();else await Apply(SelectedGroup,true);};
-            refresh=Button("Проверить настройки",false);refresh.Margin=new Padding(6,0,6,0);refresh.Click+=async delegate{await Check();};
-            actions.Controls.Add(applyButton,0,0);actions.Controls.Add(standardButton,1,0);actions.Controls.Add(refresh,2,0);var wallpaper=Button("Применить обои",false);wallpaper.Margin=new Padding(6,0,6,0);
+            var slot = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            gridScroll.Dock = DockStyle.Right;
+            gridScroll.Width = 14;
+            gridScroll.AlignToRows = true;
+            gridScroll.AutoHideWhenUnused = true;
+            gridScroll.Bind(grid);
+            slot.Controls.Add(grid);
+            slot.Controls.Add(gridScroll);
+            Body.Controls.Add(slot, 0, 1);
+            var actions=new BufferedLayoutPanel{Dock=DockStyle.Fill,ColumnCount=12,RowCount=2,Margin=new Padding(0,8,0,8)};
+            for(int i=0;i<actions.ColumnCount;i++) actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100F/actions.ColumnCount));
+            actions.RowStyles.Add(new RowStyle(SizeType.Percent,50));
+            actions.RowStyles.Add(new RowStyle(SizeType.Percent,50));
+            applyAll = Button("Применить всё", true);
+            applyAll.Click += async delegate { await ApplyAll(); };
+            actions.Controls.Add(applyAll,0,1);
+            cancelOperation = Button("Отменить действие", false);
+            cancelOperation.Click += delegate { RequestSettingsCancellation(); UpdateButtons(); };
+            actions.Controls.Add(cancelOperation,9,1);
+            applyButton=Button("Применить профиль",true);applyButton.Click+=async delegate{await Apply(SelectedGroup,false);};
+            standardButton=Button("Стандарт Windows",false);standardButton.Click+=async delegate{if(SelectedGroup=="folders")await Check("folders");else await Apply(SelectedGroup,true);};
+            refresh=Button("Проверить настройки",false);refresh.Click+=async delegate{string group = SelectedGroup; if (!String.IsNullOrEmpty(group)) await Check(group);};
+            actions.Controls.Add(applyButton,0,0);actions.Controls.Add(standardButton,4,0);actions.Controls.Add(refresh,8,0);wallpaper=Button("Применить обои",false);
             wallpaper.Click+=async delegate
             {
-                wallpaper.Enabled = false;
+                if (preview || wallpaperOpen || (Busy && !Scanning) || ClosingAfterOperation) return;
+                wallpaperOpen = true;
+                UpdateButtons();
                 using (var search = new System.Threading.CancellationTokenSource())
                 {
                     FormClosedEventHandler closed = (sender, args) => search.Cancel();
                     FormClosed += closed;
                     try
                     {
+                        string category;
+                        using (var dialog = new WallpaperForm(Colors))
+                        {
+                            if (ScopedDialogs.Show(this, dialog) != DialogResult.OK) return;
+                            category = dialog.Category;
+                        }
                         string root = await BundleChoiceDialog.Choose(this, Colors, BundleSection.Wallpapers, search.Token);
                         if (IsDisposed || ClosingAfterOperation) return;
                         if (root != null) BundlePreferences.UseDiscoveredRoot(BundleSection.Wallpapers, root);
-                        using (var dialog = new WallpaperForm(Colors)) ScopedDialogs.Show(this, dialog);
+                        string wallpaperRoot = root == null ? BundleFolders.FindSibling("_wallpers") :
+                            System.IO.Path.Combine(root, "_wallpers");
+                        var files = await Task.Run(() => WallpaperForm.Images(wallpaperRoot, category), search.Token);
+                        if (IsDisposed || ClosingAfterOperation) return;
+                        var warning = WallpaperForm.Preview(this, Colors, files, QueueWallpaperProfiles);
+                        if (!IsDisposed && !String.IsNullOrEmpty(warning))
+                        {
+                            Log(warning);
+                            BrandMessageBox.Show(this, warning, "Применить обои", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
                     }
                     catch (OperationCanceledException) { }
-                    catch (System.IO.IOException error) { if (!IsDisposed) Log("Не удалось найти комплект обоев. " + error.Message); }
-                    catch (UnauthorizedAccessException error) { if (!IsDisposed) Log("Не удалось найти комплект обоев. " + error.Message); }
+                    catch (Exception error)
+                    {
+                        if (!IsDisposed)
+                        {
+                            string message = "Не удалось показать обои. " + error.GetBaseException().Message;
+                            Log(message);
+                            BrandMessageBox.Show(this, message, "Применить обои", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
                     finally
                     {
                         FormClosed -= closed;
-                        if (!IsDisposed) wallpaper.Enabled = true;
+                        wallpaperOpen = false;
+                        if (!IsDisposed) UpdateButtons();
                     }
                 }
             };
-            actions.Controls.Add(wallpaper,3,0);
+            actions.Controls.Add(wallpaper,3,1);
             var timeZone=Button("Часовой пояс",false);
-            timeZone.Margin=new Padding(6,0,0,0);
             timeZone.Click+=async delegate
             {
                 if(preview || (Busy && !Scanning))return;
@@ -82,13 +156,33 @@ namespace ServiceTool
                     finally{if(!IsDisposed)timeZone.Enabled=true;}
                 }
             };
-            actions.Controls.Add(timeZone,4,0);Body.Controls.Add(actions,0,2);
-            var log=JournalPanel.Create(journal,"Журнал проверки и настройки",Colors);log.Margin=Padding.Empty;Body.Controls.Add(log,0,3);
-            Body.Controls.Remove(log);Body.Controls.Remove(footer);Root.Controls.Remove(Body);
-            Body.RowCount=3;while(Body.RowStyles.Count>3)Body.RowStyles.RemoveAt(Body.RowStyles.Count-1);
-            OperationView=new DownloadProgressView { InlineDetails = true };
-            var journalArea=(TableLayoutPanel)OperationView.WithJournal(log);journalArea.RowStyles[0].Height=62;
-            var compact=new CompactJournalLayout(Body,1,grid,journalArea,footer,110,54){StableSettingsRows=true,IncludeStatusColumn=true};OperationView.Margin=new Padding(0,0,0,12);compact.RowCount=3;compact.RowStyles[1]=new RowStyle(SizeType.Percent,100);Root.Controls.Add(compact,0,1);
+            actions.Controls.Add(timeZone,6,1);
+            foreach (Control button in actions.Controls)
+            {
+                var cell = actions.GetPositionFromControl(button);
+                int span = cell.Row == 0 ? 4 : 3;
+                actions.SetColumnSpan(button, span);
+                button.Margin = new Padding(cell.Column == 0 ? 0 : 6, cell.Row == 0 ? 0 : 4,
+                    cell.Column + span == actions.ColumnCount ? 0 : 6, cell.Row == 0 ? 4 : 0);
+            }
+            Body.Controls.Add(actions,0,2);
+            OperationView = new DownloadProgressView { Dock = DockStyle.Fill, InlineDetails = true, Margin = Padding.Empty };
+            Body.Controls.Add(OperationView, 0, 3);
+            TableWorkspace.FitWholeRows(grid, gridScroll);
+            Root.Controls.Add(TableWorkspace.WithFooter(Body, grid, footer), 0, 1);
+            bool rowsPending = false;
+            Action scheduleRows = delegate
+            {
+                if (rowsPending || !grid.IsHandleCreated || grid.IsDisposed) return;
+                rowsPending = true;
+                grid.BeginInvoke((MethodInvoker)delegate
+                {
+                    rowsPending = false;
+                    if (!grid.IsDisposed) FitSettingsRows();
+                });
+            };
+            grid.ColumnWidthChanged += delegate { scheduleRows(); };
+            Shown += delegate { scheduleRows(); };
             bool actionLayoutPending = false;
             Action fitActions = delegate
             {
@@ -104,12 +198,12 @@ namespace ServiceTool
                         IEnumerable<string> captions = button == applyButton ? Settings.Select(setting => setting[3]) :
                             button == standardButton ? Settings.Select(setting => setting[4]) : new[] { button.Text };
                         return captions.Max(caption => TextRenderer.MeasureText(caption, button.Font, new Size(width, Int32.MaxValue),
-                            TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height) + 8;
+                            TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height) + 12 + button.Margin.Vertical;
                     });
-                    int requested = Math.Max(66, height + actions.Margin.Vertical);
+                    int requested = Math.Max(112, height * 2 + actions.Margin.Vertical);
                     if (Math.Abs(Body.RowStyles[2].Height - requested) <= 1) return;
                     Body.RowStyles[2].Height = requested;
-                    compact.PerformLayout();
+                    Body.PerformLayout();
                 });
             };
             actions.SizeChanged += delegate { fitActions(); };
@@ -133,11 +227,36 @@ namespace ServiceTool
             grid.Columns[2].DefaultCellStyle.WrapMode=DataGridViewTriState.True;grid.RowTemplate.MinimumHeight=44;
             foreach(var setting in Settings){int index=grid.Rows.Add(setting[1],setting[2],"Не проверено");grid.Rows[index].Tag=setting[0];}
         }
+        private void FitSettingsRows()
+        {
+            if (!grid.IsHandleCreated || grid.ColumnCount < 3) return;
+            int height = Math.Max(grid.RowTemplate.MinimumHeight, grid.Font.Height * 2 + grid.DefaultCellStyle.Padding.Vertical + 3);
+            foreach (DataGridViewRow row in grid.Rows)
+                for (int i = 0; i < 2; i++)
+                    height = Math.Max(height, TextRenderer.MeasureText(Convert.ToString(row.Cells[i].Value), grid.Font,
+                        new Size(Math.Max(1, grid.Columns[i].Width - grid.DefaultCellStyle.Padding.Horizontal - 4), Int32.MaxValue),
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height + grid.DefaultCellStyle.Padding.Vertical + 3);
+            foreach (DataGridViewRow row in grid.Rows) if (row.Height != height) row.Height = height;
+        }
         private void UpdateButtons()
         {
             if(applyButton==null)return;
-            var setting=Settings.FirstOrDefault(s=>s[0]==SelectedGroup);applyButton.Enabled=standardButton.Enabled=!Busy&&setting!=null;
-            if(setting!=null){applyButton.Text=setting[3];standardButton.Text=setting[4];if(SelectedGroup=="kiosk"){applyButton.Enabled &= kioskAvailable;standardButton.Enabled &= kioskBackup;}}
+            var setting=Settings.FirstOrDefault(s=>s[0]==SelectedGroup);
+            refresh.Enabled = !Busy && !wallpaperOpen && setting != null;
+            applyAll.Enabled = !Busy && !wallpaperOpen;
+            cancelOperation.Enabled = Busy && !CancelRequested;
+            wallpaper.Enabled = !preview && !wallpaperOpen && (!Busy || Scanning) && !ClosingAfterOperation;
+            applyButton.Enabled=standardButton.Enabled=!Busy&&!wallpaperOpen&&setting!=null;
+            if (setting == null) return;
+            applyButton.Text = setting[3];
+            standardButton.Text = setting[4];
+            if (SelectedGroup == "kiosk")
+            {
+                applyButton.Enabled &= kioskAvailable;
+                standardButton.Enabled &= kioskBackup;
+            }
+            if (SelectedGroup == "power") standardButton.Enabled &= powerBackup;
+            if (SelectedGroup == "attachments") standardButton.Enabled &= attachmentBackup;
         }
         protected override void OnThemeChanged(){
             base.OnThemeChanged();
@@ -146,47 +265,102 @@ namespace ServiceTool
             grid.DefaultCellStyle.BackColor=Colors.Surface;grid.DefaultCellStyle.ForeColor=Colors.Text;grid.DefaultCellStyle.SelectionBackColor=Colors.Selection;grid.DefaultCellStyle.SelectionForeColor=Colors.SelectionText;
             grid.ColumnHeadersDefaultCellStyle.BackColor=Colors.SurfaceAlt;grid.ColumnHeadersDefaultCellStyle.ForeColor=Colors.Text;grid.ColumnHeadersDefaultCellStyle.SelectionBackColor=Colors.SurfaceAlt;grid.ColumnHeadersDefaultCellStyle.SelectionForeColor=Colors.Text;grid.Invalidate();
         }
-        private void Lock(bool value){if(value)CancelRequested=false;if(value&&!Scanning)OperationView.BeginOperation("Применяем настройки…");else if(!value&&(OperationView.Snapshot.Active||Scanning))OperationView.FinishOperation(CancelRequested?"Проверка отменена.":Activity.Text,cancelled:CancelRequested);Busy=value;Back.Enabled=!value||Scanning||ManagerApplicationContext.ActiveContext!=null;refresh.Enabled=!value;UpdateButtons();}
+        private void Lock(bool value){if(IsDisposed)return;if(value)CancelRequested=false;if(value&&!Scanning)OperationView.BeginOperation("Применяем настройки…");else if(!value&&(OperationView.Snapshot.Active||Scanning))OperationView.FinishOperation(CancelRequested?"Проверка отменена.":Activity.Text,cancelled:CancelRequested);Busy=value;Back.Enabled=!value||Scanning||ManagerApplicationContext.ActiveContext!=null;UpdateButtons();}
+        protected override bool CancelSettingsOnClose { get { return true; } }
+
+        private Task<string> QueueWallpaperProfiles(string path)
+        {
+            Log("Обои применены для текущего пользователя. Обновляем остальные профили в фоне.");
+            UpdateWallpaperProfilesInBackground(path);
+            return Task.FromResult(String.Empty);
+        }
+
+        private async void UpdateWallpaperProfilesInBackground(string path)
+        {
+            try
+            {
+                var result = await ApplyWallpaperProfiles(path);
+                if (IsDisposed) return;
+                Log(LibraryPlan.Success(result.ExitCode) && String.IsNullOrEmpty(result.Message)
+                    ? "Обои для остальных профилей обновлены." : result.Message);
+            }
+            catch (Exception error)
+            {
+                if (!IsDisposed) Log("Не удалось обновить обои для остальных профилей. " + error.Message);
+            }
+        }
+
         protected override bool UseHelperProgress { get { return !Scanning; } }
-        private void Log(string text){journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);journal.SelectionStart=journal.TextLength;journal.ScrollToCaret();}
+        private void Log(string text){if(IsDisposed)return;journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);journal.SelectionStart=journal.TextLength;journal.ScrollToCaret();}
         private void ShowState(string text)
         {
             var values=WindowsComponents.Parse(text);
-            string backup,support;kioskBackup=values.TryGetValue("kiosk.Backup",out backup)&&backup=="1";kioskAvailable=!values.TryGetValue("kiosk.Support",out support)||support!="Unavailable";
-            foreach(DataGridViewRow row in grid.Rows)
+            if (!preview)
             {
-                string group=Convert.ToString(row.Tag),error,status;
-                status=SystemSettingsPresentation.Status(group,values);
-                row.Cells[2].Value=status.Replace("\\r","").Replace("\\n","; ").Replace("\r\n","; ").Replace("\r","; ").Replace("\n","; ");row.Cells[2].ToolTipText=status;
-                Log(Settings.First(s=>s[0]==group)[1]+": "+status.Replace("\nПодробности в журнале","").Replace(Environment.NewLine,". ").Replace("\n",". "));
-                if(values.TryGetValue(group+".Error",out error))Log(SystemSettingsPresentation.Error(error));
-                foreach(string detail in SystemSettingsPresentation.Details(group,values))Log(detail);
+                foreach (string group in new[] { "attachments", "desktop" })
+                    foreach (var value in QueryCurrentUserSetting(group)) values[value.Key] = value.Value;
             }
+            foreach (DataGridViewRow row in grid.Rows) ShowRowState(row, values);
             UpdateButtons();
+        }
+
+        private static IDictionary<string, string> QueryCurrentUserSetting(string group)
+        {
+            if (group == "attachments") return AttachmentWarningSettings.Query();
+            try { return new Dictionary<string, string> { { "desktop.Visible", DesktopComputerIcon.Visible() ? "1" : "0" } }; }
+            catch (Exception error) { return new Dictionary<string, string> { { "desktop.Error", error.Message } }; }
+        }
+
+        private void ShowRowState(DataGridViewRow row, IDictionary<string, string> values)
+        {
+            string group = Convert.ToString(row.Tag);
+            string error;
+            if (group == "attachments")
+                attachmentBackup = values.TryGetValue(group + ".Backup", out error) && error == "1";
+            if (group == "power")
+                powerBackup = values.TryGetValue("power.Backup", out error) && error == "1";
+            if (group == "kiosk")
+            {
+                kioskBackup = values.TryGetValue("kiosk.Backup", out error) && error == "1";
+                kioskAvailable = !values.TryGetValue("kiosk.Support", out error) || error != "Unavailable";
+            }
+            string status = SystemSettingsPresentation.Status(group, values);
+            row.Cells[2].Value = status.Replace("\\r", "").Replace("\\n", "; ").Replace("\r\n", "; ").Replace("\r", "; ").Replace("\n", "; ");
+            row.Cells[2].ToolTipText = status;
+            Log(Settings.First(s => s[0] == group)[1] + ": " + status.Replace("\nПодробности в журнале", "").Replace(Environment.NewLine, ". ").Replace("\n", ". "));
+            if (values.TryGetValue(group + ".Error", out error)) Log(SystemSettingsPresentation.JournalError(group, error));
+            foreach (string detail in SystemSettingsPresentation.Details(group, values)) Log(detail);
         }
         private static void RecordSettingsTimings(string response)
         {
             var values = WindowsComponents.Parse(response);
             long total = 0, groups = 0;
-            foreach (string group in new[] { "admin", "passwords", "firewall", "smartscreen", "folders", "powershell", "kiosk" })
+            foreach (string group in new[] { "admin", "passwords", "firewall", "smartscreen", "folders", "powershell", "kiosk", "power" })
             {
                 string value;
                 long milliseconds;
                 if (!values.TryGetValue("BARS_PROFILE." + group, out value) || !Int64.TryParse(value, out milliseconds) || milliseconds < 0) continue;
                 PerformanceTrace.Duration("settings.scan." + group, milliseconds);
                 if (group == "powershell") total = milliseconds;
-                else if (group != "kiosk") groups += milliseconds;
+                else if (group != "kiosk" && group != "power") groups += milliseconds;
             }
             if (total >= groups && total != 0)
                 PerformanceTrace.Duration("settings.scan.powershell-overhead", total - groups);
         }
 
-        private async Task Check()
+        private Task Check(string group = null)
         {
-            if (Busy || preview) return;
+            if (Busy || preview || wallpaperOpen) return Task.CompletedTask;
+            settingsCheck = CheckSettings(group);
+            return settingsCheck;
+        }
+
+        private async Task CheckSettings(string group)
+        {
             Scanning = true;
             Lock(true);
-            const string checking = "Проверяем настройки Windows… Прошло ";
+            var row = group == null ? null : grid.Rows.Cast<DataGridViewRow>().First(item => Convert.ToString(item.Tag) == group);
+            string checking = row == null ? "Проверяем настройки Windows… Прошло " : "Проверяем выбранную настройку… Прошло ";
             var elapsed = System.Diagnostics.Stopwatch.StartNew();
             OperationView.BeginOperation(checking + "00:00:00", tasks: 0);
             var report = OperationView.OperationReporter;
@@ -197,21 +371,46 @@ namespace ServiceTool
                 clock.Start();
                 try
                 {
-                    LibraryInstallResult result;
-                    using (PerformanceTrace.Begin("settings.scan.roundtrip"))
-                        result = await Execute("initial-settings", PerformanceTrace.Enabled ? "query:all-profile" : "query:all", "");
-                    if (PerformanceTrace.Enabled) RecordSettingsTimings(result.Message);
-                    if (IsDisposed || CancelRequested) return;
-                    if (!LibraryPlan.Success(result.ExitCode)) throw new System.IO.IOException(result.Message);
-                    ShowState(result.Message);
-                    Activity.Text = "Проверка завершена.";
-                    success = true;
+                    if (group == "attachments" || group == "desktop")
+                    {
+                        var values = await Task.Run(() => QueryCurrentUserSetting(group));
+                        if (IsDisposed || CancelRequested) return;
+                        ShowRowState(row, values);
+                        success = !values.ContainsKey(group + ".Error");
+                    }
+                    else
+                    {
+                        LibraryInstallResult result;
+                        using (PerformanceTrace.Begin("settings.scan.roundtrip"))
+                            result = await querySettings(group);
+                        if (IsDisposed || CancelRequested) return;
+                        if (!LibraryPlan.Success(result.ExitCode)) throw new System.IO.IOException(result.Message);
+                        if (row == null)
+                        {
+                            if (PerformanceTrace.Enabled) RecordSettingsTimings(result.Message);
+                            ShowState(result.Message);
+                        }
+                        else
+                        {
+                            string prefix = group + ".";
+                            var values = WindowsComponents.Parse(result.Message).ToDictionary(
+                                pair => pair.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? pair.Key : prefix + pair.Key,
+                                pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+                            ShowRowState(row, values);
+                        }
+                        success = true;
+                    }
+                    Activity.Text = success ? "Проверка завершена." : "Проверка не завершена.";
                 }
                 catch (Exception ex)
                 {
                     if (IsDisposed || CancelRequested) return;
-                    foreach (DataGridViewRow row in grid.Rows) row.Cells[2].Value = "Проверка не выполнена";
-                    Log("Не удалось проверить настройки. " + SystemSettingsPresentation.Error(ex.Message));
+                    if (row == null)
+                    {
+                        foreach (DataGridViewRow item in grid.Rows) item.Cells[2].Value = "Проверка не выполнена";
+                        Log("Не удалось проверить настройки. " + SystemSettingsPresentation.Error(ex.Message));
+                    }
+                    else ShowRowState(row, new Dictionary<string, string> { { group + ".Error", ex.Message } });
                     Activity.Text = "Проверка не завершена.";
                 }
                 finally
@@ -248,11 +447,70 @@ namespace ServiceTool
             return details;
         }
 
+        private async Task ApplyAttachmentWarning(bool restore)
+        {
+            string warning = restore
+                ? "Вернуть прежнюю политику предупреждений при открытии программ для текущей учётной записи Windows?"
+                : "Отключить предупреждение «Открыть файл» для исполняемых файлов программ в текущей учётной записи Windows?";
+            if (BrandMessageBox.Show(this, warning, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
+            Lock(true);
+            try
+            {
+                string failure = await Task.Run(() =>
+                {
+                    try { AttachmentWarningSettings.Change(restore); return (string)null; }
+                    catch (Exception error) { return error.Message; }
+                });
+                if (IsDisposed) return;
+                if (CancelRequested) { FinishCancellation(); return; }
+                var values = AttachmentWarningSettings.Query();
+                var row = grid.Rows.Cast<DataGridViewRow>().First(item => Convert.ToString(item.Tag) == "attachments");
+                ShowRowState(row, values);
+                if (failure != null) Log("Не удалось изменить политику предупреждений при открытии программ. " + failure);
+
+                string state;
+                bool confirmed = failure == null && !values.ContainsKey("attachments.Error") &&
+                    values.TryGetValue(restore ? "attachments.Backup" : "attachments.LowRisk", out state) &&
+                    state == (restore ? "0" : "1");
+                if (!confirmed && failure == null && values.ContainsKey("attachments.Conflict"))
+                    Log("Для исполняемых файлов программ Windows использует список " + values["attachments.Conflict"] + " риска.");
+                Activity.Text = confirmed ? (restore ? "Прежняя политика восстановлена." : "Исключение для программ записано.")
+                    : "Результат не подтверждён полностью — проверь журнал.";
+                OperationView.FinishOperation(Activity.Text, success: confirmed, failed: !confirmed);
+            }
+            finally
+            {
+                if (!IsDisposed) Lock(false);
+            }
+        }
+
         private async Task Apply(string group,bool defaults)
         {
-            if(Busy||preview)return;
+            if (Busy || preview || wallpaperOpen || string.IsNullOrEmpty(group)) return;
+            if (group == "attachments")
+            {
+                await ApplyAttachmentWarning(defaults);
+                return;
+            }
+            if (group == "desktop")
+            {
+                try
+                {
+                    DesktopComputerIcon.Change(!defaults);
+                    ShowRowState(grid.Rows.Cast<DataGridViewRow>().First(row => Convert.ToString(row.Tag) == group),
+                        new Dictionary<string, string> { { "desktop.Visible", defaults ? "0" : "1" } });
+                }
+                catch (Exception error) { Log("Не удалось изменить видимость значка «Этот компьютер». " + error.Message); }
+                return;
+            }
             string warning=defaults?"Применить стандартные значения Windows в этой группе? Это не восстановление прежней конфигурации.":"Применить настройки BARS в этой группе?";
             if(group=="kiosk")warning=defaults?"Восстановить прежние настройки краевых жестов и центра уведомлений для всех пользователей? Будут восстановлены значения, сохранённые перед первым применением.":"Отключить краевые жесты и центр уведомлений для всех пользователей компьютера? Прокрутка внутри программ сохранится. В Windows Home действие политик не подтверждено. После перезагрузки проверь жесты на КСО. Эта настройка не блокирует все способы сворачивания PosKiosk.";
+            if (group == "power")
+                warning = defaults ? "Вернуть схему питания, которая действовала до применения?"
+                    : "Включить схему «Максимальная производительность (Барс)»? Менеджер сохранит прежнюю схему. Энергопотребление при работе от сети может вырасти.";
+            if (group == "power") warning += "\r\nПри перезапуске проводного адаптера Ethernet сеть может ненадолго отключиться.";
             if(group=="admin")warning+="\r\nИзменится режим UAC для администраторов. Потребуется перезагрузка.";
             if(group=="folders")warning+="\r\nПолный доступ группе Пользователи, Администраторам и SYSTEM: существующие папки DataKrat и Bars в корне локальных дисков и флешек, включая вложенные файлы. Пользователи смогут заменять программы и изменять разрешения. Существующие запреты не удаляются. Ссылки и неподдерживаемые файловые системы пропускаются.";
             if(group=="folders")
@@ -269,7 +527,7 @@ namespace ServiceTool
             Lock(true);bool offer=false;
             try
             {
-                Log(Settings.First(s=>s[0]==group)[1]+": "+(defaults?(group=="kiosk"?"восстанавливаем прежние настройки…":"возвращаем стандартные настройки…"):"применяем выбранные настройки…"));
+                Log(Settings.First(s=>s[0]==group)[1]+": "+(defaults?((group=="kiosk"||group=="power")?"восстанавливаем прежние настройки…":"возвращаем стандартные настройки…"):"применяем выбранные настройки…"));
                 var steps = new List<string[]>();
                 if (group == "firewall") steps.Add(new[] { "initial-settings", "query:firewall", "" });
                 steps.Add(new[] { "initial-settings", (defaults ? "defaults:" : "apply:") + group, "" });
@@ -291,7 +549,9 @@ namespace ServiceTool
                 offer = applied && first.Reboot;
                 var values = WindowsComponents.Parse(verification.Message);
                 bool confirmed = applied && checkedState && !values.ContainsKey(group + ".Error");
-                if (!applied) Log("Настройки применены не полностью. " + SystemSettingsPresentation.Error(first.Message));
+                string ethernetNote;
+                if (group == "power" && WindowsComponents.Parse(first.Message).TryGetValue("Ethernet", out ethernetNote))
+                    Log(ethernetNote);
                 if (checkedState) ShowState(verification.Message);
                 else
                 {
@@ -300,6 +560,7 @@ namespace ServiceTool
                     row.Cells[2].ToolTipText = "";
                     Log("Не удалось перепроверить настройки. " + SystemSettingsPresentation.Error(verification.Message));
                 }
+                if (!applied) Log("Настройки применены не полностью. " + SystemSettingsPresentation.JournalError(group, first.Message));
                 if (checkedState && (applied || group == "firewall"))
                 {
                     var issues = SystemSettingsPresentation.Unconfirmed(group, defaults,
@@ -308,15 +569,100 @@ namespace ServiceTool
                     confirmed &= issues.Length == 0;
                 }
                 Activity.Text = confirmed ? "Настройки подтверждены." : "Результат не подтверждён полностью — проверь журнал.";
+                string maximum;
+                if (!confirmed && !defaults && group == "power" && values.TryGetValue("power.Maximum", out maximum) && maximum == "1")
+                    Activity.Text = "Схема производительности активна. Подробности неполного применения в журнале.";
+                if (confirmed && !defaults && group == "power")
+                    Activity.Text = "Схема производительности активна. Сведения об Ethernet — в журнале.";
                 if (confirmed && offer) Activity.Text = "Настройки записаны. Требуется перезагрузка.";
                 if (confirmed && group == "kiosk" && !defaults)
                     Activity.Text = "Настройки КСО записаны. Проверь жесты на КСО" + (offer ? " после перезагрузки." : ".");
                 OperationView.FinishOperation(Activity.Text, success:confirmed, failed:!confirmed);
+                offer = offer && confirmed && group == "admin";
             }
-            catch(Exception ex){Log("Операция не подтверждена. "+SystemSettingsPresentation.Error(ex.Message));Activity.Text="Не выполнено полностью — проверь журнал.";OperationView.FinishOperation(Activity.Text,failed:true);}
+            catch (OperationCanceledException) { FinishCancellation(); }
+            catch(Exception ex){if(!IsDisposed){Log("Операция не подтверждена. "+SystemSettingsPresentation.JournalError(group,ex.Message));Activity.Text="Не выполнено полностью — проверь журнал.";OperationView.FinishOperation(Activity.Text,failed:true);}}
             finally{Lock(false);}
-            if(offer)Log("Для завершения изменений потребуется перезагрузка Windows.");
+            if (offer && !IsDisposed && !CancelRequested && !ClosingAfterOperation) await Restart();
         }
+        private void FinishCancellation()
+        {
+            if (IsDisposed) return;
+            Activity.Text = "Оставшиеся шаги отменены. Выполненные настройки сохранены.";
+            Log(Activity.Text);
+            OperationView.FinishOperation(Activity.Text, cancelled:true);
+        }
+
+        private async Task ApplyAll()
+        {
+            if (Busy || preview || wallpaperOpen) return;
+            string prompt = "Применить профиль паролей, изменить брандмауэр и SmartScreen, выдать полный доступ к папкам Bars и DataKrat, " +
+                "включить схему питания Барс, изменить предупреждение при открытии программ и показать значок «Этот компьютер»?\r\n\r\n" +
+                "Во время настройки Ethernet сеть может ненадолго отключиться. UAC и сенсорный режим КСО применяются отдельно.";
+            if (BrandMessageBox.Show(this,prompt,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
+            Lock(true);
+            try
+            {
+                var steps = BatchSystemGroups.Select(group => new[] { "initial-settings", "apply:" + group, "" }).ToList();
+                steps.Add(new[] { "initial-settings", "query:all", "" });
+                int completed = 0;
+                var results = await ExecuteAll(steps, result =>
+                {
+                    if (completed < BatchSystemGroups.Length)
+                    {
+                        string group = BatchSystemGroups[completed];
+                        var note = WindowsComponents.Parse(result.Message);
+                        string detail;
+                        if (!LibraryPlan.Success(result.ExitCode)) detail = SystemSettingsPresentation.JournalError(group, result.Message);
+                        else if (!note.TryGetValue("Ethernet", out detail)) detail = "Команда выполнена. Проверяем состояние после очереди.";
+                        Log(Settings.First(item => item[0] == group)[1] + ". " + detail);
+                    }
+                    completed++;
+                });
+                if (CancelRequested) throw new OperationCanceledException();
+                var verification = results.Last();
+                bool confirmed = LibraryPlan.Success(verification.ExitCode);
+                var state = WindowsComponents.Parse(verification.Message);
+                if (confirmed) ShowState(verification.Message);
+                else Log("Не удалось перепроверить настройки. " + SystemSettingsPresentation.Error(verification.Message));
+                for (int i = 0; i < BatchSystemGroups.Length; i++)
+                {
+                    string group = BatchSystemGroups[i];
+                    var issues = SystemSettingsPresentation.Unconfirmed(group,false,WindowsComponents.Parse(results[i].Message),state).ToArray();
+                    foreach (string issue in issues) Log(Settings.First(item => item[0] == group)[1] + ". " + issue);
+                    confirmed &= LibraryPlan.Success(results[i].ExitCode) && !state.ContainsKey(group + ".Error") && issues.Length == 0;
+                }
+                if (CancelRequested) throw new OperationCanceledException();
+                try { AttachmentWarningSettings.Change(false); }
+                catch (Exception error) { confirmed = false; Log("Предупреждение при открытии программ. " + error.Message); }
+                var attachment = AttachmentWarningSettings.Query();
+                string value;
+                confirmed &= attachment.TryGetValue("attachments.LowRisk", out value) && value == "1" && !attachment.ContainsKey("attachments.Error");
+                ShowRowState(grid.Rows.Cast<DataGridViewRow>().First(row => Convert.ToString(row.Tag) == "attachments"), attachment);
+                if (CancelRequested) throw new OperationCanceledException();
+                try
+                {
+                    DesktopComputerIcon.Change(true);
+                    ShowRowState(grid.Rows.Cast<DataGridViewRow>().First(row => Convert.ToString(row.Tag) == "desktop"),
+                        new Dictionary<string, string> { { "desktop.Visible", "1" } });
+                }
+                catch (Exception error) { confirmed = false; Log("Значок «Этот компьютер». " + error.Message); }
+                Activity.Text = confirmed ? "Настройки применены." : "Часть настроек не подтверждена. Подробности в журнале.";
+                OperationView.FinishOperation(Activity.Text, success:confirmed, failed:!confirmed);
+            }
+            catch (OperationCanceledException) { FinishCancellation(); }
+            catch (Exception error)
+            {
+                if (!IsDisposed)
+                {
+                    Log("Очередь настроек прервана. " + error.Message);
+                    Activity.Text = "Очередь не завершена. Подробности в журнале.";
+                    OperationView.FinishOperation(Activity.Text, failed:true);
+                }
+            }
+            finally { Lock(false); }
+        }
+
         protected override void Dispose(bool disposing){base.Dispose(disposing);if(disposing)headerFont.Dispose();}
     }
 }

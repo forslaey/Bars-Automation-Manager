@@ -195,7 +195,7 @@ namespace ServiceTool
                         float metricsScale=scale*form.CurrentAutoScaleDimensions.Width/96F;
                         if(scale!=1F){form.Scale(new SizeF(scale,scale));Application.DoEvents();}
                         CheckInputFrames(form);
-                        foreach(var button in Children(form).OfType<BrandButton>())
+                        foreach(var button in Children(form).OfType<BrandButton>().Where(item => item.Visible))
                         {
                             string context=form.GetType().Name+" / "+button.Text+" / "+scale;
                             Check(button.Parent.ClientRectangle.Contains(button.Bounds),"Button outside parent: "+context+" / "+button.Bounds+" / "+button.Parent.ClientRectangle);
@@ -221,8 +221,8 @@ namespace ServiceTool
                             Check(fields.Length==2&&fields.Count(field=>!field.ReadOnly)==1,"Separate source and editable destination");
                             var grid=Children(form).OfType<ServiceGrid>().Single();
                             Check(grid.Columns.Count==4&&grid.Columns[0].HeaderText==""&&grid.TouchScrollingEnabled,"Utility grid uses four columns and touch scrolling");
-                            var actions=Children(form).OfType<BrandButton>().Where(b=>new[]{"Скачать","Распаковать","Проверить в сети","Перепроверить файлы","Пауза","Отменить","Удалить","В меню","Закрыть"}.Contains(b.Text)).ToArray();
-                            Check(actions.Length==9&&actions.GroupBy(button=>button.Parent).All(group=>group.Select(button=>button.Size).Distinct().Count()==1),"Actions live in equal-size rows in the same window");
+                            var actions=Children(form).OfType<BrandButton>().Where(b=>new[]{"Скачать","Распаковать","Проверить в сети","Перепроверить файлы","Пауза","Отменить","Удалить","Журнал","В меню","Закрыть"}.Contains(b.Text)).ToArray();
+                            Check(actions.Length==10&&actions.GroupBy(button=>button.Parent).All(group=>group.Select(button=>button.Height).Distinct().Count()==1),"Actions live in even rows in the same window");
                         }
                         if(form is SoftwareManagerForm)
                         {
@@ -266,7 +266,7 @@ namespace ServiceTool
                         }
                         if(form is LibraryManagerForm)
                         {
-                            var actions=Children(form).OfType<Button>().Where(b=>new[]{"Открыть журнал","Перезагрузка","Компоненты","В меню","Закрыть"}.Contains(b.Text)).OrderBy(b=>b.Left).ToArray();
+                            var actions=Children(form).OfType<Button>().Where(b=>new[]{"Показать журнал","Перезагрузка","Компоненты","В меню","Закрыть"}.Contains(b.Text)).OrderBy(b=>b.Left).ToArray();
                             Check(actions.Length==5&&actions.Select(b=>b.Size).Distinct().Count()==1,"Footer actions have equal dimensions");
                             int gap=actions[1].Left-actions[0].Right;
                             Check(gap>0&&actions.Skip(1).Where((b,i)=>b.Left-actions[i].Right!=gap).Count()==0,"Footer actions have equal gaps");

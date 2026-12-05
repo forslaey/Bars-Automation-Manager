@@ -55,6 +55,158 @@ namespace ServiceTool
                 File.WriteAllText(Path.Combine(payload, "SSMS-Setup-unrelated.exe"), "inert cached file");
                 Check(SqlInstallPackages.Read(studio).Single().file.EndsWith("SSMS_22/vs_SSMS_22.exe"),
                     "SSMS discovers the offline launcher and does not descend into the Visual Studio cache");
+                string sql2022 = Path.Combine(fixture, "SQL Server 2022");
+                Directory.CreateDirectory(sql2022);
+                string installer2022 = Path.Combine(sql2022, "SQLServer2022-x64-RUS.iso");
+                string key = Path.Combine(sql2022, "ket.txt");
+                File.WriteAllText(key, "Test-only key", System.Text.Encoding.UTF8);
+                Check(SqlInstallPackages.KeyFile(sql2022,installer2022) == key && SqlInstallPackages.ReadKeys(key) == "Test-only key",
+                    "Edition keys are read from the selected suite");
+                Check(!SqlInstallPackages.ShowsKeys(partial, Path.Combine(partial, "SQLEXPRESS_x64_RUS.exe")) &&
+                    !SqlInstallPackages.ShowsKeys(sql2022, Path.Combine(sql2022, "SQLServer2022-KB5023127.exe")),
+                    "2019 Express and SQL updates do not list keys");
+                Check(SqlInstallPackages.RequiresShortPath(@"C:\SQL\" + new string('s',185) + "\\setup.exe") &&
+                    !SqlInstallPackages.RequiresShortPath(@"C:\SQL\SQLServer2022-x64-RUS.iso"), "SQL reserves headroom for bootstrapper paths");
+                string longFolder = Path.Combine(fixture, "long", new string('a',100), new string('b',100), new string('c',70));
+                Directory.CreateDirectory(WindowsFilePath.ForIo(longFolder));
+                Check(BundleFolders.PickerStart(longFolder) == longFolder, "The picker opens the requested long folder");
+                string newFolder = NewFolderNameDialog.CreateAt(longFolder, "new folder");
+                Check(WindowsFilePath.Directories(longFolder).Contains(newFolder), "The picker can create a folder beyond MAX_PATH");
+                string longIso = Path.Combine(longFolder, "SQLServer2022-x64-RUS.iso");
+                File.WriteAllText(WindowsFilePath.ForIo(longIso), "inert ISO payload");
+                var longSteps = SqlInstallPackages.Read(longFolder);
+                var longStep = longSteps.Single(step => step.file == Path.GetFileName(longIso));
+                Check(SqlInstallPackages.Resolve(longFolder, longStep.file) == longIso, "Discover and resolve an ISO beyond MAX_PATH");
+                SqlInstallPackages.Save(longFolder, new[] { longStep });
+                SqlInstallPackages.Save(longFolder, new[] { longStep });
+                Check(SqlInstallPackages.Read(longFolder).Single().file == longStep.file, "Write, replace and read a manifest beyond MAX_PATH");
+                string shortFolder = Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                    "sql-" + Guid.NewGuid().ToString("N").Substring(0, 8))).FullName;
+                try
+                {
+                    string staged = SqlInstallPackages.StageMedia(longIso, shortFolder, System.Threading.CancellationToken.None);
+                    Check(longIso.Length > 260 && staged.Length < longIso.Length &&
+                        Path.GetDirectoryName(staged) == shortFolder && File.ReadAllText(staged) == "inert ISO payload",
+                        "Media beyond MAX_PATH is staged unchanged in the shorter directory");
+                    System.Diagnostics.ProcessStartInfo launch = null;
+                    SqlInstallPackages.LaunchInstaller(staged, "", info => { launch = info; return new System.Diagnostics.Process(); });
+                    Check(launch != null && launch.FileName == staged && launch.Verb == "runas" &&
+                        launch.WorkingDirectory == shortFolder, "Launching SQL does not wait for the installer process");
+                }
+                finally { Directory.Delete(shortFolder, true); }
+                foreach (bool dark in new[] { false, true })
+                {
+                    string copied = null;
+                    using (var window = new SqlKeysForm(ThemePalette.Create(dark), "SQL Server 2022",
+                        String.Join("\r\n", Enumerable.Repeat("Standard:  TEST-STANDARD \r\nEnterprise Core: TEST-CORE\r\nБез ключа\r\nWeb:   ", 20)),
+                        value => copied = value))
+                    {
+                        window.StartPosition = FormStartPosition.Manual;
+                        window.Location = new Point(-16000, -16000);
+                        window.ShowInTaskbar = false;
+                        window.Show();
+                        Application.DoEvents();
+                        var lines = ControlsUnder(window).OfType<ServiceGrid>().Single();
+                        var scrollbar = ControlsUnder(window).OfType<LibraryGridScrollBar>().Single();
+                        var palette = ThemePalette.Create(dark);
+                        Check(lines.ReadOnly && !lines.MultiSelect && lines.TouchScrollingEnabled &&
+                            Convert.ToString(lines.Rows[1].Cells[0].Value) == "Enterprise Core: TEST-CORE",
+                            "SQL keys are selectable on the themed touch list");
+                        Check(lines.ScrollBars == ScrollBars.None && scrollbar.Visible && scrollbar.Width >= 12 &&
+                            scrollbar.Left >= lines.Right && scrollbar.ThumbBounds.Width > 0 && scrollbar.Palette.Dark == dark &&
+                            lines.DefaultCellStyle.SelectionBackColor == palette.Selection &&
+                            lines.DefaultCellStyle.SelectionForeColor == palette.SelectionText,
+                            "SQL keys use the branded scrollbar and selection in both themes");
+                        var buttons = ControlsUnder(window).OfType<BrandButton>().ToArray();
+                        Check(buttons.Select(button => button.Text).SequenceEqual(new[] { "Скопировать ключ", "Закрыть" }),
+                            "SQL key window has only copy and close");
+                        var copyKey = buttons[0];
+                        Check(!copyKey.Enabled, "No key is copied without a selection");
+                        lines.CurrentCell = lines.Rows[1].Cells[0];
+                        copyKey.PerformClick();
+                        Check(copied == "TEST-CORE", "Only the selected key, without its edition name, is copied");
+                        lines.CurrentCell = lines.Rows[0].Cells[0];
+                        copyKey.PerformClick();
+                        Check(copied == "TEST-STANDARD", "Extra whitespace after the delimiter is discarded");
+                        Check(ControlsUnder(window).OfType<Label>().Any(label => label.Text == "Ключ скопирован"),
+                            "A successful copy is confirmed in the dialog");
+                        var doubleClick = typeof(DataGridView).GetMethod("OnCellMouseDoubleClick",
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        copied = null;
+                        doubleClick.Invoke(lines, new object[] { new DataGridViewCellMouseEventArgs(0, 1, 0, 0,
+                            new MouseEventArgs(MouseButtons.Left, 2, 0, 0, 0)) });
+                        Check(copied == "TEST-CORE", "Double-click copies the key from the clicked row");
+                        var bounds = lines.GetCellDisplayRectangle(0, 0, false);
+                        var tap = new Point(bounds.Left + 8, bounds.Top + 8);
+                        Action touchTap = () => { lines.TouchMouse(0x201, tap, true); lines.TouchMouse(0x202, tap, true); };
+                        copied = null;
+                        touchTap();
+                        Check(copied == null, "A single tap only selects the key");
+                        lines.TouchPan(tap, true, false);
+                        lines.TouchPan(tap, false, true);
+                        touchTap();
+                        Check(copied == null, "A pan interrupts the first tap");
+                        touchTap();
+                        Check(copied == "TEST-STANDARD" && ControlsUnder(window).OfType<Label>()
+                            .Any(label => label.Text == "Ключ скопирован"), "Double-tap copies only the key and confirms success");
+                        foreach (int row in new[] { 2, 3 })
+                        {
+                            lines.CurrentCell = lines.Rows[row].Cells[0];
+                            Check(!copyKey.Enabled, "A line with no key cannot be copied");
+                        }
+                    }
+                }
+                string sqlFolder = Path.Combine(fixture, "updated-structure", "_SQL");
+                var baseline = BundleCloudSource.Baseline();
+                string server2022 = Path.Combine(sqlFolder, BundleSqlFolders.Names(baseline).Single(name => name.Contains("2022")));
+                string update = "SQLServer2022-KB5023127-x64.exe";
+                Directory.CreateDirectory(server2022);
+                File.WriteAllText(Path.Combine(server2022, "SQLServer2022-x64-RUS.iso"), "inert");
+                File.WriteAllText(Path.Combine(server2022, update), "inert");
+                Check(SqlInstallPackages.Read(server2022).Select(step => step.file)
+                    .SequenceEqual(new[] { "SQLServer2022-x64-RUS.iso", update }), "Flat SQL 2022 shows ISO then CU without a stale nested row");
+                string oldCu = Directory.CreateDirectory(Path.Combine(server2022, "CU2 (16.0.4015.1, March 2023)")).FullName;
+                File.Move(Path.Combine(server2022, update), Path.Combine(oldCu, update));
+                Check(SqlInstallPackages.Read(server2022).Last().file.EndsWith("/" + update) &&
+                    SqlInstallPackages.Read(server2022).Length == 2, "Legacy nested CU remains launchable without a duplicate");
+                string current2019 = Directory.CreateDirectory(Path.Combine(sqlFolder, "Microsoft® SQL Server® 2019")).FullName;
+                string current2022 = Directory.CreateDirectory(Path.Combine(sqlFolder, "Microsoft® SQL Server® 2022")).FullName;
+                string current2025 = Directory.CreateDirectory(Path.Combine(sqlFolder, "Microsoft® SQL Server® 2025")).FullName;
+                Check(SqlInstallPackages.Read(current2019).Select(step => step.file).SequenceEqual(new[]
+                    { "SQLEXPRESS_x64_RUS.exe", "SQLServer2019-x64-RUS.iso", "SQLServer2019_Update-KB5063757-x64.exe" }),
+                    "Shared SQL 2019 folder lists both installers and the update in a partial kit");
+                File.WriteAllText(Path.Combine(current2019, "key.txt"), "Standard: TEST-LOCAL");
+                Check(SqlInstallPackages.KeyFile(current2019, Path.Combine(current2019, "SQLEXPRESS_x64_RUS.exe")) == null &&
+                    SqlInstallPackages.KeyFile(current2019, Path.Combine(current2019, "SQLServer2019-x64-RUS.iso")) != null,
+                    "Shared SQL 2019 keys apply to the ISO only");
+                foreach (var kit in new[] {
+                    new { Folder = current2022, Iso = "SQLServer2022-x64-RUS.iso", Update = "SQLServer2022-KB5125472-x64.exe" },
+                    new { Folder = current2025, Iso = "SQLServer2025-x64-RUS.iso", Update = "sqlserver2025-kb5129223-x64.exe" }
+                })
+                {
+                    File.WriteAllText(Path.Combine(kit.Folder, kit.Iso), "inert");
+                    Check(SqlInstallPackages.Read(kit.Folder).Select(step => step.file).SequenceEqual(new[] { kit.Iso, kit.Update }),
+                        "A missing update is shown for " + Path.GetFileName(kit.Folder));
+                    string replacement = kit.Update.Split('-')[0] + "-KB9000000-x64.exe";
+                    File.WriteAllText(Path.Combine(kit.Folder, replacement), "inert");
+                    Check(SqlInstallPackages.Read(kit.Folder).Select(step => step.file).SequenceEqual(new[] { kit.Iso, replacement }),
+                        "A present SQL update hides the old missing-file hint");
+                }
+                string studioFolder = Directory.CreateDirectory(Path.Combine(sqlFolder, "SQL Server Management Studio")).FullName;
+                string newZip = Path.Combine(studioFolder, "SSMS 22.zip");
+                using (var stream = File.Create(newZip))
+                using (var archive = new ZipArchive(stream, ZipArchiveMode.Create))
+                    foreach (string name in new[] { "Layout.json", "Catalog.json", "vs_SSMS.exe" })
+                        using (var writer = new StreamWriter(archive.CreateEntry("SSMS 22/" + name).Open())) writer.Write("inert");
+                Check(SqlInstallPackages.Read(studioFolder).Single().file == "SSMS 22.zip", "Current SSMS ZIP replaces stale cloud rows");
+                string extractedStudio = PackageZipExtraction.Extract(newZip);
+                File.Delete(newZip);
+                Check(File.Exists(Path.Combine(extractedStudio, "Layout.json")) &&
+                    SqlInstallPackages.Read(studioFolder).Single().file == "SSMS 22/vs_SSMS.exe",
+                    "Opening the extracted layout does not require the original archive");
+                Directory.Delete(extractedStudio, true);
+                File.WriteAllText(Path.Combine(studioFolder, "SSMS_22.zip"), "inert");
+                Check(SqlInstallPackages.Read(studioFolder).Single().file == "SSMS_22.zip", "Old underscore ZIP is still recognized");
                 bool rejected = false;
                 try { SqlInstallPackages.Resolve(express, "../other.exe"); } catch (InvalidDataException) { rejected = true; }
                 Check(rejected, "Manifest cannot escape the package");
@@ -109,6 +261,9 @@ namespace ServiceTool
                 Check(escaped,"Shortcut cannot escape its own package");
                 Check(ToolsDeployment.ShortcutExecutable("TurboWriter V9.zip")=="TurboWriter.exe"&&
                     ToolsDeployment.ShortcutExecutable("R-Tool's.zip")=="R-Tool.exe"&&
+                    ToolsDeployment.ShortcutExecutable("Fiddler.zip")=="Fiddler.exe"&&
+                    ToolsDeployment.ShortcutExecutable("Termite.zip")=="Termite.exe"&&
+                    ToolsDeployment.MatchesShortcutExecutable("termite-3.4.exe","Termite.exe")&&
                     ToolsDeployment.ShortcutExecutable("STU-430.zip")==null,"Shortcut identities ignore archive version and exclude STU");
                 Check(ToolsDeployment.ShortcutCandidates(newTool,"termite.exe").Single()==Path.Combine("bin","Termite.exe"),"Shortcut finds nested executable regardless of case");
                 using(var picker=new ToolsPickerForm(new[]{"Termite.zip","STU-430.zip"}))
@@ -150,18 +305,47 @@ namespace ServiceTool
                 Check(File.Exists(Path.Combine(selectiveTarget,"R-Tool's","version","R-Tool.exe"))&&
                     !Directory.Exists(Path.Combine(selectiveTarget,"R-Tool's","variant 2")),"Filtered deployment copies only the selected version");
                 foreach(bool dark in new[]{false,true})
-                using(var picker=new BrandPathDialog("Выбрать папку",fixture,null,null,null,true,false,true))
+                foreach(bool waitForListing in new[]{false,true})
+                using(var picker=new BrandPathDialog("Выбери папку с установщиками SQL",fixture,null,null,null,true,false,false))
                 {
                     picker.SetTheme(dark,false);picker.ShowInTaskbar=false;picker.Show();Application.DoEvents();
                     var pathField=ControlsUnder(picker).OfType<BrandTextBox>().Single(field=>field.AccessibleName=="Путь к папке");
-                    using(var bitmap=new Bitmap(picker.Width,picker.Height))
+                    var choose=ControlsUnder(picker).OfType<BrandButton>().Single(button=>button.Text=="Выбрать папку");
+                    if (!waitForListing)
                     {
-                        picker.DrawToBitmap(bitmap,new Rectangle(Point.Empty,bitmap.Size));
-                        bitmap.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"bundle-picker-"+dark+".png"));
+                        using(var bitmap=new Bitmap(picker.Width,picker.Height))
+                        {
+                            picker.DrawToBitmap(bitmap,new Rectangle(Point.Empty,bitmap.Size));
+                            bitmap.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"bundle-picker-"+dark+".png"));
+                        }
                     }
-                    pathField.Text=toolsSource;
-                    ControlsUnder(picker).OfType<BrandButton>().Single(button=>button.Text=="Выбрать папку").PerformClick();
-                    Check(picker.DialogResult==DialogResult.OK&&picker.SelectedPath==toolsSource,"Branded folder picker accepts typed absolute paths in both themes");
+                    // Finish on the UI thread after typing, even when the directory is already cached.
+                    const System.Reflection.BindingFlags instance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                    var reading = typeof(BrandPathDialog).GetField("readingFolder", instance);
+                    typeof(BrandPathDialog).GetMethod("Navigate", instance).Invoke(picker, new object[]{fixture, -1, null, null});
+                    Check((bool)reading.GetValue(picker), "Folder read is still pending");
+                    if (waitForListing)
+                    {
+                        pathField.Text = Path.Combine(fixture, "Несуществующая папка SQL");
+                        choose.PerformClick();
+                        Check(picker.Visible && picker.SelectedPath == null &&
+                            ((Label)typeof(BrandPathDialog).GetField("status", instance).GetValue(picker)).Text == "Выбранный путь не найден.",
+                            "A nonexistent typed path reports an error even while the list is loading");
+                    }
+                    pathField.Text = express;
+                    if (waitForListing)
+                    {
+                        var wait = System.Diagnostics.Stopwatch.StartNew();
+                        while ((bool)reading.GetValue(picker) && wait.ElapsedMilliseconds < 5000)
+                        {
+                            Application.DoEvents();
+                            System.Threading.Thread.Sleep(10);
+                        }
+                        Check(!(bool)reading.GetValue(picker) && pathField.Text == express, "Completed folder read preserves the address being entered");
+                    }
+                    choose.PerformClick();
+                    Check(picker.DialogResult == DialogResult.OK && picker.SelectedPath == express,
+                        "SQL folder picker accepts a typed absolute path before or after the listing arrives");
                 }
                 // Earlier modeless dialogs can clear the context in this message-pump fixture.
                 System.Threading.SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
@@ -183,7 +367,13 @@ namespace ServiceTool
                     Check(variants.All(row=>!row.Visible)&&table.Columns.Count==4&&table.Columns[2].HeaderText=="Источник","Variants start collapsed in four-column table");
                     click(0,mainRow.Index);click(0,mainRow.Index);
                     Check(workspaceGrid.Deployment.Length==0&&variants.All(row=>!row.Visible),"Two immediate checks toggle back without expanding");
-                    click(0,mainRow.Index);click(1,mainRow.Index);click(1,variants[0].Index);click(3,variants[1].Index);
+                    click(0,mainRow.Index);click(1,mainRow.Index);
+                    Check(variants.All(row=>Equals(row.Cells[3].Value,true)), "Selecting a package marks the shortcuts of its versions");
+                    click(1,variants[0].Index);
+                    Check(Equals(variants[0].Cells[3].Value,false), "Deselecting a version clears its shortcut");
+                    click(3,variants[1].Index);
+                    Check(!workspaceGrid.Shortcuts.ContainsKey("R-Tool's"), "Shortcut can be disabled independently");
+                    click(3,variants[1].Index);
                     Check(variants.All(row=>row.Visible)&&workspaceGrid.Variants["R-Tool's"].SetEquals(new[]{"version/R-Tool.exe"}),"Name click reveals versions and child checkbox controls extraction");
                     click(1,mainRow.Index);
                     Check(variants.All(row=>!row.Visible),"Second name click collapses versions");
@@ -238,23 +428,49 @@ namespace ServiceTool
                     Application.DoEvents();
                     var bar=ControlsUnder(page).OfType<DownloadProgressView>().Single();
                     Check(!bar.Visible,"SQL progress stays hidden before extraction");
-                    var journalArea=(TableLayoutPanel)bar.Parent;
-                    journalArea.RowStyles[0].Height=112*scale;
-                    bar.Visible=true;page.PerformLayout();Application.DoEvents();
-                    Check(bar.Height>0&&journalArea.ClientRectangle.Contains(bar.Bounds),"Extraction progress fits above SQL journal");
+                    var gridBefore = ControlsUnder(page).OfType<ServiceGrid>().Single().Height;
+                    typeof(SqlManagerPage).GetMethod("SetExtractionProgressVisible", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                        .Invoke(page, new object[] { true });
+                    page.PerformLayout();Application.DoEvents();
+                    Check(bar.Visible && bar.Height>0 && page.ClientRectangle.Contains(bar.Bounds),"Extraction progress fits in the SQL workspace");
                     var grid=ControlsUnder(page).OfType<ServiceGrid>().Single();
                     Check(grid.Rows.Count==2 && grid.TouchScrollingEnabled, "SQL rows and touch input");
                     var buttons=ControlsUnder(page).OfType<BrandButton>().ToArray();
-                    Check(buttons.Length==6 && buttons.All(button=>button.Height>0 && button.Parent.ClientRectangle.Contains(button.Bounds)), "SQL buttons stay within footer panels");
+                    Check(buttons.Length==7 && buttons.All(button=>button.Height>0 && button.Parent.ClientRectangle.Contains(button.Bounds)), "SQL buttons stay within footer panels");
                     Check(buttons.GroupBy(button=>button.Parent).All(group=>group.Select(button=>button.Height).Distinct().Count()==1), "SQL buttons match heights within each row");
                     var prepare=buttons.Single(button=>button.Text=="Подготовить свой набор");
                     var menu=buttons.Single(button=>button.Text=="В меню");
                     var close=buttons.Single(button=>button.Text=="Закрыть");
                     Check(prepare.Width > menu.Width && menu.Width == close.Width &&
                         TextRenderer.MeasureText(prepare.Text, prepare.Font).Width + 16 <= prepare.Width, "Custom set button fits its entire caption on one line");
-                    Check(prepare.Parent==menu.Parent && menu.Parent==close.Parent && prepare.Right<menu.Left && menu.Right<close.Left &&
-                        menu.Left-prepare.Right==close.Left-menu.Right && prepare.Top==menu.Top && menu.Top==close.Top, "Custom set is left of Menu and Close with consistent gaps");
-                    Check(grid.Bottom<=page.GetControlFromPosition(0,2).Top,"Table stays above the actions");
+                    var showJournal=buttons.Single(button=>button.Text=="Показать журнал");
+                    Check(prepare.Parent==menu.Parent && showJournal.Parent==menu.Parent && menu.Parent==close.Parent &&
+                        prepare.Right<showJournal.Left && showJournal.Right<menu.Left && menu.Right<close.Left &&
+                        prepare.Top==menu.Top && menu.Top==close.Top,"SQL footer buttons follow the expected order");
+                    Check(grid.Height < gridBefore && grid.Parent.Bottom<=page.GetControlFromPosition(0,2).Top,"Only active progress takes space away from the table");
+                    var journal = (JournalTextBox)typeof(SqlManagerPage)
+                        .GetField("journal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(page);
+                    journal.AppendText("Проверка окна журнала\r\n");
+                    showJournal.PerformClick();Application.DoEvents();
+                    var popup=form.OwnedForms.Single(window=>window.Text=="Журнал текущего сеанса");
+                    var viewer=ControlsUnder(popup).OfType<JournalTextBox>().Single();
+                    Check(viewer.Text==journal.Text && !journal.Visible,"SQL journal opens with the current entries");
+                    Check(popup.BackColor.ToArgb()==ThemePalette.Create(dark).Canvas.ToArgb(),"SQL journal uses the active theme");
+                    var changedTheme=ThemePalette.Create(!dark);
+                    page.ApplyTheme(changedTheme);
+                    Check(popup.BackColor.ToArgb()==changedTheme.Canvas.ToArgb(),"Open SQL journal follows theme changes");
+                    page.ApplyTheme(ThemePalette.Create(dark));
+                    popup.Close();
+                    foreach (var size in new[] { new Size(683, 384), new Size(768, 1024) })
+                    {
+                        form.ClientSize = new Size((int)(size.Width * scale), (int)(size.Height * scale));
+                        Application.DoEvents();
+                        Check(grid.DisplayedRowCount(false)>0 && bar.Bottom<=page.GetControlFromPosition(0,5).Top,
+                            "SQL table and progress remain visible in a compact workspace");
+                        Check(buttons.All(button=>button.Parent.ClientRectangle.Contains(button.Bounds)) &&
+                            TextRenderer.MeasureText(prepare.Text,prepare.Font).Width+16<=prepare.Width,
+                            "SQL compact footer preserves the custom set caption");
+                    }
                     if(scale==1F)using(var image=new Bitmap(page.Width,page.Height)){
                         page.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));
                         image.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"sql-page-"+dark+".png"));
@@ -265,8 +481,12 @@ namespace ServiceTool
                     hub.Show(); Application.DoEvents();
                     var buttons=ControlsUnder(hub).OfType<BrandButton>().ToArray();
                     Check(buttons.Count(button=>button.Text=="SQL Server и SSMS")==1, "One standalone SQL launcher action");
-                    Check(buttons.Any(button=>button.Text=="Программы Барс") && buttons.Any(button=>button.Text=="Службы и агенты Барс"),
+                    Check(buttons.Any(button=>button.Text=="Программы и приложения") && buttons.Any(button=>button.Text=="Службы и агенты Барс"),
                         "BARS program and service cards have separate launcher actions");
+                    var headings=ControlsUnder(hub).OfType<Label>().Select(label=>label.Text).ToArray();
+                    Check(headings.Contains("ПРОГРАММЫ И ПРИЛОЖЕНИЯ") &&
+                        headings.Any(text=>text.Contains("Распаковка и копирование Android-приложений")),
+                        "The launcher card includes Android applications");
                 }
                 using(var form=new SoftwareManagerForm(true))
                     Check(!ControlsUnder(form).OfType<BrandButton>().Any(button=>button.Text.StartsWith("SQL Server")),
@@ -300,9 +520,10 @@ namespace ServiceTool
             {
                 if(Directory.Exists(fixture))
                 {
-                    foreach(string entry in Directory.EnumerateFileSystemEntries(fixture,"*",SearchOption.AllDirectories))
-                        File.SetAttributes(entry,FileAttributes.Normal);
-                    Directory.Delete(fixture,true);
+                    string testRoot = WindowsFilePath.ForIo(fixture, true);
+                    foreach (string entry in Directory.EnumerateFileSystemEntries(testRoot, "*", SearchOption.AllDirectories))
+                        File.SetAttributes(entry, FileAttributes.Normal);
+                    Directory.Delete(testRoot, true);
                 }
             }
         }

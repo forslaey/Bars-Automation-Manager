@@ -83,14 +83,11 @@ namespace ServiceTool
                         Check((string)rows["WorkingService.zip"].Cells[4].Value == "Готов к работе", "Valid archive did not pass.");
                         form.MinimumSize = Size.Empty;
                         form.ClientSize = new Size(768, 650);
-                        var viewport = Find(form).OfType<FillContentPanel>().Single();
-                        Wait(() => viewport.VerticalScroll.Visible, "Compact packages scroll");
+                        Application.DoEvents();
                         Check(table.Height - table.ColumnHeadersHeight >= table.RowTemplate.Height, "Compact package table retains a full row");
                         var bottom = Find(form).OfType<BrandButton>().Single(button => button.Text == "В меню");
-                        viewport.ScrollControlIntoView(bottom);
-                        Application.DoEvents();
-                        Check(viewport.ClientRectangle.Contains(viewport.RectangleToClient(bottom.RectangleToScreen(bottom.ClientRectangle))),
-                            "Compact package footer is reachable by scrolling");
+                        Check(form.ClientRectangle.Contains(form.RectangleToClient(bottom.RectangleToScreen(bottom.ClientRectangle))),
+                            "Compact package footer is reachable without scrolling the whole form");
                         form.Close();
                     }
                 }
@@ -120,12 +117,14 @@ namespace ServiceTool
                         System.Reflection.BindingFlags.Instance).SetValue(programs, server);
                     programs.Show();
                     var table = Find(programs).OfType<ServiceGrid>().Single();
-                    Wait(() => table.Rows.Count > 0, "merged programs");
-                    ClickPackageGroup(table, table.Rows[0]);
-                    ClickPackageGroup(table, table.Rows[1]);
+                    Wait(() => table.Rows.Cast<DataGridViewRow>().Any(row => Equals(row.Cells[1].Value, "Выпуск 0")), "merged programs");
+                    ClickPackageGroup(table, table.Rows.Cast<DataGridViewRow>().Single(row => Equals(row.Cells[1].Value, "Выпуск 0")));
+                    ClickPackageGroup(table, table.Rows.Cast<DataGridViewRow>().Single(row => Equals(row.Cells[1].Value, "Версия 90.0.0")));
                     Check(table.Rows.Cast<DataGridViewRow>().Count(row => row.Cells[4].Value != null) == 1, "Merged program appears once");
                     var package=table.Rows.Cast<DataGridViewRow>().Single(row => row.Cells[4].Value != null);
-                    Check(((string)package.Cells[4].Value).Contains("меньше 2 МБ") && (string)package.Cells[3].Value == "Локальный источник", "Tiny local EXE retains local source and error.");
+                    Check(((string)package.Cells[4].Value).Contains("меньше 2 МБ") &&
+                        (string)package.Cells[3].Value == "Локальный комплект / Официальный репозиторий",
+                        "Tiny local EXE displays both sources and retains its local error.");
                     programs.Close();
                 }
 
@@ -137,11 +136,13 @@ namespace ServiceTool
                     picker.Show();
                     var address = Find(picker).OfType<BrandTextBox>().Single(box => box.AccessibleName == "Путь к папке");
                     var go = Find(picker).OfType<BrandButton>().Single(button => button.Text == "Перейти");
+                    var up = Find(picker).OfType<BrandButton>().Single(button => button.Text == "Выше");
                     var rows = Find(picker).OfType<ServiceGrid>().Single().Rows;
                     Wait(() => rows.Count == 2, "initial folder");
                     var make = Find(picker).OfType<BrandButton>().Single(button => button.Text == "Новая папка");
+                    var accept = (Button)picker.AcceptButton;
                     address.Text = first; go.PerformClick();
-                    Check(!make.Enabled && !((Control)picker.AcceptButton).Enabled, "Actions could use the old directory during navigation.");
+                    Check(!make.Enabled && accept.Enabled, "Folder creation waits for navigation, while a typed absolute path can be confirmed.");
                     address.Text = second; go.PerformClick();
                     try { Wait(() => rows.Count == 1 && Equals(rows[0].Tag, Path.Combine(second, "OnlyInSecond")), "latest folder"); }
                     catch (TimeoutException)
@@ -151,7 +152,11 @@ namespace ServiceTool
                             String.Join(" / ", Find(picker).OfType<Label>().Select(label => label.Text)));
                     }
                     Check(address.Text == second, "Stale navigation replaced the selected path. Expected " + second + ", actual " + address.Text + ", statuses " + String.Join(" / ", Find(picker).OfType<Label>().Select(label => label.Text)));
-                    Check(make.Enabled && ((Control)picker.AcceptButton).Enabled, "Actions did not recover after navigation.");
+                    Check(make.Enabled && accept.Enabled, "Actions did not recover after navigation.");
+                    address.Text = first;
+                    up.PerformClick();
+                    Check(!make.Enabled && !accept.Enabled, "Going up cannot confirm the address it is replacing.");
+                    Wait(() => address.Text == root && rows.Count == 2, "parent folder");
                     picker.Close();
                 }
 
@@ -337,8 +342,9 @@ namespace ServiceTool
                     Check(rowNamed("Выпуск 168") != null, "Release header appears under _bin");
                 }
                 else
-                    Check(table.Rows.Cast<DataGridViewRow>().All(row => ((string)row.Cells[1].Value).StartsWith("Выпуск ") ||
-                        (string)row.Cells[1].Value == "Без версии"), "Only release headers are allocated on first open");
+                    Check(Equals(table.Rows[0].Cells[1].Value, "Android приложения") &&
+                        table.Rows.Cast<DataGridViewRow>().Skip(1).All(row => ((string)row.Cells[1].Value).StartsWith("Выпуск ") ||
+                            (string)row.Cells[1].Value == "Без версии"), "Android and collapsed release headers are allocated on first open");
                 var newest = rowNamed("Выпуск 169");
                 var major = rowNamed("Выпуск 168");
                 Check(newest.Index < major.Index, "Newest major group first");
@@ -436,19 +442,22 @@ namespace ServiceTool
                 };
                 try
                 {
-                    var operation = (System.Threading.Tasks.Task)run.Invoke(form, new object[] { "Fixture", true, interrupted });
+                    var operation = (System.Threading.Tasks.Task)run.Invoke(form, new object[] { "Fixture", true, interrupted, 0, false });
                     Wait(() => operation.IsCompleted, "detached installation returns to UI");
                     operation.GetAwaiter().GetResult();
                     IDisposable lease;
-                    bool acquired = WindowsOperationQueue.TryEnter(out lease);
+                    bool acquired = WindowsOperationQueue.TryEnter(out lease, WindowsOperationQueue.Resource.BarsPrograms);
                     if (lease != null) lease.Dispose();
-                    Check(!acquired, "Another module acquired the queue while the installer was running.");
+                    Check(!acquired, "Another Bars program install acquired the same queue.");
+                    Check(WindowsOperationQueue.TryEnter(out lease),
+                        "An independent library installer is allowed while the Bars installer is running.");
+                    lease.Dispose();
                 }
                 finally { exit.Set(); child.WaitForExit(5000); }
                 Wait(() =>
                 {
                     IDisposable lease;
-                    if (!WindowsOperationQueue.TryEnter(out lease)) return false;
+                    if (!WindowsOperationQueue.TryEnter(out lease, WindowsOperationQueue.Resource.BarsPrograms)) return false;
                     lease.Dispose();
                     return true;
                 }, "queue freed on installer exit");

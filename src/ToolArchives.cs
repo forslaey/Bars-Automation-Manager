@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -10,6 +10,11 @@ namespace ServiceTool
 {
     internal static class ToolArchives
     {
+        private static Encoding ZipEntryEncoding(string path)
+        {
+            return ToolsDeployment.IsDesktopPackage(path) ? Encoding.GetEncoding(866) : null;
+        }
+
         internal static bool IsZip(string path) { return Path.GetExtension(path).Equals(".zip",StringComparison.OrdinalIgnoreCase); }
 
         internal static bool Supports(string path)
@@ -31,7 +36,7 @@ namespace ServiceTool
                 using(var input=File.OpenRead(path))
                 {
                     if(!IsZip(path)&&!File.Exists(WindowsTar()))return ReadState.MissingTool;
-                    entries=IsZip(path)?PackageZipExtraction.Validate(input,token):Entries(path,token);
+                    entries=IsZip(path)?PackageZipExtraction.Validate(input,token,ZipEntryEncoding(path)):Entries(path,token);
                     return entries.Length==0?ReadState.Damaged:ReadState.Ready;
                 }
             }
@@ -57,7 +62,7 @@ namespace ServiceTool
             {
                 token.ThrowIfCancellationRequested();
                 using(var input=File.OpenRead(path))
-                using(var zip=new ZipArchive(input,ZipArchiveMode.Read))
+                using(var zip=new ZipArchive(input,ZipArchiveMode.Read,false,ZipEntryEncoding(path)))
                     return zip.Entries.Select(entry=>entry.FullName.Replace('\\','/')).ToArray();
             }
             return RunTar("-tf",path,null,token).Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries)
@@ -86,26 +91,35 @@ namespace ServiceTool
             }
 
             using(var input=File.OpenRead(path))
-                PackageZipExtraction.Validate(input,token);
+                PackageZipExtraction.Validate(input,token,ZipEntryEncoding(formatPath));
         }
 
-        internal static string Extract(string path,CancellationToken token,Action<TransferProgress> report,bool replace,string destinationName=null,string topFolder=null)
+        internal static string Extract(string path,CancellationToken token,Action<TransferProgress> report,bool replace,string destinationName=null,string topFolder=null,bool useBundled7Zip=false)
         {
-            if(IsZip(path))return PackageZipExtraction.Extract(path,token,report,replace,destinationName);
+            if(IsZip(path))return PackageZipExtraction.Extract(path,token,report,replace,destinationName,entryEncoding:ZipEntryEncoding(path));
             string parent=Path.GetDirectoryName(path);
             string name=Path.GetFileNameWithoutExtension(path);
             string target=YandexBundleSource.LocalPath(parent,"/"+(destinationName??name));
             string staging=YandexBundleSource.LocalPath(parent,"/.s"+Guid.NewGuid().ToString("N").Substring(0,8));
-            var entries=Entries(path,token);
-            if(entries.Length==0)throw new InvalidDataException("Архив пуст.");
-            foreach(string entry in entries)
-                YandexBundleSource.LocalPath(staging,"/"+entry.TrimEnd('/'));
             if(!replace&&Directory.Exists(target))throw new IOException("Папка уже существует: "+target+".");
-            Directory.CreateDirectory(staging);
+            string extractor = null;
             try
             {
+                if (useBundled7Zip)
+                {
+                    extractor = Path.Combine(parent, ".7za-" + Guid.NewGuid().ToString("N").Substring(0,8) + ".exe");
+                    ExtractBundledEngine(extractor);
+                }
+                var entries = extractor == null ? Entries(path, token) : SevenZipEntries(extractor, path, token);
+                if(entries.Length==0)throw new InvalidDataException("Архив пуст.");
+                foreach(string entry in entries)
+                    YandexBundleSource.LocalPath(staging,"/"+entry.TrimEnd('/'));
+                Directory.CreateDirectory(staging);
                 if(report!=null)report(new TransferProgress{Stage="Распаковываем комплект…"});
-                RunTar("-xkf",path,staging,token,pattern:topFolder==null?null:topFolder+"/*");
+                if (extractor == null) RunTar("-xkf",path,staging,token,pattern:topFolder==null?null:topFolder+"/*");
+                else RunArchiveTool(extractor, "x -y -aos -bd -bb0 -sccUTF-8 -o" + LibraryPlan.Quote(staging) +
+                    " -- " + LibraryPlan.Quote(path) + (topFolder == null ? "" : " " + LibraryPlan.Quote(topFolder + "/*")),
+                    token, TimeSpan.FromMinutes(30), false);
                 var pending=new System.Collections.Generic.Stack<string>();
                 pending.Push(staging);
                 while(pending.Count>0)
@@ -120,14 +134,48 @@ namespace ServiceTool
                 }
                 string wrapped=Path.Combine(staging,name);
                 string prepared=Directory.Exists(wrapped)&&HasWrapper(entries,name+"/")?wrapped:staging;
-                string previous=staging+"-old";
-                if(Directory.Exists(target))Directory.Move(target,previous);
-                try { Directory.Move(prepared,target); }
-                catch { if(Directory.Exists(previous))Directory.Move(previous,target);throw; }
-                PackageZipExtraction.CleanupPrevious(previous,report);
+                PackageZipExtraction.PublishDirectory(prepared, target, staging + "-old", replace, token, report);
                 return target;
             }
-            finally { PackageZipExtraction.CleanupFolder(staging,"Не удалось удалить временную папку: ",report); }
+            finally
+            {
+                PackageZipExtraction.CleanupFolder(staging,"Не удалось удалить временную папку: ",report);
+                if (extractor != null)
+                {
+                    try { File.Delete(extractor); }
+                    catch (IOException error) { if (report != null) report(new TransferProgress { CleanupWarning=true, Stage=error.Message }); }
+                    catch (UnauthorizedAccessException error) { if (report != null) report(new TransferProgress { CleanupWarning=true, Stage=error.Message }); }
+                }
+            }
+        }
+
+        private static void ExtractBundledEngine(string path)
+        {
+            using (var resource = typeof(ToolArchives).Assembly.GetManifestResourceStream("BARS.VcArchive7za"))
+            {
+                if (resource == null) throw new IOException("В сборке отсутствует распаковщик 7-Zip.");
+                using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    resource.CopyTo(output);
+            }
+        }
+
+        private static string[] SevenZipEntries(string extractor, string path, CancellationToken token)
+        {
+            string listing = RunArchiveTool(extractor, "l -ba -slt -sccUTF-8 -- " + LibraryPlan.Quote(path),
+                token, TimeSpan.FromSeconds(30), false);
+            var entries = new System.Collections.Generic.List<string>();
+            foreach (string line in listing.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (line.StartsWith("Symbolic Link = ", StringComparison.Ordinal) ||
+                    line.StartsWith("Hard Link = ", StringComparison.Ordinal) ||
+                    line.StartsWith("Alternate Stream = +", StringComparison.Ordinal) ||
+                    line.StartsWith("Attributes = ", StringComparison.Ordinal) &&
+                    System.Text.RegularExpressions.Regex.IsMatch(line, @"\sl[rwxstST-]{9}(?:\s|$)"))
+                    throw new InvalidDataException("Архив 7z содержит ссылку или альтернативный поток.");
+                if (line.StartsWith("Path = ", StringComparison.Ordinal))
+                    entries.Add(line.Substring(7).Replace('\\','/'));
+            }
+            return entries.ToArray();
         }
 
         private static string WindowsTar()
@@ -141,8 +189,15 @@ namespace ServiceTool
         {
             string tar=WindowsTar();
             if(!File.Exists(tar))throw new IOException("Для архивов RAR и 7z нужен tar.exe из Windows.");
-            var start=new ProcessStartInfo(tar,options+" \""+path+"\""+(folder==null?"":" -C \""+folder+"\"")+
-                (pattern==null?"":" -- "+LibraryPlan.Quote(pattern)))
+            return RunArchiveTool(tar, options+" \""+path+"\""+(folder==null?"":" -C \""+folder+"\"")+
+                (pattern==null?"":" -- "+LibraryPlan.Quote(pattern)), token,
+                options=="-tf"?TimeSpan.FromSeconds(30):TimeSpan.FromMinutes(30), discardOutput);
+        }
+
+        private static string RunArchiveTool(string executable, string arguments, CancellationToken token,
+            TimeSpan limit, bool discardOutput)
+        {
+            var start=new ProcessStartInfo(executable, arguments)
             {
                 UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
                 StandardOutputEncoding=Encoding.UTF8
@@ -154,7 +209,6 @@ namespace ServiceTool
                 var output=discardOutput?null:process.StandardOutput.ReadToEndAsync();
                 var drain=discardOutput?process.StandardOutput.BaseStream.CopyToAsync(Stream.Null):null;
                 var clock=Stopwatch.StartNew();
-                var limit=options=="-tf"?TimeSpan.FromSeconds(30):TimeSpan.FromMinutes(30);
                 var errors=process.StandardError.ReadToEndAsync();
                 while(!process.WaitForExit(100))
                 {

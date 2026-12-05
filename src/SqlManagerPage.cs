@@ -21,21 +21,23 @@ namespace ServiceTool
         readonly ServiceGrid grid = new ServiceGrid();
         readonly LibraryGridScrollBar scroll = new LibraryGridScrollBar();
         readonly JournalTextBox journal = new JournalTextBox { Multiline = true, ReadOnly = true };
-        readonly BrandButton run, scan, download, prepare, back, close;
+        readonly BrandButton run, scan, download, prepare, back, close, showJournal;
         readonly Label installed;
-        readonly Card journalCard;
+        readonly ModuleJournalPopup liveJournal;
+        ThemePalette colors;
+        bool showExtractionProgress;
+        internal TableLayoutPanel Heading { get; private set; }
         readonly DownloadProgressView extractionProgress=new DownloadProgressView{AccessibleName="Ход распаковки",Visible=false};
-        readonly TableLayoutPanel journalArea;
         internal bool Busy { get; private set; }
-        internal bool Installing { get; private set; }
+        private SqlKeysForm keysWindow;
         bool closeWhenFinished, extracting;
         System.Threading.CancellationTokenSource operation;
         internal bool CanClose(bool exitConfirmed)
         {
-            if(!Busy)return true;
-            if(!Installing){if(operation!=null)operation.Cancel();if(extracting){closeWhenFinished=true;return false;}return true;}
-            if(!closeWhenFinished&&(exitConfirmed||BrandMessageBox.Show(owner,"Мастер ещё работает. Закрыть окно после завершения?","SQL Server и SSMS",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes))
-                closeWhenFinished=true;
+            if (!Busy) return true;
+            if (operation != null) operation.Cancel();
+            if (!extracting) return true;
+            closeWhenFinished = true;
             return false;
         }
 
@@ -48,9 +50,14 @@ namespace ServiceTool
             ColumnCount = 1;
             RowCount = 6;
             ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            foreach (int height in new[] { 44, 0, 52, 46, 104, 54 })
-                RowStyles.Add(new RowStyle(height == 0 ? SizeType.Percent : SizeType.Absolute, height == 0 ? 100 : height));
-            Controls.Add(ModuleHeadingStyle.Create("SQL Server и SSMS", true), 0, 0);
+            RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            foreach (int height in new[] { 52, 32, 0, 54 }) RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+            Heading = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
+            Heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            Heading.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            Heading.Controls.Add(ModuleHeadingStyle.Create("SQL Server и SSMS", true), 0, 0);
+            Controls.Add(Heading, 0, 0);
 
             var slot = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
             grid.Dock = DockStyle.Fill;
@@ -84,28 +91,6 @@ namespace ServiceTool
             slot.Controls.Add(grid);
             slot.Controls.Add(scroll);
             Controls.Add(slot, 0, 1);
-            RowStyles[1].SizeType=SizeType.Absolute;
-            RowStyles[4].SizeType=SizeType.Percent;
-            RowStyles[4].Height=100;
-            bool pending=false;
-            Action fit=delegate
-            {
-                if(pending||!IsHandleCreated||IsDisposed)return;
-                pending=true;
-                BeginInvoke((MethodInvoker)delegate
-                {
-                    pending=false;
-                    if(IsDisposed)return;
-                    int fixedHeight=(int)Math.Ceiling(RowStyles[0].Height+RowStyles[2].Height+RowStyles[3].Height+RowStyles[5].Height);
-                    int available=Math.Max(grid.ColumnHeadersHeight+grid.RowTemplate.Height,ClientSize.Height-fixedHeight-3*Font.Height-56-(journalArea==null?0:(int)journalArea.RowStyles[0].Height));
-                    int wanted=grid.RowCount==0?grid.ColumnHeadersHeight+grid.RowTemplate.Height:GridViewportLayout.WholeRowsHeight(grid,available);
-                    if(Math.Abs(RowStyles[1].Height-wanted)>1)RowStyles[1].Height=wanted;
-                });
-            };
-            SizeChanged+=delegate{fit();};
-            HandleCreated+=delegate{fit();};
-            grid.RowsAdded+=delegate{fit();};grid.RowsRemoved+=delegate{fit();};grid.RowHeightChanged+=delegate{fit();};
-
             scan = NewButton("Проверить локально");
             download = NewButton("Скачать наборы");
             prepare = NewButton("Подготовить свой набор");
@@ -115,15 +100,18 @@ namespace ServiceTool
             Controls.Add(actions, 0, 2);
             installed = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
             Controls.Add(installed, 0, 3);
-            journalCard = JournalPanel.Create(journal, "Журнал SQL Server и SSMS", palette);
-            journalArea=(TableLayoutPanel)extractionProgress.WithJournal(journalCard);
-            journalArea.RowStyles[0].Height=0;
-            Controls.Add(journalArea,0,4);
-            extractionProgress.VisibleChanged+=delegate{fit();};
+            extractionProgress.Dock = DockStyle.Fill;
+            extractionProgress.Margin = Padding.Empty;
+            Controls.Add(extractionProgress, 0, 4);
+            SizeChanged += delegate { FitExtractionProgress(); };
+            DpiChangedAfterParent += delegate { FitExtractionProgress(); };
+            liveJournal = new ModuleJournalPopup(owner, journal, () => colors);
+            showJournal = NewButton("Показать журнал");
+            showJournal.Click += delegate { liveJournal.Show(); };
             back = NewButton("В меню");
             close = NewButton("Закрыть");
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, 10, 0, 0) };
-            ModuleNavigation.RightAlignedFooterWithWideFirst(footer, 70, prepare, back, close);
+            ModuleNavigation.RightAlignedFooterWithWideFirst(footer, 70, prepare, showJournal, back, close);
             Controls.Add(footer, 0, 5);
 
             grid.SelectionChanged += delegate { UpdateActions(); };
@@ -163,8 +151,9 @@ namespace ServiceTool
 
         internal void ApplyTheme(ThemePalette palette)
         {
+            colors = palette;
             BackColor = palette.Canvas; ForeColor = palette.Text;
-            foreach (var button in new[] { run, scan, download, prepare, back, close }) button.Palette = palette;
+            foreach (var button in new[] { run, scan, download, prepare, back, close, showJournal }) button.Palette = palette;
             installed.ForeColor = palette.Text;
             grid.BackgroundColor = palette.Canvas; grid.GridColor = palette.Border;
             grid.DefaultCellStyle.BackColor = palette.Surface; grid.DefaultCellStyle.ForeColor = palette.Text;
@@ -173,19 +162,7 @@ namespace ServiceTool
             grid.ColumnHeadersDefaultCellStyle.BackColor = grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = palette.SurfaceAlt;
             grid.ColumnHeadersDefaultCellStyle.ForeColor = grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = palette.Text;
             scroll.Palette = palette;extractionProgress.Palette=palette;extractionProgress.Invalidate();
-            journalCard.BackColor=palette.Surface; journalCard.BorderColor=palette.Border;
-            foreach(Control child in journalCard.Controls)
-            {
-                child.BackColor=palette.Surface;
-                child.ForeColor=palette.Muted;
-                foreach(Control nested in child.Controls)
-                {
-                    nested.BackColor=palette.Surface;
-                    var thumb=nested as JournalScrollBar;
-                    if(thumb!=null)thumb.Palette=palette;
-                }
-            }
-            journal.ForeColor=palette.Text;
+            liveJournal.ApplyTheme();
             Invalidate(true);
         }
 
@@ -208,7 +185,7 @@ namespace ServiceTool
                 {
                     var found = new List<Tuple<Item, string>>();
                     var catalog=SqlInstallPackages.ExpectedFiles();
-                    if (Directory.Exists(root)) foreach (string folder in Directory.GetDirectories(root).OrderBy(path => path))
+                    if (Directory.Exists(WindowsFilePath.ForIo(root))) foreach (string folder in WindowsFilePath.Directories(root).OrderBy(path => path))
                     {
                         try
                         {
@@ -217,7 +194,7 @@ namespace ServiceTool
                             if (steps.Length == 0) found.Add(Tuple.Create(new Item { Folder = folder }, "Нет установщика или комплекта"));
                             foreach (var step in steps)
                                 {
-                                bool available=File.Exists(SqlInstallPackages.Resolve(folder,step.file));
+                                bool available=File.Exists(WindowsFilePath.ForIo(SqlInstallPackages.Resolve(folder,step.file)));
                                 found.Add(Tuple.Create(new Item {Folder=folder,Step=step,Available=available},available?"Файл на месте":"Нет файла"));
                             }
                         }
@@ -290,14 +267,39 @@ namespace ServiceTool
                 Complete=success,Failed=failed,Cancelled=cancelled,Active=false});
         }
 
+        private void SetExtractionProgressVisible(bool visible)
+        {
+            showExtractionProgress = visible;
+            FitExtractionProgress();
+            extractionProgress.Visible = visible;
+        }
+
+        private void FitExtractionProgress()
+        {
+            float scale = DeviceDpi / 96F;
+            bool compact = ClientSize.Height < 430 * scale;
+            extractionProgress.InlineDetails = compact;
+            int height = showExtractionProgress ? (int)Math.Round((compact ? 58 : 112) * scale) : 0;
+            if (RowStyles[4].Height != height) RowStyles[4].Height = height;
+        }
+
+        private void ShowKeys(string folder, string keys)
+        {
+            if (keysWindow != null && !keysWindow.IsDisposed) keysWindow.Close();
+            var dialog = new SqlKeysForm(colors, Path.GetFileName(folder), keys);
+            keysWindow = dialog;
+            dialog.FormClosed += delegate { if (keysWindow == dialog) keysWindow = null; };
+            ModuleNavigation.CenterOwned(owner, dialog);
+            dialog.Show();
+        }
+
         async Task RunSelected()
         {
             var item = SelectedItem;
             if (Busy || item == null || item.Step == null) return;
 
             bool archive=SqlInstallPackages.IsArchive(item.Step.file);
-            using(var graphics=CreateGraphics())journalArea.RowStyles[0].Height=archive?(int)Math.Round(112*graphics.DpiY/96F):0;
-            extractionProgress.Visible=archive;
+            SetExtractionProgressVisible(archive);
             string progressKey=Guid.NewGuid().ToString("N");
             if(archive)extractionProgress.Report(new TransferProgress{Key=progressKey,Stage="Подготавливаем распаковку…"});
             Busy = true;
@@ -306,33 +308,44 @@ namespace ServiceTool
             UpdateActions();
             try
             {
-                using (await WindowsOperationQueue.EnterAsync(() => Log(WindowsOperationQueue.WaitingMessage),()=>token.IsCancellationRequested))
+                token.ThrowIfCancellationRequested();
+                string path = await Task.Run(() => SqlInstallPackages.Resolve(item.Folder,item.Step.file));
+                token.ThrowIfCancellationRequested();
+                if(archive)
                 {
-                    token.ThrowIfCancellationRequested();
-                    string path=SqlInstallPackages.Resolve(item.Folder,item.Step.file);
-                    if(archive)
-                    {
-                        extracting=true;UpdateActions();
-                        Log("Распаковываем комплект: "+item.Step.label+"…");
-                        string target=await Task.Run(()=>PackageZipExtraction.Extract(path,token,progress=>{progress.Key=progressKey;extractionProgress.Report(progress);if(progress.CleanupWarning)BeginInvoke((MethodInvoker)delegate{Log(progress.Stage);});},replace:true));
-                        FinishExtraction("Комплект распакован.",success:true);
-                        Log("Распаковано в "+target+".");
-                    }
-                    else
-                    {
-                    Installing=true;
+                    extracting=true;UpdateActions();
+                    Log("Распаковываем комплект: "+item.Step.label+"…");
+                    string target=await Task.Run(()=>PackageZipExtraction.Extract(path,token,progress=>{progress.Key=progressKey;extractionProgress.Report(progress);if(progress.CleanupWarning)BeginInvoke((MethodInvoker)delegate{Log(progress.Stage);});},replace:true));
+                    FinishExtraction("Комплект распакован.",success:true);
+                    Log("Распаковано в "+target+".");
+                }
+                else
+                {
                     Log("Запуск мастера: " + item.Step.label + ".");
-                    int code = await Task.Run(() => SqlInstallPackages.Run(path));
-                    Log(code == 0 ? "Процесс мастера завершился. Проверяем установленные продукты." :
-                        code == 3010 || code == 1641 ? "Мастер сообщил о необходимости перезагрузки Windows." :
-                        "Мастер завершился с кодом " + code + ".");
-                    installed.Text = await ReadInstalled();
+                    string keys = null;
+                    try
+                    {
+                        keys = await Task.Run(() =>
+                        {
+                            string file = SqlInstallPackages.KeyFile(item.Folder, path);
+                            return file == null ? null : SqlInstallPackages.ReadKeys(file);
+                        });
                     }
+                    catch (Exception error) { Log("Не удалось прочитать файл ключей. " + error.Message); }
+                    SqlInstallPackages.LaunchResult started = await Task.Run(() => SqlInstallPackages.Run(path, token));
+                    if (IsDisposed || owner.IsDisposed) return;
+                    Log("Мастер запущен. Продолжи установку в его окне.");
+                    if (started.MountedImage != null) Log("Образ подключён для мастера. После завершения его можно извлечь в Проводнике.");
+                    if (started.StagingDirectory != null)
+                        Log("Мастер использует короткий путь " + started.StagingDirectory + ". Файлы нужны до конца установки.");
+                    if (!String.IsNullOrWhiteSpace(keys)) ShowKeys(item.Folder, keys);
+                    else if (SqlInstallPackages.ShowsKeys(item.Folder, path))
+                        Log("В наборе не найден читаемый файл ключей установки.");
                 }
             }
             catch(OperationCanceledException){if(!IsDisposed){if(archive)FinishExtraction("Распаковка отменена.",cancelled:true);Log("Действие отменено.");}}
             catch (Exception ex) { if(!IsDisposed){if(archive)FinishExtraction("Не удалось распаковать комплект.",failed:true);Log("Не удалось завершить шаг. " + ex.Message);} }
-            finally { operation.Dispose();operation=null;Installing=false;extracting=false;Busy=false;if(!IsDisposed)UpdateActions(); }
+            finally { operation.Dispose();operation=null;extracting=false;Busy=false;if(!IsDisposed)UpdateActions(); }
             if(closeWhenFinished&&!owner.IsDisposed){owner.Close();return;}
             if(archive&&!IsDisposed)await RefreshLocal(Path.GetDirectoryName(Path.GetDirectoryName(item.Folder)));
         }

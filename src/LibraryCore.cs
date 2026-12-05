@@ -236,7 +236,8 @@ namespace ServiceTool
                         var registered = (InventoryOrThrow(inventory,inventoryError)).Where(p => LibraryMaintenance.Matches(package, p) && LibraryMaintenance.StillRegistered(p)).ToList();
                         if (registered.Any(p => p.Name.IndexOf("SDK", StringComparison.OrdinalIgnoreCase) >= 0) && registered.Any(p => p.Name.IndexOf("Targeting Pack", StringComparison.OrdinalIgnoreCase) >= 0))
                             return Found(result, "Runtime " + package.FrameworkVersion + ", файлы SDK/targeting pack и действующая регистрация обоих компонентов найдены");
-                        result.State = LibraryState.Unknown; result.Detail = "Runtime и файлы SDK/targeting pack есть, но действующая регистрация Developer Pack не подтверждена"; return result;
+                        result.Detail = "Runtime и файлы SDK/targeting pack есть, но регистрация Developer Pack неполная";
+                        return result;
                     }
                     result.Detail = runtime ? "Runtime уже есть; комплект SDK/targeting pack не подтверждён" : "Комплект .NET Framework " + package.FrameworkVersion + " Developer Pack не найден";
                 }
@@ -356,16 +357,57 @@ namespace ServiceTool
     {
         public static List<LibraryPackage> Expand(IEnumerable<LibraryPackage> selected)
         {
-            var items = new Dictionary<string, LibraryPackage>();
-            foreach (LibraryPackage item in selected)
+            var requested = selected.Where(p => p.Kind != LibraryKind.Composite).ToArray();
+            var catalogue = LibraryCatalog.All();
+            var items = new Dictionary<string, LibraryPackage>(StringComparer.OrdinalIgnoreCase);
+            if (requested.Any(p => !RequiredFirst(p)))
+            {
+                foreach (var prerequisite in new[] { LibraryKind.VcLegacy, LibraryKind.VcBundle, LibraryKind.Framework })
+                {
+                    var package = catalogue.FirstOrDefault(p => p.Kind == prerequisite && RequiredFirst(p));
+                    if (package == null)
+                        throw new InvalidOperationException(prerequisite == LibraryKind.Framework
+                            ? "В каталоге нет обязательного .NET Framework 4.8.1 Developer Pack."
+                            : "В каталоге нет обязательного профиля Visual C++ 2005–2022 (" + (prerequisite == LibraryKind.VcLegacy ? "2005–2013" : "2015–2022") + ").");
+                    items[package.Id] = package;
+                }
+            }
+            foreach (LibraryPackage item in requested)
             {
                 items[item.Id] = item;
-                IEnumerable<LibraryPackage> dependencies = LibraryCatalog.All().Where(p =>
+                IEnumerable<LibraryPackage> dependencies = catalogue.Where(p =>
                     (item.Kind == LibraryKind.Msi && item.Name.Contains("Management Objects") && p.Kind == LibraryKind.Msi && p.Name.Contains("CLR") && p.Architecture == item.Architecture && Major(p.Version) == Major(item.Version)) ||
                     (item.RuntimeFamily == "Microsoft.AspNetCore.App" && p.RuntimeFamily == "Microsoft.NETCore.App" && p.Version == item.Version && p.Architecture == item.Architecture));
                 foreach (LibraryPackage dependency in dependencies) items[dependency.Id] = dependency;
             }
-            return items.Values.OrderBy(p => p.Order).ToList();
+            return items.Values.OrderBy(InstallPosition).ThenBy(p => p.Order)
+                .ThenBy(p => p.Id, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        internal static bool RequiredFirst(LibraryPackage package)
+        {
+            return package.Kind == LibraryKind.VcLegacy || package.Kind == LibraryKind.VcBundle ||
+                package.Kind == LibraryKind.Framework && package.FrameworkVersion == "4.8.1";
+        }
+
+        internal static string QueueFailure(LibraryPackage package, LibraryOperation operation, LibraryInstallResult result, LibraryCheck observed)
+        {
+            bool required = operation != LibraryOperation.Remove && RequiredFirst(package);
+            bool success = Success(result.ExitCode);
+            LibraryState expected = operation == LibraryOperation.Remove ? LibraryState.Missing : LibraryState.Installed;
+            if (success && result.State == expected && (!required || observed != null && observed.State == expected)) return null;
+            return "Очередь остановлена. " + (required ? "Обязательный компонент «" : "Компонент «") + package.Name +
+                "». " + result.Message + " Код завершения: " + result.ExitCode + "." +
+                (observed == null || String.IsNullOrWhiteSpace(observed.Detail) ? "" : " Проверка системы: " + observed.Detail + ".");
+        }
+
+        private static int InstallPosition(LibraryPackage package)
+        {
+            if (package.Kind == LibraryKind.VcLegacy) return -1;
+            if (package.Kind == LibraryKind.VcBundle) return 0;
+            if (RequiredFirst(package)) return 1;
+            if (package.Kind == LibraryKind.DotNet) return package.RuntimeFamily == "Microsoft.AspNetCore.App" ? 21 : 20;
+            return LibraryCatalog.StandardPosition(package);
         }
         private static int Major(string version) { Version v; return Version.TryParse(version, out v) ? v.Major : -1; }
         public static bool Success(int code) { return code == 0 || code == 3010 || code == 1641; }

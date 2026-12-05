@@ -19,7 +19,8 @@ namespace ServiceTool
             if(Directory.Exists(Path.Combine(full,"_libraries")))return Path.Combine(full,"_soft");
             return Path.Combine(full,"_soft");
         }
-        internal static SoftwarePackage Download(SoftwarePackage remote,string selected,Action<string> progress,Func<bool> cancelled,Action<TransferProgress> transfer=null)
+        internal static SoftwarePackage Download(SoftwarePackage remote,string selected,Action<string> progress,Func<bool> cancelled,Action<TransferProgress> transfer=null,
+            System.Threading.CancellationToken token=default(System.Threading.CancellationToken))
         {
             SoftwareCatalog.Find(remote.Id);
             string folder=Folder(selected);ToolsDeployment.SafePath(folder);
@@ -27,9 +28,11 @@ namespace ServiceTool
             string stage=Path.Combine(folder,".bars-download-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(stage);
             try
             {
-                var package=SoftwareSources.Download(remote,stage,progress,cancelled,transfer);
+                var package=SoftwareSources.Download(remote,stage,progress,cancelled,transfer,token,
+                    Path.Combine(folder,".bars-software-parts"));
                 if(transfer!=null)transfer(new TransferProgress{Stage="Сохраняем проверенный файл…",File=remote.File});
-                var published=Publish(package,folder,progress,cancelled);
+                var published=Publish(package,folder,progress,()=>token.IsCancellationRequested||
+                    cancelled!=null&&cancelled());
                 if(transfer!=null)transfer(new TransferProgress{Stage="Готово",File=remote.File,Complete=true});
                 return published;
             }

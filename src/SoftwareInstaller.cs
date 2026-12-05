@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
@@ -7,6 +7,8 @@ using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using ServiceController = System.ServiceProcess.ServiceController;
+using ServiceControllerStatus = System.ServiceProcess.ServiceControllerStatus;
 using System.Text;
 using System.Threading;
 using System.Xml;
@@ -18,11 +20,12 @@ namespace ServiceTool
     internal sealed class SoftwareInstallRequest
     {
         public string Id, Sha256, Version, Password;
-        public bool AllowAnyDesk32, ConfigureRemote;
+        public bool AllowAnyDesk32, ConfigureRemote, StopAnyDesk;
         internal string Serialize()
         {
             var doc=new XmlDocument(); var root=doc.CreateElement("software"); doc.AppendChild(root);
             foreach (var pair in new[] {new[]{"id",Id},new[]{"hash",Sha256},new[]{"version",Version},new[]{"allow32",AllowAnyDesk32.ToString()},new[]{"remote",ConfigureRemote.ToString()},new[]{"password",Password??""}}) root.SetAttribute(pair[0],pair[1]);
+            if (StopAnyDesk) root.SetAttribute("stopAnyDesk","true");
             return doc.OuterXml;
         }
         internal static SoftwareInstallRequest Parse(string xml)
@@ -33,6 +36,11 @@ namespace ServiceTool
             bool allow,remote; if (!Boolean.TryParse(root.GetAttribute("allow32"),out allow) || !Boolean.TryParse(root.GetAttribute("remote"),out remote)) throw new InvalidDataException("Некорректные параметры установки");
             var request=new SoftwareInstallRequest {Id=root.GetAttribute("id"),Sha256=root.GetAttribute("hash"),Version=root.GetAttribute("version"),Password=root.GetAttribute("password"),AllowAnyDesk32=allow,ConfigureRemote=remote};
             var app=SoftwareCatalog.Find(request.Id);
+            if (root.HasAttribute("stopAnyDesk"))
+            {
+                if (request.Id!="anydesk" || !Boolean.TryParse(root.GetAttribute("stopAnyDesk"),out request.StopAnyDesk))
+                    throw new InvalidDataException("Параметр остановки применим только к AnyDesk.");
+            }
             if (remote && !app.Remote) throw new InvalidDataException("Эта программа не поддерживает удалённый доступ");
             if (remote && (request.Password.Length<8 || request.Password.Length>128 || request.Password.Any(c=>Char.IsControl(c)))) throw new InvalidDataException("Пароль должен содержать от 8 до 128 символов без переводов строки");
             return request;
@@ -61,8 +69,11 @@ namespace ServiceTool
                 start.Arguments = id == "anydesk"
                     ? "--install " + LibraryPlan.Quote(directory) +
                         " --silent --start-with-win --create-desktop-icon --update-manually"
-                    : "/S";
+                    : SoftwareCatalog.Find(id).IsServicePackage
+                        ? "/VERYSILENT /SUPPRESSMSGBOXES /SP- /NORESTART /LOG=" + LibraryPlan.Quote(log)
+                        : "/S";
             }
+            if (id == "telegram") start.Arguments += " /MERGETASKS=" + LibraryPlan.Quote("!desktopicon");
             return start;
         }
         private static bool AnyDeskPrinter()
@@ -82,9 +93,10 @@ namespace ServiceTool
             if (!String.Equals(package.Sha256,request.Sha256,StringComparison.OrdinalIgnoreCase) || SoftwareCatalog.Compare(package.Version,request.Version)!=0) throw new InvalidDataException("Пакет изменился после подтверждения");
             SoftwareCheck before=SoftwareDetection.Check(package.Id,request.AllowAnyDesk32);
             bool install=SoftwareDetection.ShouldInstall(before,package);
-            if (install && !app.Remote)
+            if (install && !app.Remote && package.Id!="telegram")
             {
-                string[] names=package.Id=="chrome" ? new[]{"chrome"} : package.Id=="7zip" ? new[]{"7zFM","7z"} : new[]{"notepad++"};
+                string[] names=app.IsServicePackage ? new[]{Path.GetFileNameWithoutExtension(app.Exe)} :
+                    package.Id=="chrome" ? new[]{"chrome"} : package.Id=="7zip" ? new[]{"7zFM","7z"} : new[]{"notepad++"};
                 foreach (string name in names) foreach (var process in Process.GetProcessesByName(name)) using(process) if (!process.HasExited) throw new InvalidOperationException("Закрой "+app.Name+" перед обновлением. Приложение принудительно не закрывалось");
             }
             if (!install) return new LibraryInstallResult { ExitCode=0,State=LibraryState.Installed,Message="Уже установлена такая же или более новая версия. Установщик пропущен" };
@@ -93,10 +105,12 @@ namespace ServiceTool
             var security=new DirectorySecurity(); security.SetAccessRuleProtection(true,false); var user=WindowsIdentity.GetCurrent().User; security.SetOwner(user);
             foreach (var sid in new[]{user,new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null),new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null)}) security.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
             Directory.CreateDirectory(stage,security); string verified=Path.Combine(stage,Path.GetFileName(source));
-            string reports=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),@"BARS\Manager\SoftwareLogs"); Directory.CreateDirectory(reports);
-            string log=Path.Combine(reports,DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+package.Id+"-"+Guid.NewGuid().ToString("N").Substring(0,8)+".log");
             try
             {
+                var logRoot = package.Id == "telegram" ? Environment.SpecialFolder.LocalApplicationData :
+                    Environment.SpecialFolder.CommonApplicationData;
+                string reports=Path.Combine(Environment.GetFolderPath(logRoot),@"BARS\Manager\SoftwareLogs"); Directory.CreateDirectory(reports);
+                string log=Path.Combine(reports,DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+package.Id+"-"+Guid.NewGuid().ToString("N").Substring(0,8)+".log");
                 int code=0;
                 if (install)
                 {
@@ -105,14 +119,35 @@ namespace ServiceTool
                     package.File=verified;
                     using (var locked=new FileStream(verified,FileMode.Open,FileAccess.Read,FileShare.Read))
                     {
-                        SoftwareTrust.Verify(package,true); LibraryCancellation.Check(); progress("Устанавливаем "+app.Name);
-                        code=LibraryProcess.Run(Command(package.Id,verified,log,before.State==LibraryState.Installed ? Path.GetDirectoryName(before.Executable) : null),progress);
+                        SoftwareTrust.Verify(package,true);
+                        LibraryCancellation.Check();
+                        string executable = PrepareExecutable(app, package, progress);
+                        using (var executableLock = executable == verified ? null :
+                            new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        {
+                            if (executable != verified) ServiceSoftwareArchive.VerifyPayload(app, package, executable);
+                            LibraryCancellation.Check();
+                            if(package.Id=="telegram" && before.State==LibraryState.Installed)
+                                CloseTelegram(before.Executable,progress);
+                            LibraryCancellation.Check();
+                            progress("Устанавливаем "+app.Name);
+                            var command=Command(package.Id,executable,log,before.State==LibraryState.Installed ? Path.GetDirectoryName(before.Executable) : null);
+                            if(request.StopAnyDesk && before.State==LibraryState.Installed)
+                                code=UpdateRunningAnyDesk(command,before.Executable,progress);
+                            else if(package.Id=="startallback")
+                                code=LibraryProcess.Run(command,progress,null,pids=>FinishStartAllBack(pids,package.Version,log));
+                            else code=LibraryProcess.Run(command,progress);
+                        }
                     }
                 }
                 SoftwareCheck after;
                 var incomplete = CheckInstallOutcome(code, package, log,
                     () => SoftwareDetection.Check(package.Id, request.AllowAnyDesk32), out after);
                 if (incomplete != null) return incomplete;
+                if (package.Id == "startallback" && package.Version == "0.0" &&
+                    before.State == LibraryState.Installed && SoftwareCatalog.Compare(after.Version, before.Version) < 0)
+                    return new LibraryInstallResult { ExitCode=code, State=LibraryState.Unknown, LogPath=log,
+                        Message="Установщик StartBack AiO заменил StartAllBack " + before.Version + " на " + after.Version + "." };
                 string note = "";
                 // The vendor client has no command-line switch for the printer: AnyDesk installs the
                 // AnyDesk Printer only when that box is ticked in the installer UI, which silent
@@ -128,7 +163,139 @@ namespace ServiceTool
                 }
                 return new LibraryInstallResult {ExitCode=code,State=LibraryState.Installed,Message="Установка "+after.Version+" подтверждена."+note,LogPath=File.Exists(log)?log:""};
             }
-            finally { try {if(File.Exists(verified)) File.Delete(verified);Directory.Delete(stage,false);} catch(IOException){} catch(UnauthorizedAccessException){} }
+            finally { PackageZipExtraction.CleanupFolder(stage, "Не удалось удалить временную папку: ",
+                status => progress(status.Stage)); }
+        }
+
+        private static string PrepareExecutable(SoftwareDefinition app, SoftwarePackage package, Action<string> progress)
+        {
+            string archive = package.File;
+            string payload = package.PayloadName;
+            if (payload == null)
+            {
+                var profile = app.FindInstaller(archive);
+                if (profile == null || profile.PayloadName == null) return archive;
+                payload = profile.PayloadName;
+            }
+
+            string executable = Path.Combine(Path.GetDirectoryName(archive), payload);
+            progress("Распаковываем " + Path.GetFileName(archive));
+            VcArchivePackage.ExtractInstaller(archive, executable, app.Name, VcArchivePackage.Password, null);
+            return executable;
+        }
+
+        private static void CloseTelegram(string executable, Action<string> progress)
+        {
+            int sessionId;
+            using(var current=Process.GetCurrentProcess()) sessionId=current.SessionId;
+            foreach(var process in Process.GetProcessesByName("Telegram"))
+            using(process)
+            {
+                LibraryCancellation.Check();
+                try
+                {
+                    if(process.HasExited || process.SessionId!=sessionId ||
+                        !String.Equals(process.MainModule.FileName,executable,StringComparison.OrdinalIgnoreCase))continue;
+                    progress("Закрываем Telegram перед установкой");
+                    if(process.CloseMainWindow() && WaitForTelegramExit(process,TimeSpan.FromSeconds(3)))continue;
+
+                    LibraryCancellation.Check();
+                    if(!process.HasExited)process.Kill();
+                    if(!WaitForTelegramExit(process,TimeSpan.FromSeconds(5)))
+                        throw new IOException("Telegram не завершился. Установщик не запущен.");
+                }
+                catch(InvalidOperationException) { if(!process.HasExited)throw; }
+                catch(System.ComponentModel.Win32Exception ex)
+                {
+                    if(!process.HasExited)throw new IOException("Не удалось закрыть Telegram. Установщик не запущен.",ex);
+                }
+            }
+        }
+
+        private static bool WaitForTelegramExit(Process process, TimeSpan timeout)
+        {
+            var timer=Stopwatch.StartNew();
+            while(!process.WaitForExit(100))
+            {
+                LibraryCancellation.Check();
+                if(timer.Elapsed>=timeout)return false;
+            }
+            return true;
+        }
+
+        private static bool FinishStartAllBack(IEnumerable<uint> pids,string version,string log)
+        {
+            if(!File.Exists(log) || !File.ReadLines(log).Any(line=>line.IndexOf("Installation process succeeded.",StringComparison.Ordinal)>=0))
+                return false;
+            var installed=SoftwareDetection.Check("startallback",false);
+            if(installed.State!=LibraryState.Installed || SoftwareCatalog.Compare(installed.Version,version)<0)return false;
+            string shell=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe");
+            bool onlyShell=true;
+            foreach(uint pid in pids)
+            {
+                try
+                {
+                    using(var process=Process.GetProcessById((int)pid))
+                    {
+                        if(process.HasExited)continue;
+                        string path=process.MainModule.FileName;
+                        if(String.Equals(path,shell,StringComparison.OrdinalIgnoreCase))continue;
+                        onlyShell=false;
+                        if(!String.Equals(path,installed.Executable,StringComparison.OrdinalIgnoreCase))continue;
+                        if(!process.CloseMainWindow() || !process.WaitForExit(1500))process.Kill();
+                    }
+                }
+                catch(ArgumentException) { }
+                catch(InvalidOperationException) { }
+                catch(System.ComponentModel.Win32Exception) { return false; }
+            }
+            return onlyShell;
+        }
+
+        private static int UpdateRunningAnyDesk(ProcessStartInfo command,string executable,Action<string> progress)
+        {
+            SoftwareTrust.Signature(executable,SoftwareCatalog.Find("anydesk").Publisher);
+            string imagePath;
+            using (var config=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\AnyDesk"))
+                imagePath=config==null ? null : Convert.ToString(config.GetValue("ImagePath"));
+            string quoted=LibraryPlan.Quote(executable);
+            if (imagePath!=null && !new[]{quoted,executable}.Any(prefix =>
+                imagePath.Equals(prefix,StringComparison.OrdinalIgnoreCase) || imagePath.StartsWith(prefix+" ",StringComparison.OrdinalIgnoreCase)))
+                throw new IOException("Служба AnyDesk указывает на другой файл. Остановка отменена.");
+            using (var service=imagePath==null ? null : new ServiceController("AnyDesk"))
+            {
+                bool restart=service!=null && service.Status!=ServiceControllerStatus.Stopped;
+                try
+                {
+                    if (restart)
+                    {
+                        progress("Останавливаем службу AnyDesk для обновления");
+                        if(service.Status!=ServiceControllerStatus.StopPending)service.Stop();
+                        service.WaitForStatus(ServiceControllerStatus.Stopped,TimeSpan.FromSeconds(15));
+                    }
+                    foreach(var process in Process.GetProcessesByName("AnyDesk"))using(process)
+                    {
+                        try
+                        {
+                            if(process.HasExited || !String.Equals(process.MainModule.FileName,executable,StringComparison.OrdinalIgnoreCase))continue;
+                            process.Kill();
+                            if(!process.WaitForExit(5000))throw new IOException("Процесс установленного AnyDesk не завершился.");
+                        }
+                        catch(InvalidOperationException) { if(!process.HasExited)throw; }
+                    }
+                    LibraryCancellation.Check();
+                    return LibraryProcess.Run(command,progress);
+                }
+                finally
+                {
+                    if(restart)
+                    {
+                        try { service.Refresh(); if(service.Status==ServiceControllerStatus.Stopped)service.Start(); }
+                        catch(InvalidOperationException ex) { progress("Не удалось восстановить службу AnyDesk: "+ex.Message); }
+                        catch(System.ComponentModel.Win32Exception ex) { progress("Не удалось восстановить службу AnyDesk: "+ex.Message); }
+                    }
+                }
+            }
         }
         // Return before any post-install action if the installer failed, needs a reboot,
         // or its result cannot be confirmed. A reboot is never treated as readiness.
@@ -145,7 +312,8 @@ namespace ServiceTool
             if (!LibraryPlan.Success(code))
                 return new LibraryInstallResult {
                     ExitCode = code, State = LibraryState.Unknown,
-                    Message = "Установка не подтверждена. Код " + code + ". ", LogPath = logPath
+                    Message = "Установка не подтверждена. Код " + code + ". " + (package.Id=="anydesk" && code==11341828 ?
+                        "Проверь, закрыт ли AnyDesk, и повтори установку с локальной консоли." : ""), LogPath = logPath
                 };
             after = detect();
             if (after.State != LibraryState.Installed || SoftwareCatalog.Compare(after.Version, package.Version) < 0)
@@ -211,7 +379,13 @@ namespace ServiceTool
     internal static class SoftwareMaintenance
     {
         internal static bool CanInstall(SoftwareCheck check,SoftwarePackage package)
-        {return check!=null&&package!=null&&(check.State==LibraryState.Missing||check.State==LibraryState.Installed&&package.Version!="0.0"&&SoftwareCatalog.Compare(package.Version,check.Version)>0);}
+        {
+            return check != null && package != null &&
+                (check.State == LibraryState.Missing || check.State == LibraryState.Installed &&
+                    (SoftwareDetection.ShouldReplaceInstalled(check.Version,package) ||
+                        package.Version=="0.0" && package.YandexFile!=null &&
+                        SoftwareCatalog.Find(package.Id).IsServicePackage));
+        }
         internal static ProcessStartInfo RemovalCommand(string id,string exe,string code,string log)
         {
             SoftwareCatalog.Find(id);
@@ -250,7 +424,9 @@ namespace ServiceTool
         }
         internal static LibraryInstallResult Remove(string id,Action<string> progress)
         {
-            var app=SoftwareCatalog.Find(id);var check=SoftwareDetection.Check(id,true,true);
+            var app=SoftwareCatalog.Find(id);
+            if(app.IsServicePackage)throw new InvalidOperationException("Для этого пакета ещё не подтверждён сценарий тихого удаления.");
+            var check=SoftwareDetection.Check(id,true,true);
             if(check.State!=LibraryState.Installed)throw new IOException("Установленная программа не подтверждена; удаление не запускалось");
             var records=Registrations(id).Where(v=>{Version parsed;return Version.TryParse(v.Version,out parsed)&&SoftwareCatalog.Compare(v.Version,check.Version)==0;}).ToArray();
             if(records.Length!=1)throw new IOException("Неоднозначная регистрация удаления; нужна ручная проверка");var record=records[0];

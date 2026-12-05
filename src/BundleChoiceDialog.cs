@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -31,8 +32,22 @@ namespace ServiceTool
         }
 
         internal BundleChoiceDialog(ThemePalette colors, Icon icon, IList<BundleCandidate> choices)
+            : this(colors, icon, choices.Select(choice => new KeyValuePair<string, string>(choice.Root, choice.Description)),
+                "Найденные комплекты", "Выбери папку комплекта", "Папка", "Разделы", "Выбрать комплект")
         {
-            Text = "Найденные комплекты";
+        }
+
+        internal BundleChoiceDialog(ThemePalette colors, Icon icon, IEnumerable<string> configurations)
+            : this(colors, icon, configurations.Select(path => new KeyValuePair<string, string>(path, "")),
+                "Подключение к базе данных", "Найдено несколько установок. Выбери файл подключения.",
+                "Файл настроек", null, "Выбрать")
+        {
+        }
+
+        private BundleChoiceDialog(ThemePalette colors, Icon icon, IEnumerable<KeyValuePair<string, string>> choices,
+            string title, string caption, string firstColumn, string secondColumn, string selectCaption)
+        {
+            Text = title;
             Icon = icon;
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -51,7 +66,7 @@ namespace ServiceTool
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
-            layout.Controls.Add(new InputCaptionLabel { Text = "Выбери папку комплекта", Dock = DockStyle.Fill,
+            layout.Controls.Add(new InputCaptionLabel { Text = caption, Dock = DockStyle.Fill,
                 Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
 
             var card = new Card { BackColor = colors.Surface, BorderColor = colors.Border, Padding = new Padding(10), Dock = DockStyle.Fill, Margin = Padding.Empty };
@@ -88,14 +103,15 @@ namespace ServiceTool
             grid.RowTemplate.MinimumHeight = 38;
             grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCellsExceptHeaders;
             grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
-            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Папка", FillWeight = 50, SortMode = DataGridViewColumnSortMode.NotSortable });
-            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Разделы", FillWeight = 50, SortMode = DataGridViewColumnSortMode.NotSortable });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = firstColumn, FillWeight = 50, SortMode = DataGridViewColumnSortMode.NotSortable });
+            if (secondColumn != null)
+                grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = secondColumn, FillWeight = 50, SortMode = DataGridViewColumnSortMode.NotSortable });
             foreach (var choice in choices)
             {
-                var row = grid.Rows[grid.Rows.Add(choice.Root, choice.Description)];
-                row.Tag = choice.Root;
-                row.Cells[0].ToolTipText = choice.Root;
-                row.Cells[1].ToolTipText = choice.Description;
+                var row = grid.Rows[secondColumn == null ? grid.Rows.Add(choice.Key) : grid.Rows.Add(choice.Key, choice.Value)];
+                row.Tag = choice.Key;
+                row.Cells[0].ToolTipText = choice.Key;
+                if (secondColumn != null) row.Cells[1].ToolTipText = choice.Value;
             }
             scroll.Bind(grid);
             card.Controls.Add(grid);
@@ -104,7 +120,7 @@ namespace ServiceTool
 
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, 12, 0, 0) };
             var cancel = new BrandButton { Text = "Отмена", DialogResult = DialogResult.Cancel, Palette = colors };
-            var select = new BrandButton { Text = "Выбрать комплект", Palette = colors, Primary = true };
+            var select = new BrandButton { Text = selectCaption, Palette = colors, Primary = true };
             select.Click += delegate
             {
                 if (grid.CurrentRow == null) return;

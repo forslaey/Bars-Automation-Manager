@@ -20,6 +20,24 @@ namespace ServiceTool
                 else if(state=="1")status+="\nПроверь жесты после перезагрузки";
                 return status;
             }
+            if (group == "power")
+            {
+                string name = Get(values, "power.Scheme");
+                return name.Length == 0 ? "Не удалось проверить" : name +
+                    (Get(values, "power.Backup") == "1" ? "\nДоступен откат" : "");
+            }
+            if (group == "desktop")
+                return Get(values, "desktop.Visible") == "1" ? "Значок отображается" :
+                    Get(values, "desktop.Visible") == "0" ? "Значок скрыт" : "Не удалось проверить";
+            if (group == "attachments")
+            {
+                string conflict = Get(values, "attachments.Conflict");
+                string state = Get(values, "attachments.LowRisk");
+                string status = conflict.Length != 0 ? "Исполняемые файлы программ входят в список " + conflict + " риска"
+                    : state == "1" ? "Исключение для программ задано"
+                    : state == "0" ? "Стандартное поведение" : "Не удалось проверить";
+                return status + (Get(values, "attachments.Backup") == "1" ? "\nДоступен откат" : "");
+            }
             if(group=="admin")return Capital(Enabled(Get(values,"admin.EnableLUA")));
             if(group=="firewall")return "Доменный: "+Enabled(Get(values,"firewall.Domain"))+"\nЧастный: "+Enabled(Get(values,"firewall.Private"))+"\nОбщедоступный: "+Enabled(Get(values,"firewall.Public"));
             if(group=="smartscreen")return Get(values,"smartscreen.Mode").Length>0?Get(values,"smartscreen.Mode"):"Не удалось проверить";
@@ -53,6 +71,11 @@ namespace ServiceTool
             if (current.ContainsKey(group + ".Error")) yield break;
             switch (group)
             {
+                case "power":
+                    if (Get(applied, "Active").Length == 0 || Get(applied, "Active") != Get(current, "power.Active") ||
+                        (defaults ? Get(current, "power.Backup") != "0" : Get(current, "power.Maximum") != "1"))
+                        yield return "Схема питания: повторная проверка не подтвердила выбранную схему.";
+                    break;
                 case "firewall":
                     if (!FirewallMatches(current, defaults))
                         yield return "Брандмауэр: ожидалось " + (defaults ? "включение" : "отключение") +
@@ -106,6 +129,13 @@ namespace ServiceTool
                 Get(values, "folders.Skipped") == "0";
         }
         private static string Capital(string value){return Char.ToUpper(value[0])+value.Substring(1);}
+        internal static string JournalError(string group, string text)
+        {
+            if ((group == "passwords" || group == "power") && !String.IsNullOrWhiteSpace(text))
+                return text.Trim();
+            return Error(text);
+        }
+
         internal static string Error(string text)
         {
             text=text??"";

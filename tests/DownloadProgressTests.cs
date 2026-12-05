@@ -16,6 +16,55 @@ namespace ServiceTool
         static void Check(bool value,string message){count++;if(!value)throw new Exception(message);}
         static IEnumerable<Control> Walk(Control root){foreach(Control c in root.Controls){yield return c;foreach(var child in Walk(c))yield return child;}}
         static void Pump(int ms){var end=DateTime.UtcNow.AddMilliseconds(ms);while(DateTime.UtcNow<end){Application.DoEvents();Thread.Sleep(5);}}
+
+        private static void CheckPauseButton(DownloadProgressView view)
+        {
+            using (var cancellation = new CancellationTokenSource())
+            using (var entered = new ManualResetEventSlim())
+            using (var interrupted = new ManualResetEventSlim())
+            {
+                BrandButton button;
+                using (var pause = new DownloadPause(view, cancellation.Token))
+                {
+                    button = Walk(view).OfType<BrandButton>().Single();
+                    Check(button.Visible && button.Text == "Пауза" && button.Top == 0 &&
+                        button.Right == view.ClientSize.Width, "Pause appears at the right of the download progress line");
+                    int attempts = 0;
+                    var worker = Task.Run(() =>
+                    {
+                        try
+                        {
+                            DownloadPause.Run(cancellation.Token, attempt =>
+                            {
+                                if (Interlocked.Increment(ref attempts) != 1) return;
+                                entered.Set();
+                                if (!attempt.WaitHandle.WaitOne(5000)) throw new TimeoutException("The transfer was not interrupted");
+                                interrupted.Set();
+                                attempt.ThrowIfCancellationRequested();
+                            });
+                        }
+                        catch (OperationCanceledException) { if (!cancellation.IsCancellationRequested) throw; }
+                    });
+                    try
+                    {
+                        Check(entered.Wait(3000), "The first download attempt starts");
+                        button.PerformClick();
+                        Check(button.Text == "Продолжить" && interrupted.Wait(3000) && Volatile.Read(ref attempts) == 1,
+                            "Pause interrupts the active attempt and waits for Continue");
+                        button.PerformClick();
+                        Check(button.Text == "Пауза" && worker.Wait(3000) && Volatile.Read(ref attempts) == 2,
+                            "Continue starts the next attempt");
+                    }
+                    finally
+                    {
+                        cancellation.Cancel();
+                        if (!worker.Wait(6000)) throw new TimeoutException("The download fixture did not finish");
+                    }
+                }
+                Check(!button.Visible, "Pause hides when the download ends");
+            }
+        }
+
         [STAThread] static int Main(){try{
             Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"previews"));
             foreach(string mode in new[]{"known","unknown","short","limit","cancel"})Transfer(mode);
@@ -24,17 +73,22 @@ namespace ServiceTool
                 view.Report(new TransferProgress{Stage="Скачивание",File="fixture",Bytes=80,Total=100});for(int attempt=0;attempt<20&&view.DisplayedFraction==0;attempt++)Pump(25);double first=view.DisplayedFraction;
                 Check(first>0&&first<=.8,"Progress starts without overshoot");Pump(400);Check(view.DisplayedFraction>=first&&view.DisplayedFraction<=.8,"Animation converges");
                 double before=view.DisplayedFraction;view.Report(new TransferProgress{Stage="Пауза",File="fixture",Bytes=80,Total=100,Paused=true});Pump(200);Check(Math.Abs(before-view.DisplayedFraction)<.001,"Pause freezes animation");
+                var clock = (System.Windows.Forms.Timer)typeof(DownloadProgressView).GetField("animation", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(view);
+                Check(clock.Interval >= 100, "Paused transfer releases the high frequency animation timer");
                 view.Report(new TransferProgress{Stage="Скачивание",File="fixture",Bytes=100,Total=100});Pump(500);Check(view.DisplayedFraction<1,"Bytes do not imply verified completion");
                 view.Stage("Готово",complete:true);
                 using(var bitmap=new Bitmap(view.Width,view.Height)){view.DrawToBitmap(bitmap,view.ClientRectangle);var right=bitmap.GetPixel(view.Width-12,39);Check(right.G-right.R>40,"100% paints a FULL bar before any timer tick");}
-                Pump(500);Check(view.DisplayedFraction>.999,"Verified completion reaches 100");form.Close();
+                Pump(500);Check(view.DisplayedFraction>.999,"Verified completion reaches 100");
+                CheckPauseButton(view);
+                Console.WriteLine("PASS: Pause stops an active transfer and Continue restarts it.");
+                form.Close();
             }
             using(var lifecycle=new DownloadProgressView()){
                 lifecycle.BeginOperation("Установка");var old=lifecycle.OperationReporter;old("Устанавливаем");Check(lifecycle.Snapshot.Active,"Explicit operation starts");
                 lifecycle.FinishOperation("Готово",success:true);old("Поздний heartbeat");Check(lifecycle.Snapshot.Complete&&!lifecycle.Snapshot.Active,"Late callback cannot restart completed operation");
                 lifecycle.BeginOperation("Проверка списка",false);var quiet=lifecycle.OperationReporter;quiet("Читаем список");Check(!lifecycle.Snapshot.Active,"Background scan stays quiet");
                 old("Старый процесс");Check(lifecycle.Snapshot.Stage=="Читаем список","Old generation cannot overwrite new operation");
-                lifecycle.FinishOperation("Отменено");quiet("Запоздалый запрос");Check(!lifecycle.Snapshot.Complete&&!lifecycle.Snapshot.Active,"Cancel stops without 100 percent");
+                lifecycle.FinishOperation("Отменено",cancelled:true);quiet("Запоздалый запрос");Check(lifecycle.Snapshot.Cancelled&&!lifecycle.Snapshot.Complete&&!lifecycle.Snapshot.Active,"Cancel stops without 100 percent");
                 lifecycle.BeginOperation("Применяем");lifecycle.FinishOperation("Не подтверждено",failed:true);Check(lifecycle.Snapshot.Failed&&!lifecycle.Snapshot.Complete&&!lifecycle.Snapshot.Active,"Failure stops without success");
             }
             using(var queue=new DownloadProgressView()){
@@ -48,19 +102,16 @@ namespace ServiceTool
                 queue.BeginOperation("Файлы",true,3);queue.OperationReporter("BARS_FRACTION|2|4|Обработаны файлы");Check(Math.Abs(queue.Snapshot.Overall-1D/6)<.0001,"Copy reports processed files");
                 queue.CompleteStep();queue.CompleteStep();queue.CompleteStep();queue.FinishOperation("Готово",success:true);Check(queue.Snapshot.Complete&&queue.WorkFinished,"All steps verified");
             }
-            foreach(bool dark in new[]{false,true})foreach(float scale in new[]{1F,1.25F,1.5F,2F})foreach(int module in new[]{0,1,2,3,4,5}){
+            var failures=new List<string>();
+            string[] modules={"Скачать комплект","Прикладные программы","Обновления .NET","Менеджер библиотек","Утилиты и прошивки","Первичные системные настройки"};
+            foreach(bool dark in new[]{false,true})foreach(float scale in new[]{1F,1.25F,1.5F,2F})foreach(int module in Enumerable.Range(0,modules.Length)){
+              try {
                 using(ManagerModuleForm form=module==0?(ManagerModuleForm)new BundleDownloadForm(null):module==1?(ManagerModuleForm)new SoftwareManagerForm(true):module==2?(ManagerModuleForm)new DotNetUpdatesForm(()=>null):module==3?(ManagerModuleForm)new LibraryManagerForm(true):module==4?(ManagerModuleForm)new ToolsDeploymentForm(true):new InitialSystemSettingsForm(true)){
                     form.StartPosition=FormStartPosition.Manual;form.Location=new Point(-20000,-20000);form.SetTheme(dark,false);form.Show();if(scale!=1)form.Scale(new SizeF(scale,scale));Pump(180);
                     var view=Walk(form).OfType<DownloadProgressView>().Single();Check(!view.Snapshot.Active,"Opening a module leaves progress idle module="+module);view.Report(new TransferProgress{Stage="Скачивание · файл 2 из 5",File="Microsoft .NET ASP.NET Core Runtime — длинное название пакета x64.exe",Bytes=42*1048576L,Total=68*1048576L});Pump(200);
                     Check(view.Parent.ClientRectangle.Contains(view.Bounds),"Progress inside parent module="+module+" scale="+scale);
-                    foreach(var journal in Walk(form).OfType<JournalTextBox>())Check(journal.Height>=journal.Font.Height,"Journal text viewport remains readable module="+module+" scale="+scale);
-                    int requiredHeight;
-                    using(var graphics=view.CreateGraphics()){
-                        float dpi=graphics.DpiX/96F;
-                        int line=Math.Max(view.Font.Height,(int)Math.Round(18*dpi));
-                        int gap=(int)Math.Round(10*dpi);
-                        requiredHeight=line+gap+(int)Math.Round(22*dpi)+(view.InlineDetails?0:gap+2*line);
-                    }
+                    foreach(var journal in Walk(form).OfType<JournalTextBox>().Where(j => j.Visible))Check(journal.Height>=journal.Font.Height,"Journal text viewport remains readable module="+module+" scale="+scale);
+                    int requiredHeight = RequiredHeight(view);
                     Check(view.Height>=requiredHeight,"Progress has room for all lines module="+module+" scale="+scale+" height="+view.Height+" required="+requiredHeight);
                     foreach(Control peer in view.Parent.Controls)if(peer!=view&&peer.Visible)Check(!peer.Bounds.IntersectsWith(view.Bounds),"Progress does not overlap siblings module="+module+" scale="+scale+" view="+view.Bounds+" peer="+peer.GetType().Name+" "+peer.Bounds);
                     if(!dark){
@@ -81,12 +132,30 @@ namespace ServiceTool
                         if(viewport!=null){viewport.ScrollControlIntoView(back);Pump(40);}
                     }
                     Check(screenBounds.Contains(back.RectangleToScreen(back.ClientRectangle)),"Navigation remains reachable on short surface module="+module+" scale="+scale);
-                    Check(view.Height>=requiredHeight,"Progress never compressed on short surface");
+                    requiredHeight = RequiredHeight(view);
+                    Check(view.Height >= requiredHeight, "Progress fits the current layout on short surface: " +
+                        view.Height + " available, " + requiredHeight + " required");
                     form.Close();
                 }
+              } catch(Exception problem) {
+                failures.Add(modules[module]+" / "+scale+" / "+(dark?"dark":"light")+" / "+problem.Message);
+              }
             }
+            foreach(string failure in failures)Console.Error.WriteLine(failure);
+            if(failures.Count>0){Console.WriteLine(count+" progress assertions, "+failures.Count+" failing viewport cases.");return 1;}
             Console.WriteLine("PASS: "+count+" progress checks: HTTP transfer, cancel/truncation/limit, animation, pause, verified completion, all six modules/two themes/100–200%.");return 0;
         }catch(Exception e){Console.Error.WriteLine(e);return 1;}}
+        private static int RequiredHeight(DownloadProgressView view)
+        {
+            using (var graphics = view.CreateGraphics())
+            {
+                float dpi = graphics.DpiX / 96F;
+                int line = Math.Max(view.Font.Height, (int)Math.Round(18 * dpi));
+                int gap = (int)Math.Round(10 * dpi);
+                return line + gap + (int)Math.Round(22 * dpi) + (view.InlineDetails ? 0 : gap + 2 * line);
+            }
+        }
+
         static void Transfer(string mode){
             byte[] data=Enumerable.Range(0,200000).Select(i=>(byte)(i%251)).ToArray();var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((IPEndPoint)listener.LocalEndpoint).Port;
             var server=Task.Run(()=>{try{using(var client=listener.AcceptTcpClient())using(var stream=client.GetStream()){

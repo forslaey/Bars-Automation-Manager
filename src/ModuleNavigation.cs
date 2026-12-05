@@ -174,13 +174,11 @@ namespace ServiceTool
                     if (IsHandleCreated) using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96F;
                     int gap = Math.Max(1, (int)Math.Round(gapBase));
                     bool fill = !rightAligned && labels.Length == 0;
-                    int width = fill
-                        ? Math.Max(1, (area.Width - gap * (buttons.Length - 1)) / buttons.Length)
-                        : Math.Min((int)Math.Round(FooterButtonWidth * scale),
-                            Math.Max(1, (area.Width - gap * (buttons.Length - 1)) / buttons.Length));
+                    int available = Math.Max(0, area.Width - gap * (buttons.Length - 1));
+                    int extraFirst = Math.Min((int)Math.Round(firstExtra * scale), available / (buttons.Length + 1));
+                    int equalWidth = Math.Max(1, (available - extraFirst) / buttons.Length);
+                    int width = fill ? equalWidth : Math.Min((int)Math.Round(FooterButtonWidth * scale), equalWidth);
                     int height = Math.Min(area.Height, (int)Math.Round(FooterButtonHeight * scale));
-                    int extraFirst = Math.Max(0, Math.Min((int)Math.Round(firstExtra * scale),
-                        area.Width - width * buttons.Length - gap * (buttons.Length - 1)));
                     int x = fill ? area.Left : area.Right - width * buttons.Length - gap * (buttons.Length - 1) - extraFirst;
                     int y = area.Top + (area.Height - height) / 2;
                     var labelBounds = new Rectangle(area.Left, area.Top, Math.Max(0, x - area.Left - gap), area.Height);

@@ -44,59 +44,139 @@ namespace ServiceTool
         {
             using (SHA256 sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(text))).Replace("-", "").Substring(0, 24);
         }
-        public static List<LibraryPackage> Scan(string selected, Action<string> progress, Func<bool> cancelled = null)
+        public static List<LibraryPackage> Scan(string selected, Action<string> progress, Func<bool> cancelled = null, Action<string> warning = null)
         {
+            warning = warning ?? progress;
             string root = LibrarySource.NormalizeRoot(selected);
             var result = new List<LibraryPackage>();
-            foreach (string file in Files(root, progress))
+            var next = new Dictionary<string, DiscoveryEntry>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, DiscoveryEntry> previous;
+            lock (cacheGate) previous = metadata;
+            foreach (string file in Files(root, warning, cancelled))
             {
                 LibraryCancellation.Check(cancelled);
-                if (VcArchivePackage.Matches(file))
+                try
                 {
-                    string relativeArchive = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
-                    var archive = VcArchivePackage.Describe(relativeArchive);
-                    try
+                    string relative = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
+                    var info = new FileInfo(file);
+                    DiscoveryEntry entry;
+                    if (!previous.TryGetValue(file, out entry) || !entry.Matches(info, relative))
                     {
-                        VcArchivePackage.ValidateContainer(file);
-                        using (var input = File.OpenRead(file)) archive.Sha256 = LibraryCancellation.Hash(input, cancelled);
+                        var packages = new List<LibraryPackage>();
+                        var candidate = new DiscoveryEntry(info, relative);
+                        ReadPackages(root, file, packages, progress, cancelled, warning);
+                        if (packages.Count == 0) continue;
+                        info.Refresh();
+                        if (!candidate.Matches(info, relative)) throw new IOException("Файл изменился во время чтения.");
+                        candidate.Packages = packages.ToArray();
+                        entry = candidate;
                     }
-                    catch (InvalidDataException error) { progress(Path.GetFileName(file) + ": " + error.Message); continue; }
-                    result.Add(archive);
-                    result.Add(Legacy(archive));
-                    continue;
+                    next[file] = entry;
+                    result.AddRange(entry.Packages.Select(package => package.Copy()));
                 }
-                string extension = Path.GetExtension(file);
-                if (!extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) && !extension.Equals(".msi", StringComparison.OrdinalIgnoreCase)) continue;
-                string name = Path.GetFileName(file);
-                if (SoftwareCatalog.PackageId(name) != null) continue;
-                if (name == "Microsoft .NET Runtime 1.0.31.exe" || name == "Исправлятор .NET Famework.exe" || name == "Удалятор .NET Framework.exe" || name.IndexOf("RuntimePack", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                progress("Читаем пакет: " + name);
-                string relative = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
-                LibraryPackage package;
-                try { package = Describe(file, relative); }
-                catch (InvalidDataException error) { progress("Неизвестный или повреждённый пакет пропущен: " + name + ". " + error.Message); continue; }
-                catch (COMException error) { progress("Неизвестный или повреждённый пакет пропущен: " + name + ". Код " + error.ErrorCode); continue; }
-                catch (TargetInvocationException error)
-                {
-                    var msi = error.InnerException as COMException;
-                    if (msi == null) throw;
-                    progress("Неизвестный или повреждённый пакет пропущен: " + name + ". Код " + msi.ErrorCode);
-                    continue;
-                }
-                if (package == null) { progress("Неизвестный или ручной пакет пропущен: " + name); continue; }
-                using (var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
-                    package.Sha256 = LibraryCancellation.Hash(input, cancelled);
-                LibraryCatalog.Validate(package); result.Add(package);
-                if (package.Kind == LibraryKind.VcBundle) result.Add(Legacy(package));
+                catch (IOException error) { warning("Не удалось прочитать пакет " + file + ". " + error.Message); }
+                catch (UnauthorizedAccessException error) { warning("Нет доступа к пакету " + file + ". " + error.Message); }
             }
+            LibraryCancellation.Check(cancelled);
+            lock (cacheGate) metadata = next;
             // Keep multiple major/minor families; prefer newest patch for the same runtime family/architecture.
-            return result.GroupBy(p => p.Id).Select(g => g.OrderByDescending(p => Numeric(p.Version)).First()).OrderBy(p => p.Order).ToList();
+            return result.GroupBy(p => p.Id).Select(g => g.OrderByDescending(p => LibraryDevExpress.ArchivePriority(p))
+                .ThenByDescending(p => Numeric(p.Version)).First()).OrderBy(p => p.Order).ToList();
         }
-        private static IEnumerable<string> Files(string root, Action<string> progress)
+        private static readonly object cacheGate = new object();
+        private static Dictionary<string, DiscoveryEntry> metadata = new Dictionary<string, DiscoveryEntry>(StringComparer.OrdinalIgnoreCase);
+        private sealed class DiscoveryEntry
+        {
+            private readonly long length;
+            private readonly DateTime written, created;
+            private readonly string relative;
+            internal LibraryPackage[] Packages;
+            internal DiscoveryEntry(FileInfo info, string relative)
+            {
+                length = info.Length;
+                written = info.LastWriteTimeUtc;
+                created = info.CreationTimeUtc;
+                this.relative = relative;
+            }
+            internal bool Matches(FileInfo info, string path)
+            {
+                return info.Exists && length == info.Length && written == info.LastWriteTimeUtc &&
+                    created == info.CreationTimeUtc && String.Equals(relative, path, StringComparison.Ordinal);
+            }
+        }
+
+        private static void ReadPackages(string root, string file, List<LibraryPackage> result, Action<string> progress, Func<bool> cancelled, Action<string> warning)
+        {
+            if (LibraryDevExpress.MatchesArchive(file))
+            {
+                string relativeArchive = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
+                try
+                {
+                    VcArchivePackage.ValidateSevenZip(file, "DevExpress");
+                    string hash;
+                    using (var input = File.OpenRead(file)) hash = LibraryCancellation.Hash(input, cancelled);
+                    foreach (var archive in LibraryDevExpress.DescribeArchives(relativeArchive))
+                    {
+                        archive.Sha256 = hash;
+                        result.Add(archive);
+                    }
+                }
+                catch (InvalidDataException error) { warning("Неизвестный или повреждённый пакет пропущен: " + Path.GetFileName(file) + ". " + error.Message); }
+                return;
+            }
+            if (VcArchivePackage.Matches(file))
+            {
+                string relativeArchive = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
+                var archive = VcArchivePackage.Describe(relativeArchive);
+                try
+                {
+                    VcArchivePackage.ValidateContainer(file);
+                    using (var input = File.OpenRead(file)) archive.Sha256 = LibraryCancellation.Hash(input, cancelled);
+                }
+                catch (InvalidDataException error) { warning(Path.GetFileName(file) + ": " + error.Message); return; }
+                result.Add(archive);
+                result.Add(Legacy(archive));
+                return;
+            }
+            string extension = Path.GetExtension(file);
+            if (!extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) && !extension.Equals(".msi", StringComparison.OrdinalIgnoreCase)) return;
+            string name = Path.GetFileName(file);
+            if (DotNetUpdates.IsStagedInstaller(name) || SoftwareCatalog.PackageId(name) != null) return;
+            if (name == "Microsoft .NET Runtime 1.0.31.exe" || name == "Исправлятор .NET Famework.exe" || name == "Удалятор .NET Framework.exe" || name.IndexOf("RuntimePack", StringComparison.OrdinalIgnoreCase) >= 0) return;
+            progress("Читаем пакет: " + name);
+            string relative = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
+            LibraryPackage package;
+            try { package = Describe(file, relative); }
+            catch (InvalidDataException error) { warning("Неизвестный или повреждённый пакет пропущен: " + name + ". " + error.Message); return; }
+            catch (COMException error) { warning("Неизвестный или повреждённый пакет пропущен: " + name + ". Код " + error.ErrorCode); return; }
+            catch (TargetInvocationException error)
+            {
+                var msi = error.InnerException as COMException;
+                if (msi == null) throw;
+                warning("Неизвестный или повреждённый пакет пропущен: " + name + ". Код " + msi.ErrorCode);
+                return;
+            }
+            if (package == null) { warning("Неизвестный или ручной пакет пропущен: " + name); return; }
+            if (LibraryDevExpress.IsPackage(package)) return;
+            using (var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                package.Sha256 = LibraryCancellation.Hash(input, cancelled);
+            LibraryCatalog.Validate(package); result.Add(package);
+            if (package.Kind == LibraryKind.VcBundle) result.Add(Legacy(package));
+        }
+        private static bool IsOrdinaryEntry(string path, Action<string> progress)
+        {
+            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0; }
+            catch (IOException error) { progress("Не удалось прочитать " + path + ". " + error.Message); }
+            catch (UnauthorizedAccessException error) { progress("Нет доступа к " + path + ". " + error.Message); }
+            return false;
+        }
+
+        private static IEnumerable<string> Files(string root, Action<string> progress, Func<bool> cancelled)
         {
             var pending = new Stack<string>(); pending.Push(root); int count = 0;
             while (pending.Count > 0)
             {
+                LibraryCancellation.Check(cancelled);
                 string directory = pending.Pop(); string[] files, children;
                 try { files = Directory.GetFiles(directory); children = Directory.GetDirectories(directory); }
                 catch (UnauthorizedAccessException) { progress("Каталог недоступен: " + directory); continue; }
@@ -104,11 +184,11 @@ namespace ServiceTool
                 foreach (string child in children)
                     if ((!String.Equals(directory, root, StringComparison.OrdinalIgnoreCase) ||
                         String.Equals(Path.GetFileName(child), "Microsoft .NET", StringComparison.OrdinalIgnoreCase)) &&
-                        (File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0) pending.Push(child);
+                        IsOrdinaryEntry(child, progress)) pending.Push(child);
                 foreach (string file in files)
                 {
                     if (++count > 4096) throw new InvalidDataException("В папке больше 4096 файлов. Выбери непосредственно папку библиотек.");
-                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0) yield return file;
+                    if (IsOrdinaryEntry(file, progress)) yield return file;
                 }
             }
         }
@@ -126,7 +206,7 @@ namespace ServiceTool
         }
         public static LibraryPackage Legacy(LibraryPackage modern)
         {
-            var legacy = new LibraryPackage { Kind = LibraryKind.VcLegacy, Name = "Visual C++ 2012/2013: профиль 2005–2013 + Lite", Group = "Visual C++", RelativePath = modern.RelativePath, Version = modern.Version, Architecture = modern.Architecture, Sha256 = modern.Sha256, Order = modern.Order - 1, ProductCode = "", UpgradeCode = "", RuntimeFamily = "", UninstallKey = "" }; legacy.Id = Id(legacy); return legacy;
+            var legacy = new LibraryPackage { Kind = LibraryKind.VcLegacy, Name = "Visual C++ 2005–2013 + Lite", Group = "Visual C++", RelativePath = modern.RelativePath, Version = modern.Version, Architecture = modern.Architecture, Sha256 = modern.Sha256, Order = modern.Order - 1, ProductCode = "", UpgradeCode = "", RuntimeFamily = "", UninstallKey = "" }; legacy.Id = Id(legacy); return legacy;
         }
         private static bool Inno(string file)
         {

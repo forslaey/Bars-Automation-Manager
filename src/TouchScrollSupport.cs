@@ -8,7 +8,7 @@ namespace ServiceTool
     // Opt-in for read-only text and lists; never installed on editable inputs.
     // Native WM_GESTURE supplies pan/inertia. Touch-generated mouse input is
     // delayed until release so swiping cannot select a list item or drag text.
-    internal sealed class TouchScrollSupport : NativeWindow
+    internal sealed class TouchScrollSupport : NativeWindow, IDisposable
     {
         readonly Control target;
         readonly Action<int> scroll;
@@ -31,12 +31,26 @@ namespace ServiceTool
         internal TouchScrollSupport(Control target, Action<int> scroll,bool panInScreenCoordinates=false)
         {
             this.target=target;this.scroll=scroll;this.panInScreenCoordinates=panInScreenCoordinates;
-            target.HandleCreated+=delegate { Attach(); };
-            target.HandleDestroyed+=delegate { Reset(); if(Handle!=IntPtr.Zero)ReleaseHandle(); };
-            target.SizeChanged+=delegate { Reset(); };
-            target.EnabledChanged+=delegate { if(!target.Enabled)Reset(); };
+            target.HandleCreated += HandleCreated;
+            target.HandleDestroyed += HandleDestroyed;
+            target.SizeChanged += SizeChanged;
+            target.EnabledChanged += EnabledChanged;
             if(target.IsHandleCreated)Attach();
         }
+        private void HandleCreated(object sender, EventArgs args) { Attach(); }
+        private void HandleDestroyed(object sender, EventArgs args) { Reset(); if (Handle != IntPtr.Zero) ReleaseHandle(); }
+        private void SizeChanged(object sender, EventArgs args) { Reset(); }
+        private void EnabledChanged(object sender, EventArgs args) { if (!target.Enabled) Reset(); }
+
+        public void Dispose()
+        {
+            target.HandleCreated -= HandleCreated;
+            target.HandleDestroyed -= HandleDestroyed;
+            target.SizeChanged -= SizeChanged;
+            target.EnabledChanged -= EnabledChanged;
+            HandleDestroyed(target, EventArgs.Empty);
+        }
+
         void Attach()
         {
             AssignHandle(target.Handle);

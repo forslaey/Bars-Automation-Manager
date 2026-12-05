@@ -90,11 +90,12 @@ namespace ServiceTool
    return new BundleRemoteFile { Path = path, Size = size, Sha256 = sha, TransferId = transferId };
   }
 
-  internal List<BundleRemoteFile> Scan(IEnumerable<BundleRemoteFile> manifest,CancellationToken token,Action<string> log,bool independentTools=false,bool toolsOnly=false)
+  internal List<BundleRemoteFile> Scan(IEnumerable<BundleRemoteFile> manifest,CancellationToken token,Action<string> log,bool independentTools=false,bool toolsOnly=false,Func<List<BundleRemoteFile>> softwareReference=null)
   {
    var nextIds = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
    string apiKey = Environment.GetEnvironmentVariable("BARS_GOOGLE_DRIVE_API_KEY");
    var expected=manifest.ToDictionary(f=>f.Path,StringComparer.OrdinalIgnoreCase);var result=new List<BundleRemoteFile>();
+   Dictionary<string,BundleRemoteFile> currentSoftware = null;
    var pending=new Queue<string[]>();pending.Enqueue(new[]{FolderId,""});var seen=new HashSet<string>();var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);int count=0;
    while(pending.Count>0){token.ThrowIfCancellationRequested();var batch=new List<string[]>();while(batch.Count<4&&pending.Count>0)batch.Add(pending.Dequeue());
     var pages = batch.Select(directory => System.Threading.Tasks.Task.Run(() => String.IsNullOrWhiteSpace(apiKey)
@@ -131,13 +132,36 @@ namespace ServiceTool
       }
       continue;
      }
-     if(independentTools&&directory[1].Equals("/_libraries",StringComparison.OrdinalIgnoreCase)&&VcArchivePackage.Matches(path))
+     if(independentTools&&directory[1].Equals("/_libraries",StringComparison.OrdinalIgnoreCase)&&BundlePackageIdentity.IsDynamicLibraryArchive(path))
      {
       nextIds[path]=id;
       result.Add(IndependentFile(path,size,id,String.IsNullOrWhiteSpace(apiKey)?null:row));
       continue;
      }
-     if(!expected.TryGetValue(path,out reference)||reference.Size!=size){if(log!=null)log("Google: файл не подтверждён каталогом SHA-256 и пропущен: "+path);continue;}
+     bool vendor = directory[1].Equals("/_soft", StringComparison.OrdinalIgnoreCase) && SoftwareCatalog.PackageId(name) != null;
+     bool matched = expected.TryGetValue(path, out reference) && reference.Size == size;
+     if (vendor && independentTools && !toolsOnly && !String.IsNullOrWhiteSpace(apiKey))
+     {
+      var actual = IndependentFile(path,size,id,row);
+      if (!String.IsNullOrEmpty(actual.Sha256)) { nextIds[path]=id; result.Add(actual); continue; }
+     }
+     if (vendor && softwareReference != null)
+     {
+      if (currentSoftware == null)
+      {
+       currentSoftware = new Dictionary<string,BundleRemoteFile>(StringComparer.OrdinalIgnoreCase);
+       try { foreach (var item in softwareReference()) currentSoftware[item.Path] = item; }
+       catch (WebException error) { token.ThrowIfCancellationRequested(); if (log != null) log("Не удалось сверить каталог прикладных программ с Яндекс Диском. " + error.Message); }
+       catch (IOException error) { if (log != null) log("Не удалось прочитать каталог прикладных программ с Яндекс Диска. " + error.Message); }
+      }
+      BundleRemoteFile current;
+      if (currentSoftware.TryGetValue(path, out current) && current.Size == size && !String.IsNullOrEmpty(current.Sha256))
+      {
+       reference = current;
+       matched = true;
+      }
+     }
+     if(!matched){if(log!=null)log("Google: файл не подтверждён каталогом SHA-256 и пропущен: "+path);continue;}
      nextIds[path]=id;result.Add(new BundleRemoteFile {Path=path,Size=size,Sha256=reference.Sha256});
     }
    }
@@ -182,13 +206,31 @@ namespace ServiceTool
     }
    }
   }
-  internal List<BundleRemoteFile> Scan(BundleCloud cloud,CancellationToken token,Action<string> log,IEnumerable<BundleRemoteFile> expected=null)
+  internal List<BundleRemoteFile> Scan(BundleCloud cloud,CancellationToken token,Action<string> log,IEnumerable<BundleRemoteFile> expected=null,bool includeSoft=false)
   {
-   if(cloud!=BundleCloud.Google)YandexFiles=yandex.Scan(token,"/",path=>!BundleRemoteFile.IsBarsPackage(path));
+   includeSoft=includeSoft || (expected!=null && expected.Any(file=>BundleRemoteFile.IsBarsPackage(file.Path)));
+   if(cloud!=BundleCloud.Google)YandexFiles=yandex.Scan(token,"/",path=>includeSoft||!BundleRemoteFile.IsBarsPackage(path));
    if(cloud!=BundleCloud.Yandex)
    {
     var reference=(cloud==BundleCloud.Both?YandexFiles:expected??YandexFiles??Baseline()).ToList();
-    GoogleFiles=google.Scan(reference,token,log,expected==null&&cloud==BundleCloud.Google);
+    if(cloud==BundleCloud.Google && includeSoft && expected==null && !reference.Any(file=>BundleRemoteFile.IsBarsPackage(file.Path)))
+    {
+     try
+     {
+      var current=yandex.Scan(token,"/_soft",path=>!BundleRemoteFile.IsSqlPath(path));
+      reference=reference.Where(file=>!BundleRemoteFile.IsSoftContent(file.Path)).Concat(current).ToList();
+     }
+     catch(Exception error)
+     {
+      token.ThrowIfCancellationRequested();
+      if(!IsNetworkFailure(error))throw;
+      log("Не удалось обновить эталон SHA-256 для _soft с Яндекс Диска. "+error.Message);
+     }
+    }
+    bool independent = expected == null && cloud == BundleCloud.Google;
+    GoogleFiles=google.Scan(reference,token,log,independent,false,independent
+     ? (Func<List<BundleRemoteFile>>)(() => yandex.Scan(token,"/_soft",path => path.Count(c => c == '/') == 2 && SoftwareCatalog.PackageId(Path.GetFileName(path)) != null))
+     : null);
     if(cloud==BundleCloud.Google)
     {
      var confirmed=new HashSet<string>(GoogleFiles.Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
@@ -200,12 +242,15 @@ namespace ServiceTool
    if(cloud==BundleCloud.Google)log("Для разделов комплекта со сверкой зеркал используется эталонный SHA-256. Архивы утилит Google читаются из его собственного каталога.");
    return cloud==BundleCloud.Google?GoogleFiles:YandexFiles;
   }
-  internal List<BundleRemoteFile> ScanGoogleSql(CancellationToken token,Action<string> log)
+  internal List<BundleRemoteFile> ScanGoogleSql(CancellationToken token,Action<string> log,bool includeSoft=false)
   {
    List<BundleRemoteFile> reference;
-   try{reference=yandex.Scan(token,"/",path=>!BundleRemoteFile.IsBarsPackage(path));YandexFiles=reference;}
-   catch(Exception ex){token.ThrowIfCancellationRequested();if(!IsNetworkFailure(ex))throw;log("Яндекс недоступен. Google проверяется по встроенному каталогу SHA-256; новые наборы могут отсутствовать.");var baseline=Baseline();Scan(BundleCloud.Google,token,log);return baseline.Where(f=>f.Group!="Утилиты").Concat(GoogleFiles.Where(f=>f.Group=="Утилиты")).ToList();}
-   Scan(BundleCloud.Google,token,log);
+   try{reference=yandex.Scan(token,"/",path=>includeSoft||!BundleRemoteFile.IsBarsPackage(path));YandexFiles=reference;}
+   catch(Exception ex){token.ThrowIfCancellationRequested();if(!IsNetworkFailure(ex))throw;log("Яндекс недоступен. Google проверяется по встроенному каталогу SHA-256; новые наборы могут отсутствовать.");reference=Baseline();}
+   Scan(BundleCloud.Google,token,log,includeSoft:includeSoft);
+   if(includeSoft)
+    return reference.Where(file=>file.Group!="Утилиты"&&!BundleRemoteFile.IsSoftContent(file.Path))
+        .Concat(GoogleFiles.Where(file=>file.Group=="Утилиты"||BundleRemoteFile.IsSoftContent(file.Path))).ToList();
    return reference.Where(f=>f.Group!="Утилиты").Concat(GoogleFiles.Where(f=>f.Group=="Утилиты")).ToList();
   }
   internal List<BundleRemoteFile> ScanGoogleTools(CancellationToken token,Action<string> log)

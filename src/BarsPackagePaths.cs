@@ -9,6 +9,7 @@ namespace ServiceTool
 {
     internal static class BarsPackagePaths
     {
+        internal const string AndroidBranch = "/_soft/_Bars/_Android";
         internal static string Branch(bool services)
         {
             return services ? "/_soft/_Bars/_Services" : "/_soft/_Bars/_Soft";
@@ -29,6 +30,11 @@ namespace ServiceTool
 
         internal static IEnumerable<string> LocalFiles(string root, bool services, CancellationToken token)
         {
+            return LocalFiles(root, name => BarsReleaseCatalog.ValidName(name, services), token);
+        }
+
+        internal static IEnumerable<string> LocalFiles(string root, Func<string, bool> includeFile, CancellationToken token)
+        {
             if (!Directory.Exists(root)) yield break;
             root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
             ToolsDeployment.SafePath(root);
@@ -48,7 +54,7 @@ namespace ServiceTool
                 foreach (string path in Directory.EnumerateFiles(directory))
                 {
                     token.ThrowIfCancellationRequested();
-                    if (BarsReleaseCatalog.ValidName(Path.GetFileName(path), services) &&
+                    if (includeFile(Path.GetFileName(path)) &&
                         (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
                         yield return path.Substring(root.Length + 1).Replace(Path.DirectorySeparatorChar, '/');
                 }

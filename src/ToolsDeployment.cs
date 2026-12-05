@@ -23,16 +23,44 @@ namespace ServiceTool
     }
     internal static class ToolsDeployment
     {
+        internal static bool IsDesktopPackage(string package)
+        {
+            return String.Equals(Path.GetFileName(package), "Резервное копирование БД Барса.zip", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool DeployDesktopPackage(string archive, string desktop, System.Threading.CancellationToken token,
+            Action<TransferProgress> report)
+        {
+            if (!IsDesktopPackage(archive)) throw new InvalidDataException("Пакет не предназначен для распаковки на рабочий стол.");
+            token.ThrowIfCancellationRequested();
+            SafePath(archive);
+            SafePath(desktop);
+            string destination = YandexBundleSource.LocalPath(desktop, "/" + Path.GetFileNameWithoutExtension(archive));
+            SafePath(destination);
+            if (Directory.Exists(destination)) return false;
+            Directory.CreateDirectory(desktop);
+            PackageZipExtraction.Extract(archive, token, report, destinationParent:desktop, entryEncoding:Encoding.GetEncoding(866));
+            return true;
+        }
+
         internal static string ShortcutExecutable(string package)
         {
             if(package.StartsWith("STU-430",StringComparison.OrdinalIgnoreCase))return null;
             var entries=new[]{
                 new[]{"TurboWriter","TurboWriter.exe"}, new[]{"WinSCP","WinSCP.exe"},
-                new[]{"Termite","termite-3.4.exe"}, new[]{"R-Tool","R-Tool.exe"}, new[]{"R_Tool","R-Tool.exe"},
+                new[]{"Termite","Termite.exe"}, new[]{"Fiddler","Fiddler.exe"}, new[]{"R-Tool","R-Tool.exe"}, new[]{"R_Tool","R-Tool.exe"},
                 new[]{"mfgtools","MfgTool2.exe"}, new[]{"Piglet","DK-QStart.exe"}, new[]{"fiLinn","cspPanel.exe"}
             };
             return entries.Where(entry=>package.StartsWith(entry[0],StringComparison.OrdinalIgnoreCase))
                 .Select(entry=>entry[1]).FirstOrDefault();
+        }
+
+        internal static bool MatchesShortcutExecutable(string path, string executable)
+        {
+            string name = Path.GetFileName(path);
+            return String.Equals(name, executable, StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(executable, "Termite.exe", StringComparison.OrdinalIgnoreCase) &&
+                String.Equals(name, "termite-3.4.exe", StringComparison.OrdinalIgnoreCase);
         }
 
         internal static string[] ShortcutCandidates(string root,string executable)
@@ -47,7 +75,7 @@ namespace ServiceTool
                 foreach(string child in Directory.EnumerateDirectories(directory))
                     if((File.GetAttributes(child)&FileAttributes.ReparsePoint)==0)pending.Push(child);
                 foreach(string file in Directory.EnumerateFiles(directory))
-                    if(Path.GetFileName(file).Equals(executable,StringComparison.OrdinalIgnoreCase)&&
+                    if(MatchesShortcutExecutable(file,executable)&&
                         (File.GetAttributes(file)&FileAttributes.ReparsePoint)==0)
                         paths.Add(file.Substring(root.Length+1));
             }
@@ -114,7 +142,7 @@ namespace ServiceTool
         internal static void SafePath(string path)
         {
             for (string current = Path.GetFullPath(path); !String.IsNullOrEmpty(current); current = Path.GetDirectoryName(current))
-                if ((File.Exists(current) || Directory.Exists(current)) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                if (WindowsFilePath.IsReparsePoint(current))
                     throw new IOException("Ссылки и точки подключения не поддерживаются: " + current);
         }
         // Default location shown to the operator; the full path stays editable.
@@ -330,29 +358,61 @@ namespace ServiceTool
             {
                 string folder = Path.Combine(target, tool.Directory), exe = Path.Combine(folder, tool.Executable);
                 if (!File.Exists(exe)) throw new FileNotFoundException("Утилита не скопирована", exe);
-                Directory.CreateDirectory(desktop); SafePath(desktop);
-                string link = Path.Combine(desktop, tool.Name + ".lnk");
-                object shell = null, shortcut = null;
-                try
-                {
-                    shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
-                    shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { link });
-                    if (File.Exists(link))
-                    {
-                        string previous = Convert.ToString(shortcut.GetType().InvokeMember("TargetPath", BindingFlags.GetProperty, null, shortcut, null));
-                        if (!Path.GetFileName(previous).Equals(Path.GetFileName(tool.Executable), StringComparison.OrdinalIgnoreCase) || !previous.StartsWith(target.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
-                        {
-                            Marshal.FinalReleaseComObject(shortcut); shortcut = null;
-                            link = Path.Combine(desktop, tool.Name + " " + Guid.NewGuid().ToString("N").Substring(0, 8) + ".lnk");
-                            shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { link });
-                        }
-                    }
-                    foreach (var property in new[] { new[] { "TargetPath", exe }, new[] { "WorkingDirectory", Path.GetDirectoryName(exe) }, new[] { "IconLocation", exe + ",0" }, new[] { "Description", "Утилита BARS: " + tool.Name } })
-                        shortcut.GetType().InvokeMember(property[0], BindingFlags.SetProperty, null, shortcut, new object[] { property[1] });
-                    shortcut.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
-                }
-                finally { if (shortcut != null) Marshal.FinalReleaseComObject(shortcut); if (shell != null) Marshal.FinalReleaseComObject(shell); }
+                WriteDesktopShortcut(desktop, tool.Name, exe, Path.GetDirectoryName(exe), exe + ",0", "Утилита BARS: " + tool.Name,
+                    previous => Path.GetFileName(previous).Equals(Path.GetFileName(tool.Executable), StringComparison.OrdinalIgnoreCase) &&
+                        previous.StartsWith(target.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
             }
+        }
+
+        internal static void FolderShortcutAt(string folder, string desktop)
+        {
+            SafePath(folder);
+            if (!Directory.Exists(folder)) throw new DirectoryNotFoundException("Папка распаковки не найдена.");
+            WriteDesktopShortcut(desktop, Path.GetFileName(folder), folder, folder, null, "Папка службы или агента Барс",
+                previous => String.Equals(previous, folder, StringComparison.OrdinalIgnoreCase));
+        }
+
+        internal static void ProgramShortcutAt(string name, string executable, string desktop)
+        {
+            if (!Path.IsPathRooted(executable)) throw new InvalidDataException("Для ярлыка нужен полный путь к программе.");
+            executable=Path.GetFullPath(executable);
+            SafePath(executable);
+            if (!File.Exists(executable)) throw new FileNotFoundException("Программа для ярлыка не найдена.",executable);
+            WriteDesktopShortcut(desktop,name,executable,Path.GetDirectoryName(executable),executable+",0",name,
+                previous=>String.Equals(previous,executable,StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static void WriteDesktopShortcut(string desktop, string name, string target, string workingDirectory,
+            string iconLocation, string description, Func<string, bool> canReplace)
+        {
+            Directory.CreateDirectory(desktop);
+            SafePath(desktop);
+            string link = Path.Combine(desktop, name + ".lnk");
+            SafePath(link);
+            object shell = null, shortcut = null;
+            try
+            {
+                shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+                shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { link });
+                if (File.Exists(link))
+                {
+                    string previous = Convert.ToString(shortcut.GetType().InvokeMember("TargetPath", BindingFlags.GetProperty, null, shortcut, null));
+                    if (!canReplace(previous))
+                    {
+                        Marshal.FinalReleaseComObject(shortcut);
+                        shortcut = null;
+                        link = Path.Combine(desktop, name + " " + Guid.NewGuid().ToString("N").Substring(0, 8) + ".lnk");
+                        shortcut = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { link });
+                    }
+                }
+                var properties = new[] { new[] { "TargetPath", target }, new[] { "WorkingDirectory", workingDirectory },
+                    new[] { "IconLocation", iconLocation }, new[] { "Description", description } };
+                foreach (var property in properties)
+                    if (property[1] != null)
+                        shortcut.GetType().InvokeMember(property[0], BindingFlags.SetProperty, null, shortcut, new object[] { property[1] });
+                shortcut.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+            }
+            finally { if (shortcut != null) Marshal.FinalReleaseComObject(shortcut); if (shell != null) Marshal.FinalReleaseComObject(shell); }
         }
         // Only recognizable tool directories below the selected _tools folder qualify.
         internal static List<BarsTool> Installed(string target,ISet<string> selected=null)

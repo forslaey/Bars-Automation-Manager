@@ -166,11 +166,15 @@ namespace ServiceTool
             PictureBox image = Field<PictureBox>(form, "brandImage");
             Assert(image.Image != null && image.Image.Width > 16 && image.Image.Height > 16, "Header displays a decoded BARS logo");
             Assert(image.SizeMode == PictureBoxSizeMode.Zoom, "BARS logo retains its proportions");
-            using (Graphics graphics = form.CreateGraphics())
-                Assert(image.Width >= Math.Ceiling(60F * graphics.DpiY / 96F * image.Image.Width / image.Image.Height)-1 && image.Height >= Math.Ceiling(60F * graphics.DpiY / 96F),
-                    "Logo remains readable at current DPI instead of collapsing to its preferred minimum (actual " + image.Width + " x " + image.Height + ")");
-            VerifyFitsAncestors(image, "Header logo");
-            Assert(image.Height <= image.Parent.ClientSize.Height * 0.95F, "Logo fits within header height with visible breathing room");
+            if (image.Visible)
+            {
+                using (Graphics graphics = form.CreateGraphics())
+                    Assert(image.Width >= Math.Ceiling(60F * graphics.DpiY / 96F * image.Image.Width / image.Image.Height)-1 && image.Height >= Math.Ceiling(60F * graphics.DpiY / 96F),
+                        "Visible logo remains readable at current DPI (actual " + image.Width + " x " + image.Height + ")");
+                VerifyFitsAncestors(image, "Header logo");
+                Assert(image.Height <= image.Parent.ClientSize.Height * 0.95F, "Logo fits within header height with visible breathing room");
+            }
+            else Assert(form.ClientSize.Height * 96F / form.DeviceDpi < 770, "Only the compact service header hides the logo");
             Assert(image.BorderStyle == BorderStyle.None, "Logo has no picture frame");
             Assert(image.Cursor == Cursors.Hand, "Clickable logo uses a link cursor");
             for (Control parent = image.Parent; parent != null; parent = parent.Parent)
@@ -226,6 +230,7 @@ namespace ServiceTool
         private static void VerifyLogoCentered(MainForm form, string description)
         {
             PictureBox image = Field<PictureBox>(form, "brandImage");
+            if (!image.Visible) return;
             float center = image.Left + image.Width / 2F;
             for (Control parent = image.Parent; parent != null && parent != form; parent = parent.Parent)
                 center += parent.Left;
@@ -316,7 +321,7 @@ namespace ServiceTool
                 Assert(Math.Abs(control.Margin.Top - control.Margin.Bottom) <= 1, "Registration actions have symmetric vertical margins at " + scale);
             }
             Control[] management = { Field<Button>(form, "startButton"), Field<Button>(form, "stopButton"), Field<Button>(form, "collectLogsButton"),
-                Field<ComboBox>(form, "startupCombo"), Field<Button>(form, "applyStartupButton") };
+                Field<ComboBox>(form, "startupCombo") };
             center = management[0].PointToScreen(Point.Empty).Y + management[0].Height / 2F;
             foreach (Control control in management)
                 Assert(Math.Abs(control.PointToScreen(Point.Empty).Y + control.Height / 2F - center) <= 1F, "Management controls share a vertical center at " + scale);
@@ -397,9 +402,8 @@ namespace ServiceTool
         {
             Button start = Field<Button>(form, "startButton");
             Button stop = Field<Button>(form, "stopButton");
-            Button apply = Field<Button>(form, "applyStartupButton");
             ComboBox startup = Field<ComboBox>(form, "startupCombo");
-            Assert(!start.Enabled && !stop.Enabled && !apply.Enabled, "Management actions require a selected verified service");
+            Assert(!start.Enabled && !stop.Enabled && !startup.Enabled, "Management actions require a selected verified service");
             Assert(startup.DropDownStyle == ComboBoxStyle.DropDownList, "Startup mode is selected from supported values");
             Assert(startup.Items.Count == 4, "Four startup choices include delayed automatic start");
         }
@@ -434,22 +438,17 @@ namespace ServiceTool
             DataGridView grid = Field<DataGridView>(form, "servicesGrid");
             Button start = Field<Button>(form, "startButton");
             Button stop = Field<Button>(form, "stopButton");
-            Button apply = Field<Button>(form, "applyStartupButton");
             ComboBox startup = Field<ComboBox>(form, "startupCombo");
             grid.CurrentCell = grid.Rows[0].Cells[0];
-            Invoke(form, "UpdateServiceControls", true);
+            Invoke(form, "UpdateServiceControls");
             Assert(!start.Enabled && stop.Enabled, "Running selected service permits stop and prevents redundant start");
             Assert(startup.Enabled && startup.SelectedIndex == 1, "Selected running service exposes delayed automatic startup");
-            Assert(!apply.Enabled, "Unchanged selected startup mode cannot be applied redundantly");
             grid.CurrentCell = grid.Rows[1].Cells[0];
-            Invoke(form, "UpdateServiceControls", true);
+            Invoke(form, "UpdateServiceControls");
             Assert(start.Enabled && !stop.Enabled, "Stopped selected service permits start and prevents redundant stop");
             Assert(startup.SelectedIndex == 2, "Selection change reflects that service's manual startup");
-            startup.SelectedIndex = 3;
-            Assert(apply.Enabled, "Changing the selected service's startup mode enables apply without executing it");
             grid.CurrentCell = grid.Rows[0].Cells[0];
-            Invoke(form, "UpdateServiceControls", true);
-            Assert(startup.SelectedIndex == 1 && !apply.Enabled, "Changing service resets the unapplied startup selection");
+            Assert(startup.SelectedIndex == 1, "Changing service displays its registered startup mode");
         }
 
         private static void VerifyTheme(MainForm form, bool dark)

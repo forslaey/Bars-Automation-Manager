@@ -45,7 +45,7 @@ namespace ServiceTool
         [DllImport("user32.dll")] private static extern bool EnumWindows(WindowVisitor visitor, IntPtr parameter);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
         [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
-        private static void AskToClose(IntPtr job)
+        private static HashSet<uint> JobPids(IntPtr job)
         {
             var pids = new HashSet<uint>();
             for (int length = 4096; length <= 1048576; length *= 2)
@@ -53,16 +53,22 @@ namespace ServiceTool
                 IntPtr buffer = Marshal.AllocHGlobal(length);
                 try
                 {
-                    if (!QueryJobPids(job, 3, buffer, length, IntPtr.Zero)) { if (Marshal.GetLastWin32Error() == 234) continue; return; }
+                    if (!QueryJobPids(job, 3, buffer, length, IntPtr.Zero)) { if (Marshal.GetLastWin32Error() == 234) continue; return null; }
                     int count = Marshal.ReadInt32(buffer, 4);
                     for (int i = 0; i < count && 8 + (i + 1) * IntPtr.Size <= length; i++) pids.Add(unchecked((uint)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64()));
                     break;
                 }
                 finally { Marshal.FreeHGlobal(buffer); }
             }
-            EnumWindows(delegate(IntPtr window, IntPtr ignored) { uint pid; GetWindowThreadProcessId(window, out pid); if (pids.Contains(pid)) PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero); return true; }, IntPtr.Zero);
+            return pids;
         }
-        public static int Run(ProcessStartInfo start, Action<string> heartbeat, Func<bool> cancelled = null)
+        private static void AskToClose(IntPtr job)
+        {
+            var pids=JobPids(job);
+            if(pids!=null)EnumWindows(delegate(IntPtr window, IntPtr ignored) { uint pid; GetWindowThreadProcessId(window, out pid); if (pids.Contains(pid)) PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero); return true; }, IntPtr.Zero);
+        }
+        public static int Run(ProcessStartInfo start, Action<string> heartbeat, Func<bool> cancelled = null,
+            Func<IEnumerable<uint>, bool> canReleaseShell = null)
         {
             if (cancelled == null) cancelled = () => LibraryCancellation.Requested;
             if (cancelled()) throw new OperationCanceledException("Операция отменена до запуска установщика");
@@ -107,6 +113,20 @@ namespace ServiceTool
                     if (last != second)
                     {
                         last = second;
+                        uint exitCode;
+                        if(cancelAt<0 && canReleaseShell!=null && WaitForSingleObject(process.Process,0)==0 &&
+                            GetExitCodeProcess(process.Process,out exitCode) && exitCode==0)
+                        {
+                            var remaining=JobPids(job);
+                            if(remaining!=null && remaining.Count>0 && canReleaseShell(remaining))
+                            {
+                                // The installer is done and only a verified Windows shell is left.
+                                limit.Basic.Flags=0;
+                                if(!SetInformationJobObject(job,9,ref limit,Marshal.SizeOf(typeof(ExtendedLimit))))
+                                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                                break;
+                            }
+                        }
                         heartbeat((second >= 1200 ? "Дольше ожидаемого; очередь не продолжится до завершения. " : "Операция выполняется. ") +
                             "Прошло " + elapsed.Elapsed.ToString(@"hh\:mm\:ss") + "; процессов: " + accounting.Active);
                     }
@@ -330,6 +350,7 @@ namespace ServiceTool
             if ((package.Kind == LibraryKind.VcBundle || package.Kind == LibraryKind.VcLegacy)) LibraryVcProfiles.ValidateNoDowngrade(package, LibraryMaintenance.Inventory());
             if (before.State == LibraryState.Installed && (operation == LibraryOperation.Install || operation == LibraryOperation.Update)) return new LibraryInstallResult { ExitCode = 0, State = before.State, Message = "Уже установлено; запуск пропущен", LogPath = "" };
             if (before.State == LibraryState.NotApplicable) throw new InvalidOperationException(before.Detail);
+            LibraryDevExpress.VerifyPrerequisite(package);
             string logDirectory = LogDirectory(session);
             string stage = Path.Combine(Path.GetTempPath(), "BARS.Package." + Guid.NewGuid().ToString("N"));
             var security = new DirectorySecurity(); security.SetAccessRuleProtection(true, false);
@@ -353,9 +374,10 @@ namespace ServiceTool
                     LibrarySource.VerifyStream(locked, package);
                     LibraryCancellation.Check();
                     if (!connected()) throw new IOException("Менеджер закрыл соединение до запуска пакета; установка не начата.");
-                    if (operation == LibraryOperation.Reinstall && LibraryVersions.CanRemove(before) &&
-                        LibraryDevExpress.Check(package) == null && !LibraryDevExpress.CanRemoveWithoutInstaller(package))
+                    Func<LibraryInstallResult> prepareReinstall = () =>
                     {
+                        if (operation != LibraryOperation.Reinstall || !LibraryVersions.CanRemove(before) ||
+                            LibraryDevExpress.Check(package) != null || LibraryDevExpress.CanRemoveWithoutInstaller(package)) return null;
                         bool removeFirst = LibraryMaintenance.PrepareRemoval(package, LibraryMaintenance.Resolve(package), operation, log);
                         if (removeFirst)
                         {
@@ -364,9 +386,12 @@ namespace ServiceTool
                         }
                         else progress("Восстанавливаем DevExpress штатным установщиком");
                         LibraryCancellation.Check();
-                    if (!connected()) throw new IOException("Соединение закрыто после удаления. Повторную установку можно выполнить из менеджера.");
-                    }
-                    if (LibraryDevExpress.IsPackage(package)) return LibraryDevExpress.Install(package, verified, progress);
+                        if (!connected()) throw new IOException("Соединение закрыто после удаления. Повторную установку можно выполнить из менеджера.");
+                        return null;
+                    };
+                    if (LibraryDevExpress.IsArchive(package)) return LibraryDevExpress.Install(package, verified, progress, prepareReinstall);
+                    var previousInstall = prepareReinstall();
+                    if (previousInstall != null) return previousInstall;
                     ProcessStartInfo start = LibraryPlan.Command(package, verified, log, operation == LibraryOperation.Update && package.Kind == LibraryKind.Msi && LibraryMaintenance.ExactMsiInstalled(package.ProductCode)); start.WorkingDirectory = stage;
                     int code = -1;
                     for (int attempt = 0; attempt < 4; attempt++)

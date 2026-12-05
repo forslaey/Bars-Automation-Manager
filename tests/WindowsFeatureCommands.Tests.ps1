@@ -18,8 +18,8 @@ function Assert-FeatureCommand([string]$script,[string]$expected,[bool]$enable) 
     if($enable -ne ('All' -in $parameters)){throw 'All belongs only to feature enable'}
     $script:count++
 }
-foreach($ids in @('iis','telnet','tftp','iis,telnet,tftp')) {
-    $enable=$type.GetMethod('EnableScript',$flags).Invoke($null,[object[]]@($ids))
+foreach($ids in @('iis','telnet','tftp','netfx3','iis,telnet,tftp')) {
+    $enable=$type.GetMethod('EnableScript',$flags).Invoke($null,[object[]]@($ids,''))
     $disable=$type.GetMethod('DisableScript',$flags).Invoke($null,[object[]]@($ids))
     Assert-FeatureCommand $enable 'Enable-WindowsOptionalFeature' $true
     Assert-FeatureCommand $disable 'Disable-WindowsOptionalFeature' $false

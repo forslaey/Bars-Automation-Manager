@@ -33,10 +33,10 @@ namespace ServiceTool
                 {
                     var labels = Children(dialog).OfType<Label>().ToArray();
                     Check(labels.Any(l => l.Text == title) && labels.Any(l => l.Text == description), "About identifies only the requested module, or both modules for launcher");
-                    Label author = labels.Single(l => l.Text.StartsWith("Создано мной"));
+                    Label author = labels.Single(l => l.Text.StartsWith("Создано с использованием"));
                     string[] lines = author.Text.Split(new[] { "\r\n" }, StringSplitOptions.None);
-                    Check(lines.Length == 2 && lines[0] == "Создано мной с использованием вражеской нейросети," &&
-                        lines[1] == "C# и Windows Powershell. 2024-2026.", "Author text has exactly the two requested lines");
+                    Check(lines.Length == 2 && lines[0] == "Создано с использованием вражеской нейросети, код написан на Rust, C#, PowerShell." &&
+                        lines[1] == "ООО НПФ \"ДатаКрат-Е\", г. Екатеринбург, 2026-2027.", "Author text has exactly the two requested lines");
                     Check(lines.All(line => TextRenderer.MeasureText(line, author.Font).Width <= author.Width) &&
                         author.Font.Height * 2 <= author.Height, "Both author lines fit without wrapping or clipping beside close button");
                 }
@@ -58,13 +58,13 @@ namespace ServiceTool
                         form.SetTheme(dark, false); Show(form);
                         var grid = Field<ServiceGrid>(form, "grid");
                         Check(form.Text == "Менеджер библиотек", "Library window is titled by its module");
-                        Check(Field<RefreshToggle>(form, "monitor").Text == "Проверять каждый 30с.", "Library toggle caption");
+                        Check(Field<RefreshToggle>(form, "monitor").Text == "Проверять каждые 30 с", "Library toggle caption");
                         using (var dialog = new AboutDialog(ThemePalette.Create(dark), form.Icon, "Менеджер библиотек"))
                         {
                             Show(dialog); var label = System.Linq.Enumerable.First(System.Linq.Enumerable.OfType<Label>(Children(dialog)), l => l.Text == "Менеджер библиотек");
                             Check(TextRenderer.MeasureText(label.Text, label.Font).Width <= label.Width, "English component product name fits About dialog"); dialog.Close();
                         }
-                        Button back = Button(form, "В меню"), report = Button(form, "Открыть журнал"), restart = Button(form,"Перезагрузка");
+                        Button back = Button(form, "В меню"), report = Button(form, "Показать журнал"), restart = Button(form,"Перезагрузка");
                         Check(!Children(form).OfType<Button>().Any(b=>b.Text=="О программе"),"About exists only in launcher");
                         Check(restart.Left<back.Left && back.Bottom==report.Bottom && back.Height>=38,"Restart before menu on aligned footer");
                         Check(Children(form).OfType<Label>().Any(l=>l.Text=="Менеджер системных библиотек Windows"),"Localized content heading preserves product window title");
@@ -130,7 +130,7 @@ namespace ServiceTool
                     using (var hub = new ManagerHub())
                     {
                         hub.SetTheme(dark, false); Show(hub);
-                        VerifyAbout(hub, "Менеджер автоматизации Барс", "Привет! Меня зовут Лея, я написала программу с Павлушей для всех коллег из компании ДатаКрат.");
+                        VerifyAbout(hub, "Менеджер автоматизации Барс", "Привет, меня зовут Лея, я написала программу для всех коллег из компании ДатаКрат по Указу одного из ваших. Присылайте предложения для добавления новых функций и обязательно сообщайте об ошибках, сами знаете кому. Тогда программа будет полезной.");
                         foreach (string title in new[] { "Менеджер служб", "Менеджер библиотек" })
                         {
                             Button open = Button(hub, title); Control ancestor = open.Parent; while (!(ancestor is Card)) ancestor = ancestor.Parent;

@@ -17,15 +17,27 @@ namespace ServiceTool
         internal string Sha256;
         internal string TransferId;
         internal static bool IsBarsPackage(string path) { return path.Equals("/_soft/_Bars", StringComparison.OrdinalIgnoreCase) || path.StartsWith("/_soft/_Bars/", StringComparison.OrdinalIgnoreCase); }
+        internal static bool IsSqlPath(string path)
+        {
+            return IsBranch(path,"/_soft/_SQL") || IsBranch(path,"/_sql") || IsBranch(path,"/SQL");
+        }
+        internal static bool IsSoftContent(string path)
+        {
+            return path.StartsWith("/_soft/",StringComparison.OrdinalIgnoreCase) && !IsSqlPath(path);
+        }
+        private static bool IsBranch(string path,string branch)
+        {
+            return path.Equals(branch,StringComparison.OrdinalIgnoreCase) || path.StartsWith(branch+"/",StringComparison.OrdinalIgnoreCase);
+        }
         internal string Group
         {
             get
             {
-                if (Path.StartsWith("/_soft/_SQL/", StringComparison.OrdinalIgnoreCase) ||
-                    Path.StartsWith("/_sql/", StringComparison.OrdinalIgnoreCase) ||
-                    Path.StartsWith("/SQL/", StringComparison.OrdinalIgnoreCase)) return "SQL";
-                if (IsBarsPackage(Path)) return "Программы, службы и агенты Барс";
-                if (Path.StartsWith("/_soft/", StringComparison.OrdinalIgnoreCase)) return "Программы";
+                if (IsSqlPath(Path)) return "SQL";
+                const string softwareRoot = "/_soft/";
+                if (Path.StartsWith(softwareRoot, StringComparison.OrdinalIgnoreCase))
+                    return Path.IndexOf('/', softwareRoot.Length) < 0 && !IsBarsPackage(Path)
+                        ? "Программы" : "Программы, службы и агенты Барс";
                 if (Path.StartsWith("/_tools/", StringComparison.OrdinalIgnoreCase)) return "Утилиты";
                 if (Path.StartsWith("/_wallpers/", StringComparison.OrdinalIgnoreCase)) return "Обои";
                 if (Path.StartsWith("/_barsmanager/", StringComparison.OrdinalIgnoreCase)) return "Запускатель";
@@ -54,8 +66,8 @@ namespace ServiceTool
             string result=Path.GetFullPath(Path.Combine(fullRoot,String.Join(Path.DirectorySeparatorChar.ToString(),parts)));
             if(!result.StartsWith(fullRoot,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Путь за пределами папки комплекта");
             for(string current=Path.GetDirectoryName(result);!String.IsNullOrEmpty(current);current=Path.GetDirectoryName(current))
-                if(Directory.Exists(current)&&(File.GetAttributes(current)&FileAttributes.ReparsePoint)!=0)throw new IOException("Папка комплекта содержит ссылку: "+current);
-            if(File.Exists(result)&&(File.GetAttributes(result)&FileAttributes.ReparsePoint)!=0)throw new IOException("Файл комплекта является ссылкой");
+                if(WindowsFilePath.IsReparsePoint(current))throw new IOException("Папка комплекта содержит ссылку: "+current);
+            if(WindowsFilePath.IsReparsePoint(result))throw new IOException("Файл комплекта является ссылкой");
             return result;
         }
         internal static string Hash(string file,CancellationToken token)
@@ -85,7 +97,7 @@ namespace ServiceTool
         }
         Dictionary<string,object> GetOnce(string suffix,string path,int offset,CancellationToken token)
         {
-            var uri=Api+suffix+"?public_key="+Uri.EscapeDataString(PublicLink)+"&path="+Uri.EscapeDataString(path)+"&limit=100&offset="+offset;
+            var uri=Api+suffix+"?public_key="+Uri.EscapeDataString(PublicLink)+"&path="+Uri.EscapeDataString(path)+"&limit=100&offset="+offset+(suffix.Length==0?"&sort=name":"");
             var request=(HttpWebRequest)WebRequest.Create(uri);request.Timeout=30000;request.ReadWriteTimeout=30000;
             request.UserAgent="Bars-Automation-Manager";
             using(token.Register(()=>request.Abort()))
@@ -101,21 +113,39 @@ namespace ServiceTool
         }
         internal List<BundleRemoteFile> Scan(CancellationToken token, string root = "/", Func<string,bool> include = null)
         {
+            return ScanPages(root, include, (directory, offset) => Get("", directory, offset, token), token);
+        }
+
+        internal static List<BundleRemoteFile> ScanPages(string root, Func<string,bool> include,
+            Func<string,int,Dictionary<string,object>> readPage, CancellationToken token)
+        {
             var queue=new Queue<string>();queue.Enqueue(root);var visited=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var files=new List<BundleRemoteFile>();
             while(queue.Count>0)
             {
                 token.ThrowIfCancellationRequested();string directory=queue.Dequeue();if(!visited.Add(directory))throw new InvalidDataException("Повтор каталога в ответе источника");
-                for(int offset=0;;offset+=100)
+                int expectedTotal = -1;
+                for(int offset=0;;)
                 {
-                    var page=Get("",directory,offset,token);var embedded=(Dictionary<string,object>)page["_embedded"];
+                    token.ThrowIfCancellationRequested();
+                    var page=readPage(directory,offset);var embedded=(Dictionary<string,object>)page["_embedded"];
+                    int total = Convert.ToInt32(embedded["total"]);
+                    if (total < 0 || total > 20000) throw new InvalidDataException("Некорректный размер каталога");
+                    if ((expectedTotal >= 0 && total != expectedTotal) ||
+                        (embedded.ContainsKey("offset") && Convert.ToInt32(embedded["offset"]) != offset))
+                        throw new InvalidDataException("Каталог Яндекс Диска изменился. Повтори проверку: " + directory);
+                    expectedTotal = total;
+                    int received = 0;
                     foreach(var value in (System.Collections.IEnumerable)embedded["items"])
                     {
+                        token.ThrowIfCancellationRequested();
+                        received++;
                         var item=(Dictionary<string,object>)value;string path=(string)item["path"];
                         if(path.Equals("/.bars-download",StringComparison.OrdinalIgnoreCase)||path.StartsWith("/.bars-download/",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Источник использует служебную папку загрузчика");
                         // Validate metadata paths independently of the actual destination.
                         LocalPath(Path.Combine(Path.GetTempPath(),"bars-bundle-path-check"),path);
                         if(!path.StartsWith(directory=="/"?"/":directory+"/",StringComparison.Ordinal)||path.Substring(directory=="/"?1:directory.Length+1).Contains("/"))throw new InvalidDataException("Некорректная вложенность каталога");
-                        if(!paths.Add(path))throw new InvalidDataException("Повтор пути в комплекте");
+                        if(!paths.Add(path))throw new InvalidDataException("Яндекс Диск вернул повторяющийся путь: " + path + ". Повтори проверку каталога.");
+                        if (paths.Count > 20000) throw new InvalidDataException("Превышен предел размера каталога");
                         if (include != null && !include(path)) continue;
                         if((string)item["type"]=="dir")
                         {
@@ -128,9 +158,21 @@ namespace ServiceTool
                             files.Add(new BundleRemoteFile {Path=path,Size=size,Sha256=sha.ToLowerInvariant()});
                         }
                         else throw new InvalidDataException("Неизвестный тип ресурса");
-                        if(paths.Count>20000)throw new InvalidDataException("Превышен предел размера каталога");
                     }
-                    int total=Convert.ToInt32(embedded["total"]);if(total<0||total>20000)throw new InvalidDataException("Некорректный размер каталога");if(offset+100>=total)break;
+                    int remaining = total - offset;
+                    int span = received;
+                    if (embedded.ContainsKey("limit"))
+                    {
+                        // Disk counts unavailable slots in total and offset, even when it omits them from items.
+                        int limit = Convert.ToInt32(embedded["limit"]);
+                        if (limit <= 0) throw new InvalidDataException("Некорректный размер страницы Яндекс Диска.");
+                        span = Math.Min(limit, remaining);
+                    }
+                    if (received > span || received > remaining)
+                        throw new InvalidDataException("Количество файлов в ответе Яндекс Диска изменилось. Повтори проверку: " + directory);
+                    offset += span;
+                    if (offset == total) break;
+                    if (span == 0) throw new InvalidDataException("Яндекс Диск вернул неполный каталог: " + directory);
                 }
             }
             return files.OrderBy(f=>f.Path,StringComparer.OrdinalIgnoreCase).ToList();

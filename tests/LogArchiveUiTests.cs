@@ -198,6 +198,16 @@ namespace ServiceTool
                     form.PerformLayout();
                     Button collect = CollectButton(form);
                     ComboBox startup = Field<ComboBox>(form, "startupCombo");
+                    Application.DoEvents();
+                    for (Control parent = collect.Parent; parent != null; parent = parent.Parent)
+                    {
+                        var viewport = parent as FillContentPanel;
+                        if (viewport != null && viewport.VerticalScroll.Visible)
+                        {
+                            viewport.ScrollControlIntoView(collect);
+                            Application.DoEvents();
+                        }
+                    }
                     VerifyFits(collect, "collection button", targetScale, dark);
                     VerifyFits(startup, "startup selector", targetScale, dark);
                     Rectangle collectBounds = form.RectangleToClient(collect.RectangleToScreen(collect.ClientRectangle));

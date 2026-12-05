@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param([switch]$CompileOnly,[string]$BuildDirectory,[string[]]$TestNames=@('ReviewRegressionTests','UtilityModuleTests','SoftwareTests','SoftwareMaintenanceTests','SoftwareConfirmationTests','SoftwareStorageTests','Ui2332Tests','LayoutFitTests','UserGuideTests','KioskTouchTests'))
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
@@ -21,9 +21,13 @@ $compiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if(-not(Test-Path -LiteralPath $compiler)){$compiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'}
 $references=& (Join-Path $root 'tools\Prepare-References.ps1')
 $args=@('/nologo','/target:exe','/platform:anycpu','/utf8output','/codepage:65001','/noconfig','/nostdlib+',('/win32manifest:'+(Join-Path $root 'src\app.manifest')))
-foreach($dll in @('mscorlib','System','System.Core','System.Xml','System.Drawing','System.Windows.Forms','System.IO.Compression','System.IO.Compression.FileSystem','System.Configuration.Install','System.ServiceProcess','System.Security','System.Web.Extensions')){$args+='/reference:'+(Join-Path $references ($dll+'.dll'))}
+foreach($dll in @('mscorlib','System','System.Core','System.Xml','System.Data','System.Drawing','System.Windows.Forms','System.IO.Compression','System.Configuration.Install','System.ServiceProcess','System.Security','System.Web.Extensions')){$args+='/reference:'+(Join-Path $references ($dll+'.dll'))}
 if(Test-Path (Join-Path $root 'assets\BundleManifest.json')){$resources+=('/resource:'+(Join-Path $root 'assets\BundleManifest.json')+',BARS.BundleManifest.json')}
 $sources=@(Get-ChildItem (Join-Path $root 'src') -Filter *.cs -File | ForEach-Object FullName)
+$runner = Join-Path $BuildDirectory 'TestDesktopRunner.exe'
+if (!$CompileOnly) {
+    & (Join-Path $root 'tools\Build-TestDesktopRunner.ps1') -OutputPath $runner
+}
 foreach($name in $TestNames){
     if($name -notmatch '\A[A-Za-z0-9]+Tests\z'){throw 'Invalid test name'}
     $file=Join-Path $PSScriptRoot ($name+'.cs')
@@ -32,7 +36,9 @@ foreach($name in $TestNames){
     & $compiler @args @resources ('/out:'+$exe) ('/main:'+$main) @sources $file
     if($LASTEXITCODE -ne 0){throw "Compilation failed: $name"}
     if($CompileOnly){continue}
-    & $exe
-    if($LASTEXITCODE -ne 0){throw "Test failed: $name"}
+    $timeout = if ($name -eq 'LayoutFitTests') { 240000 } else { 90000 }
+    & $runner $exe $timeout
+    if ($LASTEXITCODE -eq 124) { throw "Test timed out: $name" }
+    if ($LASTEXITCODE -ne 0) { throw "Test failed: $name" }
 }
 Write-Output 'Selected regression suites passed; no real installers or system settings were executed.'

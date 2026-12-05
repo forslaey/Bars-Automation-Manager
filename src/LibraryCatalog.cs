@@ -14,6 +14,7 @@ namespace ServiceTool
         public int Order;
         public string FrameworkVersion = "4.8.1";
         public bool Preview;
+        internal LibraryPackage Copy() { return (LibraryPackage)MemberwiseClone(); }
         public bool Interactive { get { return false; } }
         public bool Recommended { get { return !Preview && Kind != LibraryKind.Composite; } }
     }
@@ -23,9 +24,6 @@ namespace ServiceTool
         {
             new LibraryPackage { Id = "p01", Name = @".NET Framework 4.8.1 Developer Pack", Group = @".NET Framework", RelativePath = @"1.NDP481-DevPack-ENU.exe", Version = @"4.8.9256.5", Architecture = "both", Kind = LibraryKind.Framework, Sha256 = "FD9AE4B63CBC8F7637249C4B29D25281B1F70FBE6D650109DCBF2BDF596CF994", ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"", UninstallKey = @"", Order = 0, Preview = false },
             new LibraryPackage { Id = "p02", Name = @"SQL Server System CLR Types, разрядность x64", Group = @"SQL Server", RelativePath = @"5.SQLSysClrTypes_x64.msi", Version = @"10.1.2531.0", Architecture = "x64", Kind = LibraryKind.Msi, Sha256 = "C54A2807EE849016E75DC759FB086E7011EA8F0BE62990FD6C26E29387A969BA", ProductCode = @"{2D766E70-7670-41A8-B370-1E09084ABA5D}", UpgradeCode = @"{CB56D685-7C8F-497E-81F5-D2F784CB00D9}", RuntimeFamily = @"", UninstallKey = @"", Order = 1, Preview = false },
-            new LibraryPackage { Id = "p03", Name = @"DevExpress 13.2.7", Group = @"DevExpress", RelativePath = @"11.DevExpress_v13.2.7.exe", Version = @"13.2.7", Architecture = "both", Kind = LibraryKind.Inno, Sha256 = "3EE4CB5C220C9D072060136176304C0D1FD502D2D240AFEFBD13029DCF249ABB", ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"", UninstallKey = @"Библиотеки DevExpress 2013.2.7_is1", Order = 10, Preview = false },
-            new LibraryPackage { Id = "p04", Name = @"DevExpress 15.1.4", Group = @"DevExpress", RelativePath = LibraryDevExpress.FileName, Version = @"15.1.4", Architecture = "both", Kind = LibraryKind.Inno, Sha256 = LibraryDevExpress.Hash, ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"", UninstallKey = @"Библиотеки DevExpress 15.1.4_is1", Order = 11, Preview = false },
-            new LibraryPackage { Id = "p05", Name = @"DevExpress 22.1.4", Group = @"DevExpress", RelativePath = LibraryDevExpress.FileName, Version = @"22.1.4", Architecture = "both", Kind = LibraryKind.Inno, Sha256 = LibraryDevExpress.Hash, ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"", UninstallKey = @"Библиотеки DevExpress 22.1.4_is1", Order = 12, Preview = false },
             new LibraryPackage { Id = "p06", Name = @"Microsoft SQL Server 2008 Native Client, разрядность x64", Group = @"SQL Server", RelativePath = @"14.sqlncli_x64.msi", Version = @"10.1.2531.0", Architecture = "x64", Kind = LibraryKind.Msi, Sha256 = "CC3C4F0239E87AFFE4B14A9DCEFDD3A10C4F74B2EB8098D9966E36C7651E4599", ProductCode = @"{BBDE8A3D-64A2-43A6-95F3-C27B87DF7AC1}", UpgradeCode = @"{D57692E4-C5D5-4752-A427-B61DD899D911}", RuntimeFamily = @"", UninstallKey = @"", Order = 13, Preview = false },
             new LibraryPackage { Id = "p07", Name = @"MSXML 6.0 Parser, разрядность x64", Group = @"Системные компоненты", RelativePath = @"15.msxml6_x64.msi", Version = @"6.10.1129.0", Architecture = "x64", Kind = LibraryKind.Msi, Sha256 = "7806740C262FDA66432C4981D6086E5B7220CE4E329E8FE6100FCF72A1FB1CF5", ProductCode = @"{CB2D89EE-29A3-4A54-A81E-3BC9A4FEA2B7}", UpgradeCode = @"{5BBED1F8-E6F3-4A02-BC97-26D35BE200CA}", RuntimeFamily = @"", UninstallKey = @"", Order = 14, Preview = false },
             new LibraryPackage { Id = "p08", Name = @"MSXML 6.0 Parser, разрядность x86", Group = @"Системные компоненты", RelativePath = @"16.msxml6_x86.msi", Version = @"6.10.1129.0", Architecture = "x86", Kind = LibraryKind.Msi, Sha256 = "893C49066EF1C5987E8F683634776D13C7A8D4FD5A6356C6823E4A108CCA3CE0", ProductCode = @"{8E719AE4-286B-4F01-8DA1-6270B0BF819D}", UpgradeCode = @"{1B117BA7-5BC1-419E-820E-7D4F3F412C7B}", RuntimeFamily = @"", UninstallKey = @"", Order = 15, Preview = false },
@@ -38,7 +36,6 @@ namespace ServiceTool
             new LibraryPackage { Id = "p15", Name = @"Microsoft SQL Server 2014 Management Objects, разрядность x86", Group = @"SQL Server", RelativePath = @"7.SharedManagementObjects_2014.msi", Version = @"12.0.2000.8", Architecture = "x86", Kind = LibraryKind.Msi, Sha256 = "654E7A016340A262F63F143984DCEF42C85C06AA92671BCAC22508F7C5B7BA41", ProductCode = @"{2774595F-BC2A-4B12-A25B-0C37A37049B0}", UpgradeCode = @"{87DFB838-5C35-4CE5-826E-3E21275D32F7}", RuntimeFamily = @"", UninstallKey = @"", Order = 6, Preview = false },
             new LibraryPackage { Id = "p16", Name = @"Microsoft SQL Server 2014 Management Objects  (x64), разрядность x64", Group = @"SQL Server", RelativePath = @"8.SharedManagementObjects_2014_x64.msi", Version = @"12.0.2000.8", Architecture = "x64", Kind = LibraryKind.Msi, Sha256 = "A44DE01F0554962C2D9E80C947FF3918FADD2E5F4B9C5D1AFA523D6E84A37332", ProductCode = @"{1F9EB3B6-AED7-4AA7-B8F1-8E314B74B2A5}", UpgradeCode = @"{A85FACB4-80AB-414C-BC73-619E9F8783E5}", RuntimeFamily = @"", UninstallKey = @"", Order = 7, Preview = false },
             new LibraryPackage { Id = "p17", Name = @"Microsoft SQL Server 2008 R2 Management Objects (x64), разрядность x64", Group = @"SQL Server", RelativePath = @"9.SharedManagementObjectsx64.msi", Version = @"10.50.1600.1", Architecture = "x64", Kind = LibraryKind.Msi, Sha256 = "DCCEC315E3C345A7EFB5951F3E9B27512B4E91D73EC48C7196633B7449115B7C", ProductCode = @"{F10ADDB9-839B-448B-BD2E-3BCB5C1E4B55}", UpgradeCode = @"{C82FE062-4045-408A-85A0-2D13FCAE67BC}", RuntimeFamily = @"", UninstallKey = @"", Order = 8, Preview = false },
-            new LibraryPackage { Id = "p18", Name = @"DevExpress 8.2", Group = @"DevExpress", RelativePath = @"10.DevExpress_v8.2.exe", Version = @"8.2", Architecture = "both", Kind = LibraryKind.Inno, Sha256 = "987684AE74E8D1D726E402E69E54FBABC01E635B4C0576C3C72C181270BFCF18", ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"", UninstallKey = @"Библиотеки DevExpress_is1", Order = 9, Preview = false },
             new LibraryPackage { Id = "p19", Name = @"ASP.NET Core 10.0.12, разрядность x64", Group = @"Microsoft .NET", RelativePath = @"Microsoft .NET\.NET 10\aspnetcore-runtime-10.0.12-win-x64.exe", Version = @"10.0.12", Architecture = "x64", Kind = LibraryKind.DotNet, Sha256 = "E5D20698EA8CDDA55BCF8D6151D5B65097761506A1D8ED9AF39910CFC956E5AD", ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"Microsoft.AspNetCore.App", UninstallKey = @"", Order = 143, Preview = false },
             new LibraryPackage { Id = "p20", Name = @"ASP.NET Core 10.0.12, разрядность x86", Group = @"Microsoft .NET", RelativePath = @"Microsoft .NET\.NET 10\aspnetcore-runtime-10.0.12-win-x86.exe", Version = @"10.0.12", Architecture = "x86", Kind = LibraryKind.DotNet, Sha256 = "7DAE58DECB46FA51727E6ABE7A7FB5EF6A9A5C623D9263837F64FFB062EDD3BE", ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"Microsoft.AspNetCore.App", UninstallKey = @"", Order = 142, Preview = false },
             new LibraryPackage { Id = "p21", Name = @".NET Runtime 10.0.12, разрядность x64", Group = @"Microsoft .NET", RelativePath = @"Microsoft .NET\.NET 10\dotnet-runtime-10.0.12-win-x64.exe", Version = @"10.0.12", Architecture = "x64", Kind = LibraryKind.DotNet, Sha256 = "02EA072C08F890F9DC0D3AC71B5FD4C2BFCDCED4E1133E2D917CE5422B025585", ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"Microsoft.NETCore.App", UninstallKey = @"", Order = 141, Preview = false },
@@ -61,14 +58,36 @@ namespace ServiceTool
             new LibraryPackage { Id = "p38", Name = @".NET Runtime 9.0.20, разрядность x86", Group = @"Microsoft .NET", RelativePath = @"Microsoft .NET\.NET 9\dotnet-runtime-9.0.20-win-x86.exe", Version = @"9.0.20", Architecture = "x86", Kind = LibraryKind.DotNet, Sha256 = "413A1EABC23A3CF772D51500CAEB97DED1A0352891C8DE793E7996E7A2EE8A95", ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"Microsoft.NETCore.App", UninstallKey = @"", Order = 136, Preview = false },
             new LibraryPackage { Id = "p39", Name = @"Visual C++ 2005–2022, разрядность x86/x64", Group = @"Visual C++ и RuntimePack", RelativePath = @"0.Microsoft Visual C++ 2005-2022 Redistributable 14.52.37025.0.exe", Version = @"14.52.37025.0", Architecture = "both", Kind = LibraryKind.VcBundle, Sha256 = "4E7483652C94AA470B4D943975E2D75F4D3457D8ECCC502F0135EDCF66A81220", ProductCode = @"", UpgradeCode = @"", RuntimeFamily = @"", UninstallKey = @"", Order = 400, Preview = false },
         };
-        private static List<LibraryPackage> current = Normalize(Entries.Select(p => { p.Id = LibraryDiscovery.Id(p); return p; }));
+        private static readonly Dictionary<string, int> StandardPositions = Entries
+            .Select(p => new { Id = LibraryDiscovery.Id(p), Number = LeadingPosition(p.RelativePath) })
+            .Where(p => p.Number >= 2 && p.Number <= 18)
+            .Concat(LibraryDevExpress.DefaultPackages().Select(p => new { p.Id, Number = p.Order + 1 }))
+            .ToDictionary(p => p.Id, p => p.Number, StringComparer.OrdinalIgnoreCase);
+
+        internal static int StandardPosition(LibraryPackage package)
+        {
+            int number;
+            if (StandardPositions.TryGetValue(package.Id, out number)) return number;
+            number = LeadingPosition(package.RelativePath);
+            return number >= 2 && number <= 18 ? number : 19;
+        }
+
+        private static int LeadingPosition(string path)
+        {
+            var first = System.Text.RegularExpressions.Regex.Match(Path.GetFileName(path) ?? "", @"^\s*(\d+)(?:[. _-]|(?=[A-Za-zА-Яа-я]))");
+            int number;
+            return first.Success && Int32.TryParse(first.Groups[1].Value, out number) ? number : -1;
+        }
+
+        private static List<LibraryPackage> current = Normalize(Entries.Select(p => { p.Id = LibraryDiscovery.Id(p); return p; })
+            .Concat(LibraryDevExpress.DefaultPackages()));
         private static readonly object Gate = new object();
         private static List<LibraryPackage> Normalize(IEnumerable<LibraryPackage> packages)
         {
             var values = packages.Where(p => p != null && IsLibraryLocation(p.RelativePath) && p.Kind != LibraryKind.Composite && (p.Name ?? "").IndexOf("RuntimePack Full", StringComparison.OrdinalIgnoreCase) < 0 && (p.RelativePath ?? "").IndexOf("RuntimePack_Full", StringComparison.OrdinalIgnoreCase) < 0).ToList();
             foreach (var package in values.Where(p => p.Kind == LibraryKind.VcBundle || p.Kind == LibraryKind.VcLegacy))
             {
-                package.Group = "Visual C++"; package.Name = package.Kind == LibraryKind.VcLegacy ? "Visual C++ 2012/2013: профиль 2005–2013 + Lite" : "Visual C++ v14 (2015–2026) + Lite";
+                package.Group = "Visual C++"; package.Name = package.Kind == LibraryKind.VcLegacy ? "Visual C++ 2005–2013 + Lite" : "Visual C++ v14 (2015–2026) + Lite";
             }
             foreach (var modern in values.Where(p => p.Kind == LibraryKind.VcBundle).ToList())
                 if (!values.Any(p => p.Kind == LibraryKind.VcLegacy)) values.Add(LibraryDiscovery.Legacy(modern));
@@ -90,13 +109,19 @@ namespace ServiceTool
             var values = Normalize(packages);
             if (values.Count == 0 || values.Count > 256 || values.Select(p => p.Id).Distinct().Count() != values.Count) throw new InvalidDataException("Некорректный каталог пакетов.");
             foreach (LibraryPackage value in values) Validate(value);
-            for (int i = 0; i < values.Count; i++)
-                if (Entries.Any(p => LibraryDevExpress.IsPackage(p) && p.Id == values[i].Id)) values[i] = Entries.First(p => p.Id == values[i].Id);
+            for (int i = 0; i < values.Count; i++) values[i] = LibraryDevExpress.NormalizePackage(values[i]);
             lock (Gate) current = values;
         }
         public static void Merge(IEnumerable<LibraryPackage> packages)
         {
             var all = All().ToDictionary(p => p.Id);
+            foreach (LibraryPackage package in packages) all[package.Id] = package;
+            Replace(all.Values);
+        }
+        internal static void MergeDiscovered(IEnumerable<LibraryPackage> packages)
+        {
+            var all = All().Where(p => !LibraryDevExpress.IsPackage(p))
+                .Concat(LibraryDevExpress.DefaultPackages()).ToDictionary(p => p.Id);
             foreach (LibraryPackage package in packages) all[package.Id] = package;
             Replace(all.Values);
         }

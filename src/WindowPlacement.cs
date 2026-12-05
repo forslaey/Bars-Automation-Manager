@@ -32,8 +32,12 @@ namespace ServiceTool
         {
             form.StartPosition=FormStartPosition.Manual;
             form.MinimumSize=new Size(Math.Min(form.MinimumSize.Width,area.Width),Math.Min(form.MinimumSize.Height,area.Height));
-            Rectangle fitted=Fit(form.Bounds,area);
-            form.Bounds=new Rectangle(area.Left+(area.Width-fitted.Width)/2,area.Top+(area.Height-fitted.Height)/2,fitted.Width,fitted.Height);
+            form.Bounds=CenterBounds(form.Bounds,area);
+        }
+        internal static Rectangle CenterBounds(Rectangle bounds, Rectangle area)
+        {
+            Rectangle fitted=Fit(bounds,area);
+            return new Rectangle(area.Left+(area.Width-fitted.Width)/2,area.Top+(area.Height-fitted.Height)/2,fitted.Width,fitted.Height);
         }
         internal static void Constrain(Form form)
         {

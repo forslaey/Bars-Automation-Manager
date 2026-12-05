@@ -83,7 +83,7 @@ namespace ServiceTool
         }
         private void ScrollTouchRows()
         {
-            if(RowCount==0||FirstDisplayedScrollingRowIndex<0){touchRemainder=0;return;}
+            if(ClientSize.Height <= (ColumnHeadersVisible ? ColumnHeadersHeight : 0) || RowCount==0||FirstDisplayedScrollingRowIndex<0){touchRemainder=0;return;}
             int first=FirstDisplayedScrollingRowIndex,target=first;
             int remaining=Math.Max(1,ClientSize.Height-(ColumnHeadersVisible?ColumnHeadersHeight:0)-2),last=Rows.GetLastRow(DataGridViewElementStates.Visible),maximum=last;
             for(int row=last;row>=0;row=Rows.GetPreviousRow(row,DataGridViewElementStates.Visible)){if(Rows[row].Height>remaining&&row!=last)break;maximum=row;remaining-=Rows[row].Height;if(remaining<=0)break;}

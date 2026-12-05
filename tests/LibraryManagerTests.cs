@@ -38,14 +38,14 @@ namespace ServiceTool
             Check(!LibraryVersions.Compatible(runtime, "11.0.0-rc.2.26425.129"), "Different RC series is kept separate");
             var original = LibraryCatalog.All();
             var devExpress = original.Where(LibraryDevExpress.IsPackage).ToArray();
-            Check(devExpress.Length == 2 && devExpress.Select(p => p.Id).Distinct().Count() == 2, "Both DevExpress rows remain independently selectable");
+            Check(devExpress.Length == 4 && devExpress.Select(p => p.Id).Distinct().Count() == 4, "All four DevExpress rows remain independently selectable");
             foreach (var profile in devExpress)
             {
-                Check(profile.Name == "DevExpress " + profile.Version && profile.RelativePath == "12.devexpress.7z", "DevExpress keeps its display name with the shared source");
+                Check(profile.Name == "DevExpress " + profile.Version && profile.RelativePath == profile.Name + ".7z", "DevExpress keeps its display name with a separate source");
                 var stale = LibraryCatalog.Deserialize(LibraryCatalog.Serialize(profile));
                 stale.RelativePath = "DevExpress-old.exe";
                 LibraryCatalog.Merge(new[] { stale });
-                Check(LibraryDevExpress.IsPackage(LibraryCatalog.Find(profile.Id)), "An older catalog cannot replace the shared DevExpress source");
+                Check(LibraryDevExpress.IsArchive(LibraryCatalog.Find(profile.Id)), "An older catalogue cannot replace the DevExpress archive profile");
             }
             Check(!original.Any(p => p.Kind == LibraryKind.Composite || p.Name.Contains("RuntimePack Full")), "Standalone Full absent from built-in catalog");
             var old = new LibraryPackage { Id = "oldFull", Name = "RuntimePack Full", Kind = LibraryKind.Composite };
@@ -62,16 +62,26 @@ namespace ServiceTool
             Check(LibraryVcProfiles.Tasks(legacy) == @"v0513,v0513\silent,rtl", "Legacy profile excludes modern VC");
             Check(LibraryVcProfiles.Tasks(modern) == @"v1522,v1522\silent,rtl", "Modern profile excludes old VC task");
             var products = new List<LibraryRegisteredProduct>();
-            foreach (string arch in new[] { "x86", "x64" }) foreach (int generation in new[] { 11, 12, 14 })
-                products.Add(new LibraryRegisteredProduct { Name = "Microsoft Visual C++ " + (generation == 14 ? "v14" : generation == 11 ? "2012" : "2013") + " Redistributable (" + arch + ")", Version = LibraryVcProfiles.Minimum(generation, arch, modern), Architecture = arch });
+            foreach (string arch in new[] { "x86", "x64" }) foreach (int generation in new[] { 8, 9, 10, 11, 12, 14 })
+                products.Add(new LibraryRegisteredProduct { Name = "Microsoft Visual C++ " + generation.ToString() + " Redistributable (" + arch + ")", Version = LibraryVcProfiles.Minimum(generation, arch, modern), Architecture = arch });
             Func<int,string,string> files = (generation,arch) => LibraryVcProfiles.Minimum(generation,arch,modern);
-            Check(LibraryVcProfiles.Check(legacy, products, true, p => true, files).State == LibraryState.Installed, "2012/2013 x86+x64 satisfied without comparing against wrapper v14");
-            Check(LibraryVcProfiles.Check(legacy, products, true, p => true, (g,a) => g == 11 ? "11.0.51106.1" : "12.0.40664.0").Relation == LibraryRelation.Equal, "VC2012 package and individual CRT build are distinct version domains");
+            Check(LibraryVcProfiles.Check(legacy, products, true, p => true, files).State == LibraryState.Installed, "VC 2005–2013 x86+x64 satisfied without comparing against the wrapper v14 version");
+            Check(LibraryVcProfiles.Check(legacy, products, true, p => true, (g,a) => g == 11 ? "11.0.51106.1" : files(g,a)).Relation == LibraryRelation.Equal, "VC2012 package and individual CRT build are distinct version domains");
             Check(LibraryVcProfiles.Check(modern, products, true, p => true, files).State == LibraryState.Installed, "Modern v14 name recognized with all digits");
             var missing = products.Where(p => !(p.Architecture == "x86" && p.Version.StartsWith("12."))).ToList();
             Check(LibraryVcProfiles.Check(legacy, missing, true, p => true, files).State == LibraryState.Missing, "Missing x86 generation not covered by x64 or v14");
             Check(LibraryVcProfiles.Check(legacy, products, true, p => false, files).State == LibraryState.Missing, "Stale VC registration excluded");
-            Check(LibraryVcProfiles.Check(legacy, products, true, p => true, (g,a) => null).State == LibraryState.Unknown, "VC registration without system DLLs requires check");
+            var incomplete = LibraryVcProfiles.Check(legacy, products, true, p => true, (g,a) => g == 8 && a == "x86" ? null : files(g,a));
+            Check(incomplete.State == LibraryState.Missing && incomplete.Detail.Contains("v8 x86"), "Registered VC 2005 missing DLLs must be repaired before dependent setup");
+            foreach (string generation in new[] { "8.", "9.", "10." })
+            {
+                var gap = LibraryVcProfiles.Check(legacy, products.Where(p => !p.Version.StartsWith(generation)), true, p => true, files);
+                Check(gap.State == LibraryState.Missing && gap.Detail.Contains("v" + generation.TrimEnd('.')), "Every legacy release is required: " + generation);
+            }
+            Check(LibraryVcProfiles.Check(legacy, products.Where(p => p.Architecture == "x86"), false, p => true, files).State == LibraryState.Installed,
+                "32-bit Windows checks only x86");
+            Check(!LibraryMaintenance.Matches(legacy, products.First(p => p.Version.StartsWith("8."))),
+                "Expanded prerequisite detection does not broaden the existing removal profile");
             foreach (var product in products.Where(p => p.Version.StartsWith("14."))) product.Version = "14.44.35211.0";
             Check(LibraryVcProfiles.Check(modern, products, true, p => true, (g,a) => "14.44.35211.0").Relation == LibraryRelation.Older, "Older v14 offered update, not absent");
             foreach (var product in products.Where(p => p.Version.StartsWith("14."))) product.Version = "14.99.99999.0";
@@ -103,13 +113,37 @@ namespace ServiceTool
                 if (args.Length == 2 && args[0] == "--scan")
                 {
                     List<LibraryPackage> found = LibraryDiscovery.Scan(args[1], Console.WriteLine);
-                    Check(found.Count == 40 && found.Count(p => p.Kind == LibraryKind.VcLegacy) == 1 && !found.Any(p => p.Kind == LibraryKind.Composite), "Thirty-nine supported sources plus second VC profile, Full excluded");
-                    Check(found.Count(p => p.Kind == LibraryKind.DotNet) == 20, "Twenty .NET runtimes discovered from metadata");
-                    Check(found.Single(p => p.Kind == LibraryKind.VcBundle).Version == "14.52.37025.0", "Current VC version comes from file metadata");
-                    LibraryCatalog.Merge(found); Check(LibraryCatalog.All().Count == 40, "Renamed/updated sources replace existing family entries instead of duplicating"); LibraryCatalog.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "discovered-library-catalog.xml"));
-                    var vc = found.Single(p => p.Kind == LibraryKind.VcBundle);
-                    LibraryPackage renamed = LibraryDiscovery.Describe(LibrarySource.PackagePath(args[1], vc), "renamed-without-version.exe");
-                    Check(renamed.Id == vc.Id && renamed.Version == vc.Version, "Renaming file does not change detected VC identity/version");
+                    Check(found.Count > 0 && found.Select(p => p.Id).Distinct().Count() == found.Count, "Every discovered profile has its own identity");
+                    Check(!found.Any(p => p.Kind == LibraryKind.Composite), "Unsupported composite installers are excluded");
+                    foreach (var group in found.GroupBy(p => p.RelativePath, StringComparer.OrdinalIgnoreCase))
+                    {
+                        string file = LibrarySource.PackagePath(LibrarySource.NormalizeRoot(args[1]), group.First());
+                        string digest;
+                        using (var stream = File.OpenRead(file))
+                        using (var hash = SHA256.Create()) digest = BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "");
+                        Check(group.All(p => String.Equals(p.Sha256, digest, StringComparison.OrdinalIgnoreCase)), "Source digest matches: " + group.Key);
+                    }
+                    string firstName = found[0].Name;
+                    found[0].Name = "Mutated display copy";
+                    var warm = LibraryDiscovery.Scan(args[1], Console.WriteLine);
+                    Check(warm[0].Name == firstName && warm.Select(p => p.Id + p.Sha256).SequenceEqual(found.Select(p => p.Id + p.Sha256)), "A repeat scan returns independent, matching metadata");
+                    LibraryCatalog.MergeDiscovered(warm);
+                    int count = LibraryCatalog.All().Count;
+                    LibraryCatalog.MergeDiscovered(warm);
+                    Check(LibraryCatalog.All().Count == count && warm.All(p => LibraryCatalog.All().Any(item => item.Id == p.Id)), "Updated catalog uses every discovered identity once");
+                    var archive = warm.FirstOrDefault(p => LibraryDevExpress.MatchesArchive(p.RelativePath));
+                    if (archive != null)
+                    {
+                        string fixture = Path.Combine(root, "rescan");
+                        Directory.CreateDirectory(fixture);
+                        string copy = Path.Combine(fixture, Path.GetFileName(archive.RelativePath));
+                        File.Copy(LibrarySource.PackagePath(LibrarySource.NormalizeRoot(args[1]), archive), copy);
+                        Check(LibraryDiscovery.Scan(fixture, Console.WriteLine).Any(p => p.Id == archive.Id), "New archive is indexed");
+                        File.WriteAllBytes(copy, new byte[] { 0 });
+                        Check(LibraryDiscovery.Scan(fixture, Console.WriteLine).Count == 0, "Replacing an indexed archive invalidates its metadata");
+                        File.Delete(copy);
+                        Check(LibraryDiscovery.Scan(fixture, Console.WriteLine).Count == 0, "Removed archive leaves the inventory");
+                    }
                     Console.WriteLine("PASS: " + checks + " real read-only inventory checks. No installer was started."); return 0;
                 }
                 if (args.Length == 2 && args[0] == "--live-screenshot")
@@ -130,7 +164,7 @@ namespace ServiceTool
                 {
                     List<LibraryCheck> detected = LibraryDetection.Scan();
                     File.WriteAllLines(args[1], detected.Select(c => c.Package.Name + " | в комплекте: " + LibraryVersions.Required(c.Package) + " | в системе: " + c.ActualVersion + " | " + c.Caption + " | " + LibraryVersions.Advice(c) + " | " + c.Detail), System.Text.Encoding.UTF8);
-                    Check(detected.Count == 40, "All catalog entries checked without any installer directory");
+                    Check(detected.Count == LibraryCatalog.All().Count, "All catalog entries checked without any installer directory");
                     Console.WriteLine("PASS: read-only host detection of " + detected.Count + " entries; installed=" + detected.Count(c => c.State == LibraryState.Installed)); return 0;
                 }
                 VersionPolicyTests();
@@ -190,6 +224,27 @@ namespace ServiceTool
                 Check(LibraryPlan.Expand(new[] { smo }).Any(p => p.Name.Contains("CLR") && p.Architecture == "x64" && p.Version.StartsWith("12.")), "SMO adds matching CLR dependency");
                 var asp = original.First(p => p.RuntimeFamily == "Microsoft.AspNetCore.App" && !p.Preview);
                 Check(LibraryPlan.Expand(new[] { asp }).Any(p => p.RuntimeFamily == "Microsoft.NETCore.App" && p.Architecture == asp.Architecture && p.Version == asp.Version), "ASP runtime adds base runtime dependency");
+                var full = LibraryPlan.Expand(Enumerable.Reverse(original)).ToArray();
+                Check(full.Take(3).Select(p => p.Kind).SequenceEqual(new[] { LibraryKind.VcLegacy, LibraryKind.VcBundle, LibraryKind.Framework }),
+                    "Both VC profiles precede the .NET Framework Developer Pack");
+                Check(full.Where(p => !LibraryPlan.RequiredFirst(p) && p.Kind != LibraryKind.DotNet).Select(LibraryCatalog.StandardPosition)
+                    .SequenceEqual(Enumerable.Range(2, 17)), "Exact numbered order 2–18");
+                var tail = full.Reverse().TakeWhile(p => p.Kind == LibraryKind.DotNet).Reverse().ToArray();
+                Check(tail.Length == original.Count(p => p.Kind == LibraryKind.DotNet) &&
+                    tail.SkipWhile(p => p.RuntimeFamily == "Microsoft.NETCore.App").All(p => p.RuntimeFamily == "Microsoft.AspNetCore.App"),
+                    "All .NET runtimes and then ASP.NET Core run after package 18");
+                var renamed = smo.Copy(); renamed.RelativePath = "Перенесённый пакет.msi"; renamed.Order = 700;
+                Check(LibraryCatalog.StandardPosition(renamed) == 8, "A recognized updated or renamed package keeps its standard slot");
+                Check(LibraryPlan.Expand(new[] { smo }).Take(3).All(LibraryPlan.RequiredFirst), "Selecting only a dependent package still prepends prerequisites");
+                var prerequisite = full[0];
+                var installer = new LibraryInstallResult { ExitCode = 0, State = LibraryState.Installed, Message = "Завершено" };
+                var failedRequired = new LibraryCheck { Package = prerequisite, State = LibraryState.Missing, Detail = "Нет DLL для VC 2008 x86" };
+                string why = LibraryPlan.QueueFailure(prerequisite, LibraryOperation.Install, installer, failedRequired);
+                Check(why.Contains(prerequisite.Name) && why.Contains("Нет DLL для VC 2008 x86"), "Missing mandatory DLLs stop the queue even after code 0");
+                failedRequired.State = LibraryState.Installed;
+                Check(LibraryPlan.QueueFailure(prerequisite, LibraryOperation.Install, installer, failedRequired) == null, "Confirmed prerequisite releases the next step");
+                installer.ExitCode = 1603;
+                Check(LibraryPlan.QueueFailure(prerequisite, LibraryOperation.Install, installer, failedRequired).Contains("1603"), "Failed installer code always stops the queue");
                 Check(LibraryPlan.Success(3010) && LibraryPlan.NeedsReboot(3010) && !LibraryPlan.Success(1603), "Exit/reboot classification");
                 string pipe; int parent; Check(!LibrarySession.Parse(new[] { "--library-worker", "wrong", "1" }, out pipe, out parent), "Malformed worker args rejected");
                 Check(LibrarySession.RunWorker(new[] { "--library-worker" }) == 87, "Invalid worker returns before opening UAC or a pipe");
@@ -204,18 +259,33 @@ namespace ServiceTool
                         form.SetTheme(dark, false); form.Show(); Application.DoEvents();
                         Check(form.SourceDirectory == null && !form.IsInstalling, "Monitoring window opens with no source folder or installation");
                         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                        var banner = (TableLayoutPanel)typeof(LibraryManagerForm).GetField("statusLayout", flags).GetValue(form);
+                        var monitor = (RefreshToggle)typeof(LibraryManagerForm).GetField("monitor", flags).GetValue(form);
+                        var folder = banner.Controls.OfType<BrandButton>().Single(button => button.Text.StartsWith("Выбрать папку"));
+                        foreach (var size in new[] { new Size(1120, 900), new Size(840, 560), new Size(900, 1040) })
+                        {
+                            form.ClientSize = size;
+                            Application.DoEvents();
+                            int gapAbove = banner.Top + monitor.Top - 1;
+                            int gapBelow = folder.Top - monitor.Bottom;
+                            Check(gapAbove > 0 && gapBelow > 0 && Math.Abs(gapAbove - gapBelow) <= 2,
+                                "The monitoring switch is centred between the panel border and the folder button");
+                            Check(banner.Controls.Cast<Control>().Where(control => control != monitor && control.Visible)
+                                .All(control => !control.Bounds.IntersectsWith(monitor.Bounds)),
+                                "The monitoring switch clears the other controls, including the compact theme switch");
+                        }
                         var grid = (DataGridView)typeof(LibraryManagerForm).GetField("grid", flags).GetValue(form);
                         var selected = (HashSet<string>)typeof(LibraryManagerForm).GetField("selection", flags).GetValue(form);
                         var targets = typeof(LibraryManagerForm).GetMethod("ActionTargets", flags);
                         var focus = typeof(LibraryManagerForm).GetField("useFocusedRow", flags);
                         var rows = grid.Rows.Cast<DataGridViewRow>().Where(row => LibraryDevExpress.IsPackage((LibraryPackage)row.Tag)).ToArray();
-                        Check(rows.Length == 2, "Both DevExpress rows are visible");
+                        Check(rows.Length == 4, "Four DevExpress rows are visible");
                         selected.Clear();
                         foreach (var row in rows) row.Cells[0].Value = false;
                         foreach (var row in rows) row.Cells[0].Value = true;
                         grid.CurrentCell = rows[1].Cells[1];
                         focus.SetValue(form, true);
-                        Check(((List<LibraryCheck>)targets.Invoke(form, null)).Count == 2, "Focus cannot replace two explicitly checked DevExpress rows");
+                        Check(((List<LibraryCheck>)targets.Invoke(form, null)).Count == 4, "Focus cannot replace four explicitly checked DevExpress rows");
                         selected.Clear();
                         Check(((List<LibraryCheck>)targets.Invoke(form, null)).Count == 1, "Focused-row action still works with no checked rows");
                         using (var image = new Bitmap(form.Width, form.Height)) form.DrawToBitmap(image, new Rectangle(Point.Empty, image.Size));

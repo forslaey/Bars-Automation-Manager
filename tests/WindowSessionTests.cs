@@ -44,7 +44,7 @@ namespace ServiceTool
      hub.OpenModule(()=>new SoftwareManagerForm(true));Pump();var software=(SoftwareManagerForm)context.CurrentWindow;
      software.WindowState=FormWindowState.Maximized;Pump();
      var grid=Children(software).OfType<ServiceGrid>().Single();grid.Rows[0].Cells[0].Value=false;grid.CurrentCell=grid.Rows[2].Cells[1];
-     var journal=Children(software).OfType<JournalTextBox>().Single();journal.AppendText("SESSION-MARKER");
+     var journal=(JournalTextBox)typeof(SoftwareManagerForm).GetField("journal",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(software);journal.AppendText("SESSION-MARKER");
      Back(software);Check(((Form)context.CurrentWindow).WindowState==FormWindowState.Maximized,"Launcher maximized session retained");
      ((ManagerHub)context.CurrentWindow).OpenModule(()=>new SoftwareManagerForm(true));Pump();
      Check(Object.ReferenceEquals(context.CurrentWindow,software),"Module identity retained");
@@ -71,7 +71,7 @@ namespace ServiceTool
     }
     using(var context=new ManagerApplicationContext(()=>new MainForm(null,true))) {
      var services=(MainForm)context.CurrentWindow;
-     var journal=Children(services).OfType<JournalTextBox>().Single();Back(services);
+     var journal=(JournalTextBox)typeof(MainForm).GetField("log",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(services);Back(services);
      typeof(MainForm).GetMethod("PostLog",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).Invoke(services,new object[]{"HIDDEN-SERVICE-RESULT"});Pump();
      Check(journal.Text.Contains("HIDDEN-SERVICE-RESULT"),"Hidden service operation result preserved in journal");services.Close();context.CurrentWindow.Close();Pump();
     }

@@ -7,6 +7,23 @@ namespace ServiceTool
  internal static class BundleFailureTests
  {
   static int count;static string root;
+
+  // Set directory metadata using Windows sharing flags compatible with an active change notification.
+  [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+  static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share,
+      IntPtr security, uint disposition, uint flags, IntPtr template);
+  [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool SetFileTime(Microsoft.Win32.SafeHandles.SafeFileHandle file, IntPtr created, IntPtr accessed, ref long written);
+  static void RestoreDirectoryTime(string directory, DateTime timestamp)
+  {
+   const uint writeAttributes=0x100, shareReadWriteDelete=7, openExisting=3, backupSemantics=0x02000000;
+   using (var handle=CreateFile(directory,writeAttributes,shareReadWriteDelete,IntPtr.Zero,openExisting,backupSemantics,IntPtr.Zero))
+   {
+    long time=timestamp.ToFileTimeUtc();
+    if(handle.IsInvalid || !SetFileTime(handle,IntPtr.Zero,IntPtr.Zero,ref time))
+     throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+   }
+  }
   static void Check(bool ok,string name){if(!ok)throw new Exception(name);count++;}
   static void Reject(Action action,string name){bool denied=false;try{action();}catch(IOException){denied=true;}catch(UnauthorizedAccessException){denied=true;}catch(OperationCanceledException){denied=true;}Check(denied,name);}
   static string FileIn(string name,string text){string p=Path.Combine(root,name);Directory.CreateDirectory(Path.GetDirectoryName(p));File.WriteAllText(p,text);return p;}
@@ -15,6 +32,19 @@ namespace ServiceTool
     string old=FileIn(Guid.NewGuid()+"/file.exe","original"),part=FileIn(Guid.NewGuid()+"/file.part","new");string hash=YandexBundleSource.Hash(old,CancellationToken.None);
     using(var cts=new CancellationTokenSource())Reject(()=>BundlePublication.Publish(part,old,hash,cts.Token,stage=>{if(stage==failure){if(cancel)cts.Cancel();else throw new IOException("Injected volume failure");}}),"Failure/cancel at "+failure);
     Check(File.ReadAllText(old)=="original"&&File.ReadAllText(part)=="new","Rollback preserves both copies");
+   }
+   string indexed = Path.Combine(root,"indexed");
+   Directory.CreateDirectory(indexed);
+   using (var cache = new BundleMaintenance.IdentityCache())
+   {
+    Check(!BundleMaintenance.PackageFiles(indexed,CancellationToken.None,cache).Any(),"Fresh publication index");
+    DateTime timestamp = Directory.GetLastWriteTimeUtc(indexed);
+    string added = FileIn(Path.Combine("indexed", "newer.exe"), "new member");
+    RestoreDirectoryTime(indexed,timestamp);
+    Check(BundleMaintenance.PackageFiles(indexed,CancellationToken.None,cache).Contains(added),"New file is found even with restored directory time");
+    File.Delete(added);
+    RestoreDirectoryTime(indexed,timestamp);
+    Check(!BundleMaintenance.PackageFiles(indexed,CancellationToken.None,cache).Any(),"Deleted file leaves the publication index");
    }
    string destination=FileIn("locked/file.exe","original"),source=FileIn("locked/file.part","new");string expected=YandexBundleSource.Hash(destination,CancellationToken.None);
    using(var held=new FileStream(destination,FileMode.Open,FileAccess.Read,FileShare.Read))Reject(()=>BundlePublication.Publish(source,destination,expected,CancellationToken.None,null),"Locked destination rejected");
@@ -44,8 +74,8 @@ namespace ServiceTool
    Check(!new BundleReceipts(receiptRoot).CanReplace(file,file.Sha256),"Malicious receipt denied");
    File.WriteAllText(receipt,"broken");Check(!new BundleReceipts(receiptRoot).CanReplace(file,file.Sha256),"Corrupt receipt denied");
    string repaired=BundlePublication.Record(receiptRoot,file,null);Check(repaired==null,"Corrupt receipt repair: "+repaired);
-   FileIn("nested/other/new.exe","fixture");FileIn("_tools/private/tool.exe","keep");FileIn(".bars-download/hidden.exe","keep");
-   var files=BundleMaintenance.PackageFiles(root,CancellationToken.None).ToArray();Check(files.Any(p=>p.EndsWith("new.exe")),"Recursive package discovery");Check(!files.Any(p=>p.Contains("_tools")||p.Contains(".bars-download")),"Reserved trees excluded");
+   FileIn("nested/other/new.exe","fixture");FileIn("_tools/private/tool.exe","keep");FileIn(".bars-download/hidden.exe","keep");FileIn(".bars-resume/hidden.exe","keep");
+   var files=BundleMaintenance.PackageFiles(root,CancellationToken.None).ToArray();Check(files.Any(p=>p.EndsWith("new.exe")),"Recursive package discovery");Check(!files.Any(p=>p.Contains("_tools")||p.Contains(".bars-download")||p.Contains(".bars-resume")),"Reserved trees excluded");
    using(var cts=new CancellationTokenSource()){cts.Cancel();Reject(()=>BundleMaintenance.PackageFiles(root,cts.Token).ToArray(),"Cancelled recursive traversal");}
    Console.WriteLine("PASS: "+count+" deterministic publication/receipt/media failure assertions. Inert temporary files only.");return 0;
   }catch(Exception ex){Console.Error.WriteLine(ex);return 1;}}

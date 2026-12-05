@@ -40,7 +40,14 @@ namespace ServiceTool
                         form.Show();form.ClientSize=new Size(2400,1800);Application.DoEvents();form.PerformLayout();Application.DoEvents();Caption(form,dark);
                         var root=Children(form).OfType<TableLayoutPanel>().First();
                         var logo=Children(form).OfType<PictureBox>().First();
-                        Check(root.PointToClient(logo.PointToScreen(Point.Empty)).Y>=20,"Logo top inset: "+form.GetType().Name);
+                        int logoTop = root.PointToClient(logo.PointToScreen(Point.Empty)).Y;
+                        int minimumLogoTop = form is ManagerHub ? root.Padding.Top : 20;
+                        if (logo.Visible)
+                            Check(logoTop >= minimumLogoTop, "Visible logo top inset in " + form.GetType().Name + ": " + logoTop);
+                        else
+                            Check(!(form is ManagerHub) && form.ClientSize.Height * 96F / form.DeviceDpi < 770 &&
+                                Children(form).OfType<ThemeToggleButton>().Any(toggle => toggle.Visible),
+                                "Only a compact module can hide its logo, with the theme switch available: " + form.GetType().Name);
                         if(i<4)
                         {
                             var title=Children(form).OfType<Label>().Single(l=>l.Text==names[i]);

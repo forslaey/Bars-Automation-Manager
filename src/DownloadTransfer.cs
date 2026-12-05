@@ -4,10 +4,10 @@ namespace ServiceTool
 {
     internal static class DownloadTransfer
     {
-        internal static long Copy(Stream input, Stream output, long length, long limit, Action cancel, Action<TransferProgress> report, string file)
+        internal static long Copy(Stream input, Stream output, long length, long limit, Action cancel, Action<TransferProgress> report, string file,long offset=0)
         {
             long bytes = 0; var buffer = new byte[65536];
-            Action publish = () => { if(report != null) report(new TransferProgress { Stage="Скачивание", File=file, Bytes=bytes, Total=Math.Max(0,length) }); };
+            Action publish = () => { if(report != null) report(new TransferProgress { Stage=offset==0?"Скачивание":"Докачивание", File=file, Bytes=offset+bytes, NetworkBytes=bytes, Total=length<0?0:offset+length }); };
             cancel(); publish();
             while(true)
             {

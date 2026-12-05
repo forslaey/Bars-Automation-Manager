@@ -21,6 +21,37 @@ namespace ServiceTool
         { foreach (Control child in parent.Controls) { yield return child; foreach (var nested in Children(child)) yield return nested; } }
         private static void Show(Form form)
         { form.ShowInTaskbar = false; form.StartPosition = FormStartPosition.Manual; form.Location = new Point(-20000, -20000); form.Show(); Application.DoEvents(); }
+        private static void CheckToolSources()
+        {
+            const string backup = "Резервное копирование БД Барса.zip";
+            const string remote = "Fiddler.zip";
+            var packages = new[] {
+                new ToolsWorkspaceGrid.LocalPackage { Name=backup, Exists=true, Executables=new string[0] },
+                new ToolsWorkspaceGrid.LocalPackage { Name=remote, Executables=new string[0] }
+            };
+            using(var workspace=new ToolsWorkspaceGrid())
+            {
+                var catalog=new Dictionary<string,Tuple<string,bool,bool>>(StringComparer.OrdinalIgnoreCase);
+                workspace.LoadRows(packages.Take(1).ToArray(),catalog);
+                Check((string)workspace.Grid.Rows[0].Cells[2].Value=="Локальный комплект",
+                    "Desktop extraction is not part of the backup package's local source label");
+                Check(workspace.Grid.Rows[0].Cells[1].ToolTipText.Contains("рабочий стол"),
+                    "The backup package still explains its extraction destination");
+                catalog[backup]=Tuple.Create("Яндекс Диск",true,false);
+                catalog[remote]=Tuple.Create("Яндекс Диск",false,true);
+                workspace.LoadRows(packages,catalog);
+                Check((string)workspace.Grid.Rows[0].Cells[2].Value=="Локальный комплект / Яндекс Диск" &&
+                    (string)workspace.Grid.Rows[1].Cells[2].Value=="Яндекс Диск",
+                    "A matching copy keeps both sources and a remote-only package shows one source");
+                catalog[backup]=Tuple.Create("Google Диск",false,true);
+                workspace.LoadRows(packages,catalog);
+                var cell=workspace.Grid.Rows[0].Cells[2];
+                Check((string)cell.Value=="Локальный комплект / Google Диск" &&
+                    cell.ToolTipText.Contains("не подтверждено"),
+                    "Changing clouds refreshes the source without declaring different copies identical");
+            }
+        }
+
         [STAThread] public static int Main(string[] args)
         {
             if (args.Length == 1 && args[0] == "--token")
@@ -33,7 +64,16 @@ namespace ServiceTool
             string temp = Path.Combine(Path.GetTempPath(), "bars-utilities-test-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(temp);
             try
             {
-                Check(WindowsComponents.Profiles.Length == 3 && WindowsComponents.Profiles[0].Features.Length == 27, "Three logical rows and exact 27-feature IIS profile");
+                CheckToolSources();
+                Check(WindowsComponents.Profiles.Length == 4 && WindowsComponents.Profiles[0].Features.Length == 27, "Four logical rows and exact 27-feature IIS profile");
+                Check(WindowsComponents.Resolve(WindowsComponents.NetFx3).SequenceEqual(new[] { "NetFx3" }), "NetFx3 is an independent feature");
+                string offline = Directory.CreateDirectory(Path.Combine(temp, "носитель 'Windows'", "sources", "sxs")).FullName;
+                File.WriteAllText(Path.Combine(offline, "Microsoft-Windows-NetFx3-OnDemand-Package.cab"), "inert fixture");
+                string script = WindowsComponents.EnableScript(WindowsComponents.NetFx3, offline);
+                Check(script.Contains(offline.Replace("'", "''")) && script.Contains("-LimitAccess") &&
+                    !WindowsComponents.EnableScript(WindowsComponents.NetFx3).Contains("-LimitAccess"), "Offline source is literal and does not fall back online");
+                Check(ManagerSystemActions.IsReadOnly("initial-settings", "query:power") &&
+                    !ManagerSystemActions.IsReadOnly("initial-settings", "apply:power"), "Only the read side ignores the installation gate");
                 Check(WindowsComponents.Resolve("iis,tftp").Contains("IIS-LegacyScripts") && !WindowsComponents.Resolve("iis").Contains("IIS-ASPNET45"), "IIS management compatibility preserved without unrelated ASP.NET");
                 Reject(() => WindowsComponents.Resolve("iis;Start-Process evil"), "Reject command injection");
                 Reject(() => WindowsComponents.Resolve("iis,iis"), "Reject duplicate selection");
@@ -143,9 +183,12 @@ namespace ServiceTool
                     var buttons = Children(form).OfType<BrandButton>().ToArray();
                     foreach (var button in buttons)
                     {
-                        Check(button.Height >= 35, "Useful button height at each scale");
+                        Check(button.Height >= 35, "Minimum button height in " + form.GetType().Name +
+                            " at " + scale + ": " + button.Text + " " + button.Bounds + " within " + button.Parent.ClientRectangle);
                         Check(button.Parent.ClientRectangle.Contains(button.Bounds), "Button '" + button.Text + "' " + button.Bounds + " stays inside " + button.Parent.ClientRectangle + " of " + button.Parent.GetType().Name + " in " + form.GetType().Name + " at " + scale);
-                        foreach (string line in button.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)) Check(TextRenderer.MeasureText(line, button.Font).Width <= button.Width - 8, "Each action line fits horizontally: '" + line + "' needs " + TextRenderer.MeasureText(line, button.Font).Width + " of " + button.Width + " in " + form.GetType().Name + " at " + scale);
+                        using (var graphics = button.CreateGraphics())
+                            Check(button.MeasureCaptionHeight(graphics) <= button.Height,
+                                "Wrapped action caption fits: " + button.Text + " in " + form.GetType().Name + " at " + scale);
                     }
                     if (form is ManagerHub)
                     {
@@ -153,7 +196,7 @@ namespace ServiceTool
                         var actions = cards.Select(c => Children(c).OfType<BrandButton>().Single()).ToArray();
                         Check(actions.Max(b => b.Width)-actions.Min(b => b.Width)<=4 && actions.Select(b => b.Height).Distinct().Count() == 1, "All launch actions equal size");
                         Check(actions.Any(b => b.Text == "Прикладные программы"), "Programs module is its own launcher card");
-                        Check(buttons.Count(b => b.AccessibleName == "О программе") == 1, "About stays in the launcher only");
+                        Check(Children(form).OfType<Button>().Count(b => b.AccessibleName == "О программе") == 1, "About stays in the launcher only");
                     }
                     else
                     {
@@ -165,6 +208,8 @@ namespace ServiceTool
                         var labels = Children(form).OfType<Label>().ToArray();
                         var telnet = labels.First(l => l.Text.Contains("fiLinn")); var iis = labels.First(l => l.Text.Contains("арендаторов"));
                         Check(telnet.PointToScreen(Point.Empty).Y < iis.PointToScreen(Point.Empty).Y, "Telnet/TFTP block placed above IIS");
+                        var netFx3 = Children(form).OfType<BrandCheckBox>().Single(row => row.Text == ".NET Framework 3.5");
+                        Check(netFx3.Height >= 35 && netFx3.Parent.ClientRectangle.Contains(netFx3.Bounds), "NetFx3 has a full selectable row");
                         Check(form.ClientSize.Width <= 760 * scale * form.CurrentAutoScaleDimensions.Width/96F + 1 && form.ClientSize.Height <= 590 * scale * form.CurrentAutoScaleDimensions.Width/96F + 1, "Components window is compact");
                         Check(buttons.Any(b => b.Text == "Проверить компоненты") && buttons.Count(b => b.Text.StartsWith("Установить") || b.Text.StartsWith("Удалить")) == 1, "Exactly two actions: check and install/remove");
                     }

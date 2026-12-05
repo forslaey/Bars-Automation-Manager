@@ -16,6 +16,16 @@ namespace ServiceTool
         protected DownloadProgressView OperationView;
         private bool busy, closeAfterOperation;
         protected bool ClosingAfterOperation { get { return closeAfterOperation; } }
+        protected virtual bool CancelSettingsOnClose { get { return false; } }
+
+        protected void RequestSettingsCancellation()
+        {
+            if (CancelRequested) return;
+            CancelRequested = true;
+            if (Session != null) Session.Cancel();
+            Activity.Text = "Отменяем оставшиеся шаги. Текущая операция Windows может завершиться.";
+            if (OperationView != null) OperationView.Stage(Activity.Text);
+        }
         protected bool Busy
         {
             get { return busy; }
@@ -55,6 +65,11 @@ namespace ServiceTool
             {
                 if (!Busy) return;
                 if(Scanning){CancelRequested=true;if(Session!=null)Session.Cancel();Busy=false;return;}
+                if (CancelSettingsOnClose)
+                {
+                    RequestSettingsCancellation();
+                    return;
+                }
                 e.Cancel = true;
                 if (closeAfterOperation) return;
                 if (!ModuleNavigation.ExitConfirmed && BrandMessageBox.ConfirmStop(this, "Действие Windows нужно завершить. Закрыть окно после завершения?") != DialogResult.Yes) return;
@@ -63,22 +78,36 @@ namespace ServiceTool
         }
         protected virtual void Progress(string text)
         {
-            if (IsDisposed || !IsHandleCreated) return;
+            if (IsDisposed || !IsHandleCreated || CancelRequested) return;
             long revision=OperationView==null?0:OperationView.OperationRevision;
-            try { BeginInvoke((MethodInvoker)delegate { if (!IsDisposed&&Busy&&(OperationView==null||OperationView.OperationRevision==revision)) Activity.Text = text; }); } catch (InvalidOperationException) { }
+            try { BeginInvoke((MethodInvoker)delegate { if (!IsDisposed&&!CancelRequested&&Busy&&(OperationView==null||OperationView.OperationRevision==revision)) Activity.Text = text; }); } catch (InvalidOperationException) { }
         }
         protected async Task<LibraryInstallResult> Execute(string action, string data, string path)
         {
-            bool readOnly = action == "features-query" || action == "initial-settings" && data.StartsWith("query:", StringComparison.Ordinal);
-            using (readOnly ? null : await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingMessage), () => CancelRequested))
+            bool independent = ManagerSystemActions.IsReadOnly(action, data);
+            using (independent ? null : await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingMessage), () => CancelRequested))
             using (LibrarySession session = await Task.Run(() => LibrarySession.Start(() => CancelRequested)))
-            { Session = session; try { return await Task.Run(() => session.ExecuteSystem(action, data, path, CaptureProgress())); } finally { Session = null; } }
+            { Session = session; try { if (CancelRequested) session.Cancel(); return await Task.Run(() => session.ExecuteSystem(action, data, path, CaptureProgress())); } finally { Session = null; } }
+        }
+
+        protected static async Task<LibraryInstallResult> ApplyWallpaperProfiles(string path)
+        {
+            // Profile updates are independent of MSI queues and the settings scan.
+            string currentSid;
+            using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+                currentSid = identity.User.Value;
+            using (await WindowsOperationQueue.EnterAsync(delegate { }, resource: WindowsOperationQueue.Resource.Wallpaper,
+                owner: "обои для профилей Windows"))
+            using (LibrarySession session = await Task.Run(() => LibrarySession.Start()))
+                return await Task.Run(() => session.ExecuteSystem("wallpaper-apply", currentSid, path, ignored => { }));
         }
         // Runs several privileged actions inside one elevation prompt.
         protected async Task<List<LibraryInstallResult>> ExecuteAll(IList<string[]> steps, Action<LibraryInstallResult> completed = null)
         {
             var results = new List<LibraryInstallResult>();if(OperationView!=null)OperationView.SetWork(steps.Count);
-            using (await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingMessage), () => CancelRequested))
+            var resource = CancelSettingsOnClose ? WindowsOperationQueue.Resource.Settings : WindowsOperationQueue.Resource.WindowsFeatures;
+            using (await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingFor(resource)),
+                () => CancelRequested, resource, Text))
             using (LibrarySession session = await Task.Run(() => LibrarySession.Start(() => CancelRequested)))
             {
                 Session = session;
@@ -86,7 +115,9 @@ namespace ServiceTool
                 {
                     foreach (var step in steps)
                     {
+                        if (CancelRequested) throw new OperationCanceledException();
                         var result = await Task.Run(() => session.ExecuteSystem(step[0], step[1], step[2], CaptureProgress()));
+                        if (CancelRequested) throw new OperationCanceledException();
                         results.Add(result);if(OperationView!=null&&LibraryPlan.Success(result.ExitCode))OperationView.CompleteStep();
                         if (completed != null) completed(result);
                     }
@@ -96,7 +127,7 @@ namespace ServiceTool
             return results;
         }
         protected virtual bool UseHelperProgress { get { return true; } }
-        Action<string> CaptureProgress(){if(!UseHelperProgress)return text=>{};long revision=OperationView==null?0:OperationView.OperationRevision;var report=OperationView==null?(Action<string>)(text=>{}):OperationView.OperationReporter;return text=>{if(OperationView!=null&&OperationView.OperationRevision!=revision)return;report(text);Progress(OperationView==null?text:OperationView.Snapshot.Stage);};}
+        Action<string> CaptureProgress(){if(!UseHelperProgress)return text=>{};long revision=OperationView==null?0:OperationView.OperationRevision;var report=OperationView==null?(Action<string>)(text=>{}):OperationView.OperationReporter;return text=>{if(IsDisposed||CancelRequested||(OperationView!=null&&OperationView.OperationRevision!=revision))return;report(text);Progress(OperationView==null?text:OperationView.Snapshot.Stage);};}
         protected override void OnThemeChanged(){base.OnThemeChanged();if(OperationView!=null){OperationView.Palette=Colors;OperationView.Invalidate();}}
         protected void Failure(Exception ex) { Activity.Text = "Не выполнено."; if(OperationView!=null)OperationView.FinishOperation("Не выполнено: "+ex.Message,failed:true);if (!ClosingAfterOperation) BrandMessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         protected async Task Restart()
@@ -114,6 +145,7 @@ namespace ServiceTool
         }
         private readonly List<Row> rows = new List<Row>();
         private readonly BrandButton check, action;
+        private static readonly Size WindowSize = new Size(650, 590);
         private Dictionary<string, string> states = new Dictionary<string, string>();
         private readonly bool preview;
         internal bool RestartRequired { get; private set; }
@@ -132,7 +164,7 @@ namespace ServiceTool
         }
         internal WindowsFeaturesForm(bool previewMode, bool returnToComponents = false) : base("Компоненты Windows", new Size(760, 590))
         {
-            HideThemeSelector();Root.RowStyles[0].Height=60;MinimumSize=new Size(0,0);ClientSize=new Size(650,500);MinimumSize=SizeFromClientSize(ClientSize);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;
+            HideThemeSelector();Root.RowStyles[0].Height=60;MinimumSize=new Size(0,0);ClientSize=WindowSize;MinimumSize=SizeFromClientSize(ClientSize);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;
             ReturnToParent = returnToComponents;
             if (ReturnToParent) Back.Text = "Назад";
             preview = previewMode;
@@ -163,7 +195,6 @@ namespace ServiceTool
                 int index = list.Controls.Count;
                 card.Controls.Add(content); list.Controls.Add(card, 0, index);
             }
-            // Two short rows (Telnet, TFTP) share the upper band; the single IIS row takes the rest.
             list.RowStyles.Clear();
             foreach (var group in WindowsComponents.GroupOrder)
                 list.RowStyles.Add(new RowStyle(SizeType.Absolute, 54+42*WindowsComponents.InGroup(group).Length));
@@ -172,7 +203,7 @@ namespace ServiceTool
             actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); actions.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             check = Button("Проверить компоненты", false); check.Click += async delegate { await Check(); }; actions.Controls.Add(check, 0, 0);
             action = Button("Установить выбранные", true); action.Margin = Padding.Empty; action.Enabled = false; action.Click += async delegate { await Apply(); }; actions.Controls.Add(action, 1, 0);
-            Body.Controls.Add(actions, 0, 2); LimitContent(new Size(650,500)); SetTheme(Colors.Dark, false);
+            Body.Controls.Add(actions, 0, 2); LimitContent(WindowSize); SetTheme(Colors.Dark, false);
             Shown += async delegate
             {
                 if (preview)
@@ -190,7 +221,9 @@ namespace ServiceTool
             foreach (var row in rows)
             {
                 var state = states.Count == 0 ? WindowsComponents.ComponentState.Unknown : WindowsComponents.Classify(row.Profile, states);
-                row.Status.Text = states.Count == 0 ? "Не проверено" : WindowsComponents.Status(row.Profile, states);
+                row.Status.Text = states.Count == 0 ? "Не проверено" :
+                    row.Profile.Id == WindowsComponents.NetFx3 && state == WindowsComponents.ComponentState.Unavailable
+                    ? "Нужен установщик Microsoft" : WindowsComponents.Status(row.Profile, states);
                 // Installed rows stay selectable so the same window can remove them.
                 row.Choice.Enabled = !Busy && (state == WindowsComponents.ComponentState.Missing || state == WindowsComponents.ComponentState.Partial || state == WindowsComponents.ComponentState.Installed);
                 if (!row.Choice.Enabled) row.Choice.Checked = false;
@@ -219,16 +252,33 @@ namespace ServiceTool
             if (Busy || preview) return;
             var selected = rows.Where(r => r.Choice.Enabled && r.Choice.Checked).ToArray();
             if (selected.Length == 0) { Activity.Text = "Отметь компоненты."; return; }
-            var install = String.Join(",", selected.Where(r => WindowsComponents.Classify(r.Profile, states) != WindowsComponents.ComponentState.Installed).Select(r => r.Profile.Id));
+            var installIds = selected.Where(r => WindowsComponents.Classify(r.Profile, states) != WindowsComponents.ComponentState.Installed).Select(r => r.Profile.Id).ToArray();
+            string install = String.Join(",", installIds.Where(id => id != WindowsComponents.NetFx3));
+            bool installNetFx3 = installIds.Contains(WindowsComponents.NetFx3);
+            bool anyInstall = installIds.Length > 0;
             var remove = String.Join(",", selected.Where(r => WindowsComponents.Classify(r.Profile, states) == WindowsComponents.ComponentState.Installed).Select(r => r.Profile.Id));
-            string question = install.Length > 0 && remove.Length > 0 ? "Установить одни и удалить другие выбранные компоненты Windows?"
-                : install.Length > 0 ? "Установить выбранные компоненты Windows? Может потребоваться доступ к Windows Update или установочному носителю."
+            string question = anyInstall && remove.Length > 0 ? "Установить одни и удалить другие выбранные компоненты Windows?"
+                : anyInstall ? "Установить выбранные компоненты Windows? Может потребоваться доступ к Windows Update или установочному носителю."
                 : "Удалить выбранные компоненты Windows? Зависящие от них приложения перестанут работать.";
             if (BrandMessageBox.Show(this, question + "\r\nАвтоматическая перезагрузка не выполняется.", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            string netFxSource = "";
+            if (installNetFx3)
+            {
+                var choice = BrandMessageBox.Show(this, "Выбрать папку sources\\sxs с установочного носителя этой версии Windows?\r\n«Нет» разрешает Windows использовать настроенные источники компонентов.",
+                    ".NET Framework 3.5", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                if (choice == DialogResult.Cancel) return;
+                if (choice == DialogResult.Yes)
+                using (var picker = new FolderBrowserDialog { Description = "Выбери папку sources\\sxs", SelectedPath = Path.GetPathRoot(Environment.SystemDirectory), ShowNewFolderButton = false })
+                {
+                    if (ScopedDialogs.Show(this, picker) != DialogResult.OK) return;
+                    netFxSource = picker.SelectedPath;
+                }
+            }
             Lock(true); bool restart = false;
             try
             {
                 var steps = new List<string[]>();
+                if (installNetFx3) steps.Add(new[] { "features-enable", WindowsComponents.NetFx3, netFxSource });
                 if (install.Length > 0) steps.Add(new[] { "features-enable", install, "" });
                 if (remove.Length > 0) steps.Add(new[] { "features-disable", remove, "" });
                 var results = await ExecuteAll(steps, result => RecordRestartResults(new[] { result }));
@@ -263,7 +313,8 @@ namespace ServiceTool
         private async Task<LibraryInstallResult> Execute(string action,string data,string path)
         {
             var report=ToolProgress.OperationReporter;
-            using(await WindowsOperationQueue.EnterAsync(()=>report(WindowsOperationQueue.WaitingMessage),()=>CancelRequested))
+            using (await WindowsOperationQueue.EnterAsync(() => report(WindowsOperationQueue.WaitingFor(WindowsOperationQueue.Resource.Tools)),
+                () => CancelRequested, WindowsOperationQueue.Resource.Tools, "обработка комплекта утилит"))
             using(var session=await Task.Run(()=>LibrarySession.Start(()=>CancelRequested)))
             {
                 Session=session;
@@ -334,22 +385,27 @@ namespace ServiceTool
         private async Task Deploy(string packageSource,string[] packages,Dictionary<string,HashSet<string>> shortcutSelection,DownloadProgressView progress)
         {
             if(preview||packages.Length==0)return;
-            string target;
+            bool hasOrdinaryPackages=packages.Any(package=>!ToolsDeployment.IsDesktopPackage(package));
+            string target=null;
             try
             {
-                target=ToolsDeployment.TargetFolder(ToolDestination.Text);
-                string from=Path.GetFullPath(packageSource).TrimEnd((char)92)+(char)92;
-                string to=target.TrimEnd((char)92)+(char)92;
-                if(from.StartsWith(to,StringComparison.OrdinalIgnoreCase)||to.StartsWith(from,StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Папка комплекта и путь распаковки должны быть раздельными.");
-                ToolsDeployment.SafePath(target);
+                if(hasOrdinaryPackages)
+                {
+                    target=ToolsDeployment.TargetFolder(ToolDestination.Text);
+                    string from=Path.GetFullPath(packageSource).TrimEnd((char)92)+(char)92;
+                    string to=target.TrimEnd((char)92)+(char)92;
+                    if(from.StartsWith(to,StringComparison.OrdinalIgnoreCase)||to.StartsWith(from,StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Папка комплекта и путь распаковки должны быть раздельными.");
+                    ToolsDeployment.SafePath(target);
+                }
             }
             catch(Exception ex){progress.Stage(OperationMessage.FinishSentence(ex.Message),failed:true);return;}
 
 
             CancelRequested=false;progress.BeginOperation("Подготавливаем распаковку…");
             archiveCancellation=new System.Threading.CancellationTokenSource();
-            ToolProgress.SetWork(3+packages.Count(name=>ToolArchives.Supports(name)&&File.Exists(Path.Combine(packageSource,name))));
+            ToolProgress.SetWork((hasOrdinaryPackages ? 3 : 0)+packages.Count(name=>ToolsDeployment.IsDesktopPackage(name)||
+                ToolArchives.Supports(name)&&File.Exists(Path.Combine(packageSource,name))));
             try
             {
                 var folders=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -358,10 +414,26 @@ namespace ServiceTool
                 var launchers=new List<BarsTool>();
                 var missingShortcuts=new List<string>();
                 var cleanupWarnings=new List<string>();
-                var destinations=await Task.Run(()=>ArchiveDestinations(packageSource),archiveCancellation.Token);
+                var token=archiveCancellation.Token;
+                string desktop=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string desktopResult=null;
+                var destinations=hasOrdinaryPackages ? await Task.Run(()=>ArchiveDestinations(packageSource),token) : null;
                 foreach(string package in packages)
                 {
                     string path=YandexBundleSource.LocalPath(packageSource,"/"+package);
+                    if(ToolsDeployment.IsDesktopPackage(package))
+                    {
+                        var report=ToolProgress.OperationReporter;
+                        bool unpacked=await Task.Run(()=>ToolsDeployment.DeployDesktopPackage(path,desktop,token,status=>
+                        {
+                            if(status.CleanupWarning){cleanupWarnings.Add(status.Stage);return;}
+                            report(status.Stage);
+                        }),token);
+                        desktopResult=unpacked ? "Папка «Резервное копирование БД Барса» распакована на рабочий стол." :
+                            "Папка «Резервное копирование БД Барса» уже есть на рабочем столе.";
+                        ToolProgress.CompleteStep();
+                        continue;
+                    }
                     string folderName;
                     if(destinations.TryGetValue(package,out folderName))
                     {
@@ -411,6 +483,11 @@ namespace ServiceTool
                     }
                 }
                 LibraryCancellation.Check(()=>CancelRequested);
+                if(!hasOrdinaryPackages)
+                {
+                    ToolProgress.FinishOperation(cleanupWarnings.Count>0 ? desktopResult+" "+String.Join(" ",cleanupWarnings) : desktopResult,success:true);
+                    return;
+                }
                 ToolsDeployment.Discover(packageSource,folders);
                 var previousLaunchers=await Task.Run(()=>ToolsDeployment.InstalledLaunchers(target,ToolsDeployment.Installed(target,folders)),archiveCancellation.Token);
                 string request=new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new ToolCopyRequest{Source=packageSource,Packages=folders.ToArray(),ExcludedDirectories=exclusions.ToArray()});
@@ -418,11 +495,14 @@ namespace ServiceTool
 
                 if(result.ExitCode==1602)throw new OperationCanceledException();if(result.ExitCode!=0)throw new IOException(result.Message);
                 ToolProgress.CompleteStep();ToolsDeployment.EnableAdministratorLaunch(packageSource,target,folders);ToolProgress.CompleteStep();
-                string desktop=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
                 var obsoleteLaunchers=previousLaunchers.Where(executable=>!File.Exists(executable)).ToArray();
                 if(obsoleteLaunchers.Length>0)ToolsDeployment.RemoveReferences(obsoleteLaunchers,desktop,onlyOwnedShortcuts:true);
                 ToolsDeployment.ShortcutsAt(packageSource,target,desktop,true,folders,launchers);
-                ToolProgress.CompleteStep();ToolProgress.FinishOperation(cleanupWarnings.Count>0?String.Join(" ",cleanupWarnings):missingShortcuts.Count>0?"Утилиты распакованы. Без ярлыков: "+String.Join(", ",missingShortcuts)+".":launchers.Count>0?"Утилиты распакованы. Ярлыки созданы.":"Утилиты распакованы без создания ярлыков.",success:true);
+                ToolProgress.CompleteStep();
+                string message=cleanupWarnings.Count>0?String.Join(" ",cleanupWarnings):
+                    missingShortcuts.Count>0?"Утилиты распакованы. Без ярлыков: "+String.Join(", ",missingShortcuts)+".":
+                    launchers.Count>0?"Утилиты распакованы. Ярлыки созданы.":"Утилиты распакованы без создания ярлыков.";
+                ToolProgress.FinishOperation(desktopResult==null ? message : message+" "+desktopResult,success:true);
             }
             catch(OperationCanceledException)
             {
@@ -456,8 +536,9 @@ namespace ServiceTool
     {
         internal static async Task Show(IWin32Window owner)
         {
+            if (BrandMessageBox.Show(owner, "Для завершения изменений нужна перезагрузка Windows. Сохрани открытые документы.\r\n\r\nПерезагрузить компьютер сейчас? Нажми «Нет», чтобы сделать это позже.", "Перезагрузка Windows", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             IDisposable turn;
-            if (!WindowsOperationQueue.TryEnter(out turn))
+            if (!WindowsOperationQueue.TryEnterForRestart(out turn))
             {
                 BrandMessageBox.Show(owner, "Дождись завершения другой системной операции перед перезагрузкой.", "Перезагрузка Windows", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
@@ -466,7 +547,6 @@ namespace ServiceTool
             {
                 using (turn)
                 {
-                    if (BrandMessageBox.Show(owner, "Для завершения изменений нужна перезагрузка Windows. Сохрани открытые документы.\r\n\r\nПерезагрузить компьютер сейчас? Нажми «Нет», чтобы сделать это позже.", "Перезагрузка Windows", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
                     using (var session = await Task.Run(() => LibrarySession.Start()))
                         await Task.Run(() => session.ExecuteSystem("system-restart", "restart-confirmed", "", ignored => { }));
                 }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -11,6 +11,7 @@ namespace ServiceTool
     internal sealed class ToolsWorkspaceGrid : Panel
     {
         private readonly ServiceGrid grid=new ServiceGrid();
+        internal ServiceGrid Grid { get { return grid; } }
         private readonly LibraryGridScrollBar scroll=new LibraryGridScrollBar {Width=14,AlignToRows=true,UseCardBackground=true,LimitTrackToWholeRows=true};
         private readonly Dictionary<string,Row> packages=new Dictionary<string,Row>(StringComparer.OrdinalIgnoreCase);
         internal event EventHandler SelectionChanged;
@@ -124,7 +125,7 @@ namespace ServiceTool
                         result.State=ToolArchives.Inspect(path,token,out contents);
                         if(expected!=null)
                             result.Executables=ToolArchives.NormalizeEntries(path,contents)
-                                .Where(entry=>System.IO.Path.GetFileName(entry).Equals(expected,StringComparison.OrdinalIgnoreCase))
+                                .Where(entry=>ToolsDeployment.MatchesShortcutExecutable(entry,expected))
                                 .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(entry=>entry,StringComparer.CurrentCultureIgnoreCase).ToArray();
                     }
                     else if(expected!=null)
@@ -157,16 +158,25 @@ namespace ServiceTool
                 if(executables.Length==1)
                 {
                     row.SingleExecutable=executables[0];
-                    if(old.TryGetValue(name+"|",out saved)&&saved.SingleExecutable==row.SingleExecutable)row.Shortcut=saved.Shortcut;
+                    row.Shortcut = old.TryGetValue(name+"|",out saved) && saved.SingleExecutable==row.SingleExecutable
+                        ? saved.Shortcut : row.Selected;
                 }
                 packages.Add(name,row);
                 row.HasVariants=executables.Length>1;
-                Add(row,row.HasVariants?(row.Expanded?"▾  ":"▸  ")+name:name,package.State!=ToolArchives.ReadState.Ready?ToolArchives.ReadStatus(package.State):online?item.Item1:"Локальная папка");
+                string localSource=ready ? PackageSourceLabels.LocalBundle : ToolArchives.ReadStatus(package.State);
+                string source=PackageSourceLabels.Combine(localSource, online ? item.Item1 : null);
+                var rendered=Add(row,row.HasVariants?(row.Expanded?"▾  ":"▸  ")+name:name,source);
+                if(online && ready)
+                    rendered.Cells[2].ToolTipText=source+"\r\n"+(item.Item2 ?
+                        "Локальная копия совпадает с проверенным источником." :
+                        "Совпадение локальной копии с облаком не подтверждено.");
+                if(ToolsDeployment.IsDesktopPackage(name))
+                    rendered.Cells[1].ToolTipText=name+"\r\nРаспаковывается на рабочий стол.";
                 if(executables.Length<2)continue;
                 foreach(string executable in executables)
                 {
                     var child=new Row{Package=name,Path=executable,Ready=true};
-                    if(old.TryGetValue(name+"|"+executable,out saved)){child.Shortcut=saved.Shortcut;child.Selected=saved.Selected;}else child.Selected=row.Selected;
+                    if(old.TryGetValue(name+"|"+executable,out saved)){child.Shortcut=saved.Shortcut;child.Selected=saved.Selected;}else child.Selected=child.Shortcut=row.Selected;
                     Add(child,"    "+executable,"").Visible=row.Expanded;
                 }
             }
@@ -207,6 +217,15 @@ namespace ServiceTool
                     .ToDictionary(group=>group.Key,group=>new HashSet<string>(group.Select(row=>row.Path??row.SingleExecutable),StringComparer.OrdinalIgnoreCase),StringComparer.OrdinalIgnoreCase);
             }
         }
+        private static void SetSelected(DataGridViewRow rendered, bool selected)
+        {
+            var row = (Row)rendered.Tag;
+            row.Selected = selected;
+            row.Shortcut = selected && (row.Path != null || row.SingleExecutable != null);
+            rendered.Cells[0].Value = selected;
+            rendered.Cells[3].Value = row.Shortcut;
+        }
+
         private void Toggle(int index,int column)
         {
             if(index<0||column<0||!Enabled)return;
@@ -226,15 +245,21 @@ namespace ServiceTool
             }
             else if(row.Path==null&&(column==0||column==1)&&(row.Ready||row.CanDownload))
             {
-                row.Selected=!row.Selected;
-                grid.Rows[index].Cells[0].Value=row.Selected;
-                foreach(var child in VariantRows(row.Package))child.Selected=row.Selected;
+                SetSelected(grid.Rows[index], !row.Selected);
+                if (row.HasVariants)
+                    foreach (DataGridViewRow rendered in grid.Rows)
+                    {
+                        var child = (Row)rendered.Tag;
+                        if (child.Path != null && child.Package == row.Package) SetSelected(rendered, row.Selected);
+                    }
             }
             else if((column==0||column==1)&&row.Path!=null)
             {
-                row.Selected=!row.Selected;
-                packages[row.Package].Selected=VariantRows(row.Package).Any(child=>child.Selected);
-                grid.Rows[index].Cells[0].Value=row.Selected;
+                SetSelected(grid.Rows[index], !row.Selected);
+                var parent = packages[row.Package];
+                parent.Selected = VariantRows(row.Package).Any(child=>child.Selected);
+                foreach (DataGridViewRow rendered in grid.Rows)
+                    if (ReferenceEquals(rendered.Tag, parent)) rendered.Cells[0].Value = parent.Selected;
             }
             else if(column==3&&(row.Path!=null||row.SingleExecutable!=null)&&row.Selected&&packages[row.Package].Selected)
             {

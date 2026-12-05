@@ -43,7 +43,7 @@ namespace ServiceTool
                 foreach(float scale in new[]{1F,1.25F,1.5F,2F})using(var form=new SoftwareManagerForm(true))
                 {
                     form.SetTheme(dark,false);Show(form);if(scale!=1F)form.Scale(new SizeF(scale,scale));Pump();
-                    var grid=All(form).OfType<ServiceGrid>().Single();var host=All(form).OfType<FillContentPanel>().Single();
+                    var grid=All(form).OfType<ServiceGrid>().Single();var host=grid.Parent;
                     var choices=All(form).OfType<BrandCheckBox>().OrderBy(c=>c.Top).ToArray();
                     Check(choices.Length==1&&choices[0].Text.Contains("AnyDesk / RuDesktop"),"Only the current remote-access option is available");
                     float factor=choices[0].Height/36F;
@@ -53,14 +53,14 @@ namespace ServiceTool
                     foreach(var size in new[]{new Size(1000,700),new Size(1120,780),new Size(1080,1920),new Size(1800,900)})
                     {
                         form.ClientSize=new Size((int)(size.Width*scale),(int)(size.Height*scale));form.PerformLayout();Pump();
-                        var before=ScreenBounds(grid);var bodyBounds=host.Controls[0].Bounds;var widths=grid.Columns.Cast<DataGridViewColumn>().Select(c=>c.Width).ToArray();
+                        var before=ScreenBounds(grid);var bodyBounds=host.Bounds;var widths=grid.Columns.Cast<DataGridViewColumn>().Select(c=>c.Width).ToArray();
                         for(int n=0;n<12;n++)
                         {
                             grid.Focus();grid.FirstDisplayedScrollingRowIndex=n%grid.RowCount;
                             typeof(Control).GetMethod("OnMouseWheel",BindingFlags.NonPublic|BindingFlags.Instance).Invoke(grid,new object[]{new HandledMouseEventArgs(MouseButtons.None,0,20,60,n%2==0?-120:120)});
                             grid.TouchPan(new Point(60,120),true,false);grid.TouchPan(new Point(60,40),false,true);Pump();
                             Check(ScreenBounds(grid)==before,"Grid moves while scrolling: "+size+" / "+scale);
-                            Check(host.Controls[0].Bounds==bodyBounds,"Focus scrolls outer content");
+                            Check(host.Bounds==bodyBounds,"Focus scrolls outer content");
                             Check(grid.Columns.Cast<DataGridViewColumn>().Select(c=>c.Width).SequenceEqual(widths),"Scrolling changes column widths");
                         }
                         Check(All(form).OfType<BrandButton>().Single(b=>b.Text=="В меню").Visible,"Menu remains visible");

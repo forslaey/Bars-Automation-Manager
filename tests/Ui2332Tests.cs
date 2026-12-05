@@ -23,29 +23,42 @@ namespace ServiceTool
             using(ManagerModuleForm form=software?(ManagerModuleForm)new SoftwareManagerForm(true):new InitialSystemSettingsForm(true))
             {
                 form.SetTheme(dark,false);Show(form);if(scale!=1F){form.Scale(new SizeF(scale,scale));Pump();}
-                var root=Field<TableLayoutPanel>(form,"Root");var outer=All(form).OfType<CompactJournalLayout>().Single();var viewport=outer.GetControlFromPosition(0,0);var content=(TableLayoutPanel)viewport.Controls[0];
-                var grid=Field<ServiceGrid>(form,"grid");var journal=Field<JournalTextBox>(form,"journal");var footer=outer.GetControlFromPosition(0,2);
+                var root=Field<TableLayoutPanel>(form,"Root");var outer=(TableLayoutPanel)root.GetControlFromPosition(0,1);
+                var footer=outer.GetControlFromPosition(0,software?2:1);
+                var progress=All(outer).OfType<DownloadProgressView>().Single();
+                var grid=Field<ServiceGrid>(form,"grid");var journal=Field<JournalTextBox>(form,"journal");
                 var back=All(form).OfType<Button>().Single(b=>b.Text=="В меню");Check(back.Parent.ClientRectangle.Contains(back.Bounds),"Pinned menu in native window");
                 form.WindowState=FormWindowState.Maximized;Pump();form.WindowState=FormWindowState.Normal;Pump();Check(back.Parent.ClientRectangle.Contains(back.Bounds),"Menu survives maximize/restore");
                 if(software){var choices=All(form).OfType<BrandCheckBox>().ToArray();Check(choices.Length==1&&choices[0].Text.Contains("неконтролируемый доступ")&&!choices[0].Checked,"Only remote checkbox remains");Check(All(form).OfType<Button>().Any(b=>b.Text=="Приложения по умолчанию"),"Safe Windows defaults shortcut");Check(typeof(SoftwareManagerForm).GetMethod("DefaultsCore",BindingFlags.Instance|BindingFlags.NonPublic)==null,"No automatic defaults routine");}
                 // Test layout surfaces independently of the host monitor's maximum window size.
-                root.Dock=DockStyle.None;float factor=form.CurrentAutoScaleDimensions.Width/96F*scale;int previousJournal=0;
-                foreach(Size logical in new[]{new Size(1366,768),new Size(1920,1080),new Size(1080,1920),new Size(1440,2560)})
+                root.Dock=DockStyle.None;float factor=form.CurrentAutoScaleDimensions.Width/96F*scale;
+                var sizes = new List<Size> { new Size(1366,768), new Size(1920,1080), new Size(1080,1920), new Size(1440,2560) };
+                if(!software) sizes.Insert(0, new Size(683, 384));
+                foreach(Size logical in sizes)
                 {
+                    if(!software) form.ClientSize = new Size((int)(logical.Width*factor), (int)(logical.Height*factor));
                     root.Bounds=new Rectangle(0,0,(int)(logical.Width*factor),(int)(logical.Height*factor));root.PerformLayout();Pump();
-                    Check(outer.ClientRectangle.Contains(footer.Bounds),"Footer within layout surface");Check(!viewport.Bounds.IntersectsWith(outer.GetControlFromPosition(0,1).Bounds),"Controls and journal do not overlap");Check(outer.GetControlFromPosition(0,1).Bottom<=footer.Top,"Journal above footer");
-                    Check(journal.Height>0,"Journal has useful viewport");
-                    int fixedRows=(int)Math.Ceiling(content.Padding.Vertical+Enumerable.Range(0,content.RowCount).Where(i=>i!=1).Sum(i=>content.RowStyles[i].Height));
-                    int fullTable=grid.ColumnHeadersHeight+grid.Rows.Cast<DataGridViewRow>().Sum(r=>r.Height);
-                    Check(viewport.Height<=fixedRows+Math.Max(fullTable,grid.ColumnHeadersHeight+grid.RowTemplate.Height)+3,"Controls never stretch beyond actual contents: software="+software+", DPI="+scale+", size="+logical+", viewport="+viewport.Height+", rows="+grid.RowCount+", fixed="+fixedRows+", table="+fullTable);
-                    if(logical.Height>=1920)
+                    Check(outer.ClientRectangle.Contains(footer.Bounds),"Footer within layout surface");
+                    Check(back.Parent.ClientRectangle.Contains(back.Bounds),"Footer keeps the menu reachable");
+                    var progressBounds = progress.RectangleToScreen(progress.ClientRectangle);
+                    Check(!grid.RectangleToScreen(grid.ClientRectangle).IntersectsWith(progressBounds), "Table and progress occupy separate rows");
+                    var frame = All(outer).OfType<FillContentPanel>().First();
+                    Check(frame.RectangleToScreen(frame.ClientRectangle).Bottom <= footer.RectangleToScreen(footer.ClientRectangle).Top
+                        && (!software || progressBounds.Bottom <= footer.RectangleToScreen(footer.ClientRectangle).Top), "Scrolling content and progress respect the pinned footer");
+                    Check(!journal.Visible && grid.DisplayedRowCount(false)>0,"Table grows independently of the detached journal: " + logical + ", scale " + scale + ", grid " + grid.Size + ", header " + grid.ColumnHeadersHeight + ", status " + progress.Height + ", footer " + footer.Height);
+                    if(!software && logical.Height>=1920)
+                        Check(grid.DisplayedRowCount(false)==grid.RowCount,"All settings fit in portrait");
+                    if(!software && logical.Width==1366)
                     {
-                        Check(grid.DisplayedRowCount(false)==grid.RowCount,"All short-list rows fit on portrait surface");
-                        Check(journal.Height>root.Height/3,"Portrait free area belongs to journal");
-                        Check(journal.Height>previousJournal,"Journal grows with additional height");
-                        if(software){var remote=Field<BrandCheckBox>(form,"remote");var options=remote.Parent;var actions=content.GetControlFromPosition(0,3);var table=content.GetControlFromPosition(0,1);Check(options.Top-table.Bottom<=2,"Options immediately follow table");Check(actions.Top-options.Bottom<=2,"Actions immediately follow options");Check(options.Height<=90*factor,"No percentage spacer in options");}
+                        var showJournal=All(form).OfType<Button>().Single(b=>b.Text=="Показать журнал");
+                        journal.AppendText("Первая запись\r\n");showJournal.PerformClick();Pump();
+                        var popup=form.OwnedForms.Single(window=>window.Text=="Журнал текущего сеанса");
+                        var viewer=All(popup).OfType<JournalTextBox>().Single();
+                        Check(viewer.Text==journal.Text && popup.BackColor==form.BackColor,"Settings journal opens in the active theme");
+                        journal.AppendText("Следующая запись\r\n");Pump();
+                        Check(viewer.Text==journal.Text,"Settings journal updates while open");
+                        popup.Close();Pump();
                     }
-                    previousJournal=journal.Height;
                     if(scale==1F&&(logical.Height==1920||logical.Width==1920))Capture(root,(software?"programs":"settings")+"-"+logical.Width+"x"+logical.Height+"-"+dark);
                 }
                 form.Close();
@@ -69,7 +82,7 @@ namespace ServiceTool
             {
                 components.SetTheme(dark,false);Show(components);components.WindowState=FormWindowState.Maximized;Pump();var root=Field<TableLayoutPanel>(components,"Root");Check(root.Parent is BoundedContentPanel,"Windows components remain compact");Check(root.Height<1000,"Small feature list never stretches vertically");components.Close();
             }
-            Console.WriteLine("Ui2332Tests: "+count+" passed; compact controls, growing journals, both themes, layout surfaces 1366x768 through 1440x2560 and simulated DPI. No system settings, installations or services changed.");return 0;
+            Console.WriteLine("Ui2332Tests: "+count+" passed; compact controls, detached journals, both themes, layout surfaces 683x384 through 1440x2560 and simulated DPI. No system settings, installations or services changed.");return 0;
         }catch(Exception ex){Console.Error.WriteLine(ex);return 1;}}
     }
 }
