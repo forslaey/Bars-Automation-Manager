@@ -20,6 +20,25 @@ namespace ServiceTool
         public SoftwareInstallerProfile[] Installers;
         public string ArchiveName, PayloadPattern, PayloadProduct;
         public bool IsServicePackage { get { return ArchiveName != null; } }
+        internal bool IsVersionedArchive(string file)
+        {
+            string name = Path.GetFileName(file);
+            if (!IsServicePackage) return false;
+            return String.Equals(name, ArchiveName, StringComparison.OrdinalIgnoreCase) ||
+                FindInstaller(name) == null && ArchiveVersion(file) != null;
+        }
+
+        internal Version ArchiveVersion(string file)
+        {
+            if (PayloadPattern == null || String.IsNullOrEmpty(file) ||
+                !String.Equals(Path.GetExtension(file), ".7z", StringComparison.OrdinalIgnoreCase)) return null;
+            string stem = Path.GetFileNameWithoutExtension(ArchiveName);
+            var match = Regex.Match(Path.GetFileNameWithoutExtension(file),
+                "^" + Regex.Escape(stem) + @"[ ._-]+v?(\d+(?:\.\d+){1,3})$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            Version number;
+            return match.Success && Version.TryParse(match.Groups[1].Value, out number) ? number : null;
+        }
         public bool Remote;
 
         internal SoftwareInstallerProfile FindInstaller(string file)
@@ -45,10 +64,15 @@ namespace ServiceTool
         public string Id, Version, Executable, Detail;
         public string VersionLabel;
         public LibraryState State;
+        internal bool UpdateAvailable;
     }
     internal static class SoftwareCatalog
     {
         internal static readonly SoftwareDefinition[] ServiceApps = {
+            new SoftwareDefinition { Id=Win10Tweaker.Id, Name=Win10Tweaker.Name, Exe=Win10Tweaker.Executable,
+                Folder=Win10Tweaker.Name, ArchiveName=Win10Tweaker.Archive,
+                Installers=new[] { new SoftwareInstallerProfile(Win10Tweaker.Archive, Win10Tweaker.Version,
+                    Win10Tweaker.ArchiveHash, Win10Tweaker.Executable) } },
             new SoftwareDefinition { Id="bandicam", Name="Bandicam", Exe="bdcam.exe", Folder="Bandicam", ArchiveName="Bandicam.7z",
                 PayloadPattern=@"^Bandicam (?<version>\d+(?:\.\d+){1,3})\.exe$", PayloadProduct="Bandicam", Installers=new[] {
                 new SoftwareInstallerProfile("Bandicam 8.3.1.2537.exe", "8.3.1.2537",
@@ -76,8 +100,7 @@ namespace ServiceTool
         internal static SoftwareDefinition FindServicePackage(string file)
         {
             string name = Path.GetFileName(file);
-            return ServiceApps.SingleOrDefault(app => app.FindInstaller(name) != null ||
-                String.Equals(app.ArchiveName, name, StringComparison.OrdinalIgnoreCase));
+            return ServiceApps.SingleOrDefault(app => app.FindInstaller(name) != null || app.IsVersionedArchive(name));
         }
 
         internal static readonly SoftwareDefinition[] Apps = {
@@ -110,10 +133,11 @@ namespace ServiceTool
         }
         internal static SoftwarePackage Describe(string id, string file, string source)
         {
+            if (id == Win10Tweaker.Id) return Win10Tweaker.Describe(file, source);
             var service = ServiceApps.SingleOrDefault(item => item.Id == id);
             if (service != null)
             {
-                if (String.Equals(Path.GetFileName(file), service.ArchiveName, StringComparison.OrdinalIgnoreCase))
+                if (service.IsVersionedArchive(file))
                     return ServiceSoftwareArchive.Describe(service, file, source);
                 var profile = service.FindInstaller(file);
                 if (profile == null)
@@ -157,7 +181,8 @@ namespace ServiceTool
         {
             Find(package.Id);
             if (!Environment.Is64BitOperatingSystem) throw new InvalidOperationException("Этот модуль устанавливает программы на Windows x64");
-            if (package.Architecture != "x64" && !(package.Id == "anydesk" && package.Architecture == "x86"))
+            if (package.Architecture != "x64" && !(package.Architecture == "x86" &&
+                (package.Id == "anydesk" || package.Id == Win10Tweaker.Id)))
                 throw new InvalidOperationException("Требуется x64; AnyDesk поддерживается также в разрядности x86");
             if (!Regex.IsMatch(package.Sha256 ?? "", @"\A[0-9a-fA-F]{64}\z")) throw new InvalidDataException("Нет контрольной суммы пакета");
         }
@@ -304,9 +329,14 @@ namespace ServiceTool
         {
             if (!String.Equals(SoftwareCatalog.Hash(package.File),package.Sha256,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Файл изменился после проверки SHA-256");
             var definition = SoftwareCatalog.Find(package.Id);
+            if (package.Id == Win10Tweaker.Id)
+            {
+                Win10Tweaker.VerifyArchiveHash(package.Sha256);
+                return;
+            }
             if (definition.IsServicePackage)
             {
-                if (String.Equals(Path.GetFileName(package.File), definition.ArchiveName, StringComparison.OrdinalIgnoreCase))
+                if (definition.IsVersionedArchive(package.File))
                 {
                     if (String.IsNullOrEmpty(package.PayloadName))
                         throw new InvalidDataException("Содержимое архива установщика не проверено.");

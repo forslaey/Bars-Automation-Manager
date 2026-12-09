@@ -16,6 +16,7 @@ namespace ServiceTool
         internal static readonly string Root = Path.Combine(Path.GetTempPath(), "Менеджер автоматизации Барс");
         private static string session;
         private static FileStream owner;
+        private const string ZipCrcFile = "Bars.ZipCrc.dll";
         // Installing a user-selected assembly already executes its installer with full trust.
         // Scope web-origin assembly loading to this private helper, without removing file zone marks.
         private const string Configuration = "<?xml version=\"1.0\" encoding=\"utf-8\"?><configuration><startup useLegacyV2RuntimeActivationPolicy=\"true\"><supportedRuntime version=\"v4.0\" sku=\".NETFramework,Version=v4.8\"/></startup><runtime><loadFromRemoteSources enabled=\"true\"/></runtime></configuration>";
@@ -27,26 +28,7 @@ namespace ServiceTool
                 throw new InvalidOperationException("Для этой службы нужна 64-разрядная Windows.");
             lock (Gate)
             {
-                if (session == null)
-                {
-                    CleanupStale();
-                    Directory.CreateDirectory(Root);
-                    RejectLink(Root);
-                    string directory = Path.Combine(Root, "session-" + Guid.NewGuid().ToString("N"));
-                    var security = new DirectorySecurity();
-                    security.SetAccessRuleProtection(true, false);
-                    SecurityIdentifier user = WindowsIdentity.GetCurrent().User;
-                    security.SetOwner(user);
-                    foreach (SecurityIdentifier sid in new SecurityIdentifier[] { user,
-                        new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-                        new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
-                        security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
-                            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                    Directory.CreateDirectory(directory, security);
-                    owner = new FileStream(Path.Combine(directory, "owner.lock"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
-                    session = directory;
-                }
-                RejectLink(session);
+                EnsureSession();
                 string file = Path.Combine(session, "Installer." + architecture + ".exe");
                 using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("BARS.Helper." + architecture))
                 {
@@ -57,6 +39,58 @@ namespace ServiceTool
                 }
                 EnsureBytes(file + ".config", new System.Text.UTF8Encoding(false).GetBytes(Configuration));
                 return file;
+            }
+        }
+
+        private static void EnsureSession()
+        {
+            if (session == null)
+            {
+                CleanupStale();
+                Directory.CreateDirectory(Root);
+                RejectLink(Root);
+                string directory = Path.Combine(Root, "session-" + Guid.NewGuid().ToString("N"));
+                var security = new DirectorySecurity();
+                security.SetAccessRuleProtection(true, false);
+                SecurityIdentifier user = WindowsIdentity.GetCurrent().User;
+                security.SetOwner(user);
+                foreach (SecurityIdentifier sid in new SecurityIdentifier[] { user,
+                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
+                    security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                Directory.CreateDirectory(directory, security);
+                owner = new FileStream(Path.Combine(directory, "owner.lock"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
+                session = directory;
+            }
+            RejectLink(session);
+        }
+
+        // Keep the DLL read-locked from verification until the Windows loader maps it.
+        internal static FileStream OpenZipCrc(out string path)
+        {
+            path = null;
+            using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("BARS.ZipCrc"))
+            {
+                if (resource == null) return null;
+                lock (Gate)
+                {
+                    EnsureSession();
+                    path = Path.GetFullPath(Path.Combine(session, ZipCrcFile));
+                    using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        resource.CopyTo(output);
+                    RejectLink(path);
+                    var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    try
+                    {
+                        resource.Position = 0;
+                        using (var hash = SHA256.Create())
+                            if (!Equal(hash.ComputeHash(file), hash.ComputeHash(resource)))
+                                throw new SecurityException("Не удалось проверить библиотеку контрольных сумм ZIP.");
+                        return file;
+                    }
+                    catch { file.Dispose(); throw; }
+                }
             }
         }
 
@@ -206,14 +240,14 @@ namespace ServiceTool
                 string marker = Path.Combine(full, "owner.lock");
                 if (Directory.GetDirectories(full).Length != 0) return;
                 var allowed = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-                    "owner.lock", "Installer.x86.exe", "Installer.x86.exe.config", "Installer.x64.exe", "Installer.x64.exe.config" };
+                    "owner.lock", "Installer.x86.exe", "Installer.x86.exe.config", "Installer.x64.exe", "Installer.x64.exe.config", ZipCrcFile };
                 foreach (string file in Directory.GetFiles(full)) if (!allowed.Contains(Path.GetFileName(file))) return;
                 if (File.Exists(marker)) RejectLink(marker);
                 else if (DateTime.UtcNow - Directory.GetCreationTimeUtc(full) < TimeSpan.FromMinutes(1)) return;
                 // Opening exclusively fails for a live owner, including another manager instance.
                 using (var claim = new FileStream(marker, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
                 {
-                    foreach (string file in new string[] { "Installer.x86.exe", "Installer.x86.exe.config", "Installer.x64.exe", "Installer.x64.exe.config" })
+                    foreach (string file in new string[] { ZipCrcFile, "Installer.x86.exe", "Installer.x86.exe.config", "Installer.x64.exe", "Installer.x64.exe.config" })
                     {
                         string path = Path.Combine(full, file);
                         if (File.Exists(path)) { RejectLink(path); File.Delete(path); }

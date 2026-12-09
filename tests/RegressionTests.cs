@@ -24,7 +24,7 @@ namespace ServiceTool
                 {
                     host.Shown += async delegate
                     {
-                        try { VerifyClose(); VerifyResize(); VerifyAccountDialog(); await VerifyStableGrid(); Console.WriteLine("PASS: " + checks + " regression checks: resize, busy close, pending installers and fast refresh. No service procedures executed."); result = 0; }
+                        try { VerifyClose(); await VerifyServiceCommandClose(); VerifyResize(); VerifyAccountDialog(); await VerifyStableGrid(); Console.WriteLine("PASS: " + checks + " regression checks: resize, command cancellation, busy close, pending installers and fast refresh. No service procedures executed."); result = 0; }
                         catch (Exception ex) { Console.Error.WriteLine(ex); }
                         finally { host.Close(); }
                     };
@@ -82,6 +82,10 @@ namespace ServiceTool
                 using (var dialog = new ServiceAccountDialog(palette, saved, false))
                 {
                     dialog.Show(); Application.DoEvents();
+                    var save = (Button)dialog.AcceptButton;
+                    var cancel = (Button)dialog.CancelButton;
+                    Check(save.Text == "Сохранить" && cancel.Text == "Отмена" && save.Right < cancel.Left,
+                        "Service installation settings have Save on the left and Cancel on the right");
                     var flags = BindingFlags.Instance | BindingFlags.NonPublic;
                     var account = (ComboBox)typeof(ServiceAccountDialog).GetField("account", flags).GetValue(dialog);
                     var remember = (RefreshToggle)typeof(ServiceAccountDialog).GetField("remember", flags).GetValue(dialog);
@@ -181,6 +185,86 @@ namespace ServiceTool
                 Check(questions == 2 && args.Cancel, "Deferred close does not prompt again");
                 Check(MainForm.BusyCloseMessage.Contains("оснастке") && MainForm.BusyCloseMessage.Contains("установки, удаления"), "Prompt explicitly tells user to check service procedure in Windows");
                 Set(form, "operationRunning", false);
+            }
+        }
+
+        private static MainForm CreateCommandFixture(Func<string, string, string, Task<int>> helper)
+        {
+            var snapshot = new ServiceSnapshot { Complete = true, Warning = "", Entries = new List<ServiceEntry> {
+                new ServiceEntry { Name = "Bars.LabFixture", DisplayName = "Bars.LabFixture", State = "Stopped", StartMode = "Manual" }
+            }};
+            var form = new MainForm(null, true, () => snapshot, ManagedServiceStore.CreateMemory(),
+                ServiceInstallProfileStore.CreateMemory(), helper);
+            Call(form, "AcceptSnapshot", snapshot);
+            var grid = Field<DataGridView>(form, "servicesGrid");
+            grid.CurrentCell = grid.Rows[0].Cells[0];
+            return form;
+        }
+
+        private static async Task VerifyServiceCommandClose()
+        {
+            const WindowsOperationQueue.Resource services = WindowsOperationQueue.Resource.Services;
+            string payment = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Bars.PaymentProcessing.Service.exe");
+            Check(MainForm.PaymentInstallerRegistered(payment, true, ProcedureWaitReason.RegistrationObserved) &&
+                !MainForm.PaymentInstallerRegistered(payment, true, ProcedureWaitReason.TimedOut) &&
+                !MainForm.PaymentInstallerRegistered(payment, false, ProcedureWaitReason.RegistrationObserved),
+                "Only confirmed PaymentProcessing installation frees the queue while the installer remains open");
+
+            IDisposable lease;
+            int queuedDispatches = 0;
+            Check(WindowsOperationQueue.TryEnter(out lease, services), "Block the queue with a previous system operation");
+            using (lease)
+            using (var form = CreateCommandFixture((_, __, ___) => { queuedDispatches++; return Task.FromResult(0); }))
+            {
+                form.Show();
+                var operation = (Task)Call(form, "RunServiceCommandAsync", "start", "none");
+                var cancel = Field<Button>(form, "cancelServiceWait");
+                Check(cancel.Visible && !operation.IsCompleted, "Waiting start shows cancellation");
+                cancel.PerformClick();
+                Check(await Task.WhenAny(operation, Task.Delay(2000)) == operation, "Cancel stops waiting for the queue");
+                await operation;
+                Check(form.Visible && !cancel.Visible && queuedDispatches == 0, "Cancel leaves the module usable without dispatching the queued command");
+            }
+
+            foreach (bool closeLauncher in new[] { false, true })
+            {
+                var helper = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var form = CreateCommandFixture((_, __, ___) => helper.Task);
+                var hub = closeLauncher ? new ManagerHub() : null;
+                var context = closeLauncher ? new ManagerApplicationContext(() => hub, () => hub, (_, __) => DialogResult.Yes) : null;
+                try
+                {
+                    if (context == null) form.Show();
+                    else context.OpenModule(typeof(MainForm), () => form);
+                    var operation = (Task)Call(form, "RunServiceCommandAsync", "start", "none");
+                    Check(!operation.IsCompleted, "The helper is still running");
+                    if (closeLauncher) hub.Close();
+                    else
+                    {
+                        Set(form, "confirmServiceCommandClose", new Func<DialogResult>(() => DialogResult.No));
+                        form.Close();
+                        Check(!form.IsDisposed, "No keeps a running command window open");
+                        Set(form, "confirmServiceCommandClose", new Func<DialogResult>(() => DialogResult.Yes));
+                        form.Close();
+                    }
+                    var limit = DateTime.UtcNow.AddSeconds(3);
+                    while ((!form.IsDisposed || closeLauncher && !hub.IsDisposed) && DateTime.UtcNow < limit) await Task.Delay(25);
+                    Check(form.IsDisposed && (!closeLauncher || hub.IsDisposed) && !helper.Task.IsCompleted,
+                        "Close finishes while the Windows helper is still unfinished");
+                    Check(await Task.WhenAny(operation, Task.Delay(2000)) == operation, "Closing cancels the command wait");
+                    await operation;
+                    Check(!WindowsOperationQueue.TryEnter(out lease, services), "Closing keeps the in-flight system command serialized");
+                }
+                finally
+                {
+                    helper.TrySetResult(0);
+                    if (!form.IsDisposed) form.Dispose();
+                    if (context != null) context.Dispose();
+                }
+                var deadline = DateTime.UtcNow.AddSeconds(2);
+                while (!WindowsOperationQueue.TryEnter(out lease, services) && DateTime.UtcNow < deadline) await Task.Delay(25);
+                Check(lease != null, "The system queue is freed when the helper actually exits");
+                lease.Dispose();
             }
         }
 

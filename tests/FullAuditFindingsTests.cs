@@ -13,6 +13,10 @@ namespace ServiceTool
     internal static class FullAuditFindingsTests
     {
         private static int failures;
+        private sealed class ServicePackageFixture : BarsPackagesForm
+        {
+            internal ServicePackageFixture(string path) : base(true, path) { }
+        }
 
         private static IEnumerable<Control> ControlsUnder(Control parent)
         {
@@ -56,6 +60,36 @@ namespace ServiceTool
             Directory.CreateDirectory(root);
             try
             {
+                Probe("service ZIP replacement invalidates the open catalogue", delegate
+                {
+                    string folder = Directory.CreateDirectory(Path.Combine(root, "service-replacement")).FullName;
+                    string path = Path.Combine(folder, "Bars.MobileService_2.12.1.168.zip");
+                    CreateZip(path, "example.txt", "original");
+                    using (var form = new ServicePackageFixture(folder))
+                    {
+                        const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+                        var refresh = typeof(BarsPackagesForm).GetMethod("RefreshRows", fields);
+                        var loaded = typeof(BarsPackagesForm).GetField("loadedPackages", fields);
+                        Func<bool> isReady = delegate
+                        {
+                            var task = (Task)refresh.Invoke(form, new object[] { CancellationToken.None });
+                            WaitFor(() => task.IsCompleted);
+                            task.GetAwaiter().GetResult();
+                            object package = ((Array)loaded.GetValue(form)).Cast<object>().Single();
+                            return (bool)package.GetType().GetField("Local", fields).GetValue(package);
+                        };
+                        Require(isReady(), "The initial service ZIP should be valid.");
+                        var created = File.GetCreationTimeUtc(path);
+                        var written = File.GetLastWriteTimeUtc(path);
+                        var data = File.ReadAllBytes(path);
+                        File.Move(path, path + ".previous");
+                        data[0] = 0;
+                        File.WriteAllBytes(path, data);
+                        File.SetCreationTimeUtc(path, created);
+                        File.SetLastWriteTimeUtc(path, written);
+                        Require(!isReady(), "The catalogue reused the status of the replaced file.");
+                    }
+                });
                 Probe("archive inspection separates corruption, access and cancellation",delegate
                 {
                     var token=System.Threading.CancellationToken.None;

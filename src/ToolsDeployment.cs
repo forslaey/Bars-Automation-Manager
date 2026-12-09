@@ -60,7 +60,8 @@ namespace ServiceTool
             string name = Path.GetFileName(path);
             return String.Equals(name, executable, StringComparison.OrdinalIgnoreCase) ||
                 String.Equals(executable, "Termite.exe", StringComparison.OrdinalIgnoreCase) &&
-                String.Equals(name, "termite-3.4.exe", StringComparison.OrdinalIgnoreCase);
+                System.Text.RegularExpressions.Regex.IsMatch(name, @"^Termite[ ._-]+v?\d+(?:\.\d+)*\.exe$",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         }
 
         internal static string[] ShortcutCandidates(string root,string executable)

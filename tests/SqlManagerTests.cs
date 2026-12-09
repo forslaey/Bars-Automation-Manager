@@ -21,9 +21,20 @@ namespace ServiceTool
             }
         }
 
-        [STAThread]
-        static int Main()
+        private static void WriteManifestFixture(string folder, SqlInstallStep[] steps)
         {
+            string path = WindowsFilePath.ForIo(Path.Combine(folder, SqlInstallPackages.ManifestName));
+            File.WriteAllText(path, new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new { steps }));
+        }
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            if (args.Length == 2 && args[0] == "--wizard-fixture")
+            {
+                using (var signal = System.Threading.EventWaitHandle.OpenExisting(args[1]))
+                    return signal.WaitOne(15000) ? 17 : 1;
+            }
             string fixture = Path.Combine(Path.GetTempPath(), "bars-sql-test-" + Guid.NewGuid().ToString("N"));
             try
             {
@@ -33,17 +44,18 @@ namespace ServiceTool
                 Directory.CreateDirectory(express);
                 File.WriteAllText(Path.Combine(express, "SQLEXPRESS_x64_RUS.exe"), "inert");
                 File.WriteAllText(Path.Combine(express, "SQLServer2019_Update-KB5063757-x64.exe"), "inert");
-                string knownName=BundleSqlFolders.Names(BundleCloudSource.Baseline()).Single(name=>name.Contains("2019 Express"));
+                string knownName=BundleSqlFolders.Name(BundleCloudSource.Baseline().Single(file=>file.Path.EndsWith("/SQLEXPRESS_x64_RUS.exe",StringComparison.OrdinalIgnoreCase)));
                 string partial=Path.Combine(software,"_SQL",knownName);
                 Directory.CreateDirectory(partial);
                 File.WriteAllText(Path.Combine(partial,"SQLServer2019_Update-KB5063757-x64.exe"),"inert");
                 var partialSteps=SqlInstallPackages.Read(partial);
-                Check(partialSteps.Length==2&&partialSteps[0].file=="SQLEXPRESS_x64_RUS.exe"&&!File.Exists(Path.Combine(partial,partialSteps[0].file)),"Known partial Express set shows missing main installer");
+                var missingExpress=partialSteps.Single(step=>step.file=="SQLEXPRESS_x64_RUS.exe");
+                Check(!File.Exists(Path.Combine(partial,missingExpress.file)),"Known partial SQL 2019 set shows missing Express installer");
                 File.Delete(Path.Combine(partial,"SQLServer2019_Update-KB5063757-x64.exe"));
                 Directory.Delete(partial);
                 var steps = SqlInstallPackages.Read(express);
                 Check(steps.Length == 2 && steps[0].file == "SQLEXPRESS_x64_RUS.exe", "Express installer precedes update");
-                SqlInstallPackages.Save(express, steps);
+                WriteManifestFixture(express, steps);
                 Check(SqlInstallPackages.Read(express).Select(step => step.file).SequenceEqual(steps.Select(step => step.file)), "Manifest order round-trips");
                 string studio = Path.Combine(fixture, "SSMS-fixture");
                 string layout = Path.Combine(studio, "Offline Setup", "SSMS_22");
@@ -77,9 +89,8 @@ namespace ServiceTool
                 var longSteps = SqlInstallPackages.Read(longFolder);
                 var longStep = longSteps.Single(step => step.file == Path.GetFileName(longIso));
                 Check(SqlInstallPackages.Resolve(longFolder, longStep.file) == longIso, "Discover and resolve an ISO beyond MAX_PATH");
-                SqlInstallPackages.Save(longFolder, new[] { longStep });
-                SqlInstallPackages.Save(longFolder, new[] { longStep });
-                Check(SqlInstallPackages.Read(longFolder).Single().file == longStep.file, "Write, replace and read a manifest beyond MAX_PATH");
+                WriteManifestFixture(longFolder, new[] { longStep });
+                Check(SqlInstallPackages.Read(longFolder).Single().file == longStep.file, "Existing manifests can be read beyond MAX_PATH");
                 string shortFolder = Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
                     "sql-" + Guid.NewGuid().ToString("N").Substring(0, 8))).FullName;
                 try
@@ -89,11 +100,53 @@ namespace ServiceTool
                         Path.GetDirectoryName(staged) == shortFolder && File.ReadAllText(staged) == "inert ISO payload",
                         "Media beyond MAX_PATH is staged unchanged in the shorter directory");
                     System.Diagnostics.ProcessStartInfo launch = null;
-                    SqlInstallPackages.LaunchInstaller(staged, "", info => { launch = info; return new System.Diagnostics.Process(); });
+                    using (SqlInstallPackages.LaunchInstaller(staged, "", info => { launch = info; return new System.Diagnostics.Process(); })) { }
                     Check(launch != null && launch.FileName == staged && launch.Verb == "runas" &&
                         launch.WorkingDirectory == shortFolder, "Launching SQL does not wait for the installer process");
                 }
                 finally { Directory.Delete(shortFolder, true); }
+                string signalName = @"Local\Bars.SqlTest." + Guid.NewGuid().ToString("N");
+                using (var finishWizard = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.ManualReset, signalName))
+                {
+                    int wizardCode = -1;
+                    var running = SqlInstallPackages.RunInInstallerQueue(async () =>
+                    {
+                        var process = SqlInstallPackages.LaunchInstaller(Application.ExecutablePath, "--wizard-fixture " + signalName, info =>
+                        {
+                            info.Verb = "";
+                            info.UseShellExecute = false;
+                            info.CreateNoWindow = true;
+                            return System.Diagnostics.Process.Start(info);
+                        });
+                        wizardCode = await SqlInstallPackages.WaitForInstaller(process);
+                    }, System.Threading.CancellationToken.None, _ => { });
+                    try
+                    {
+                        IDisposable lease;
+                        Check(!running.IsCompleted && !WindowsOperationQueue.TryEnterForRestart(out lease),
+                            "Restart is unavailable while an installer is running");
+                        Check(!WindowsOperationQueue.TryEnter(out lease), "Other installers wait for the wizard");
+                        Check(!WindowsOperationQueue.TryEnter(out lease, WindowsOperationQueue.Resource.BarsPrograms),
+                            "Bars program installers wait for the wizard");
+                    }
+                    finally
+                    {
+                        finishWizard.Set();
+                        var waiting = System.Diagnostics.Stopwatch.StartNew();
+                        while (!running.IsCompleted && waiting.ElapsedMilliseconds < 10000)
+                        {
+                            Application.DoEvents();
+                            System.Threading.Thread.Sleep(10);
+                        }
+                        Check(running.IsCompleted, "Installer completion is reported");
+                        running.GetAwaiter().GetResult();
+                    }
+                    Check(wizardCode == 17, "The process exit code is retained by the SQL manager");
+                }
+                IDisposable restartLease;
+                Check(WindowsOperationQueue.TryEnterForRestart(out restartLease), "The queue is released after wizard completion");
+                restartLease.Dispose();
+
                 foreach (bool dark in new[] { false, true })
                 {
                     string copied = null;
@@ -109,13 +162,15 @@ namespace ServiceTool
                         var lines = ControlsUnder(window).OfType<ServiceGrid>().Single();
                         var scrollbar = ControlsUnder(window).OfType<LibraryGridScrollBar>().Single();
                         var palette = ThemePalette.Create(dark);
+                        Check(lines.SelectionMark == Color.Empty && scrollbar.Palette.Accent == palette.Accent,
+                            "SQL key selection and controls use the app palette");
                         Check(lines.ReadOnly && !lines.MultiSelect && lines.TouchScrollingEnabled &&
                             Convert.ToString(lines.Rows[1].Cells[0].Value) == "Enterprise Core: TEST-CORE",
                             "SQL keys are selectable on the themed touch list");
                         Check(lines.ScrollBars == ScrollBars.None && scrollbar.Visible && scrollbar.Width >= 12 &&
                             scrollbar.Left >= lines.Right && scrollbar.ThumbBounds.Width > 0 && scrollbar.Palette.Dark == dark &&
-                            lines.DefaultCellStyle.SelectionBackColor == palette.Selection &&
-                            lines.DefaultCellStyle.SelectionForeColor == palette.SelectionText,
+                            lines.DefaultCellStyle.SelectionBackColor == palette.RowSelection &&
+                            lines.DefaultCellStyle.SelectionForeColor == palette.Text,
                             "SQL keys use the branded scrollbar and selection in both themes");
                         var buttons = ControlsUnder(window).OfType<BrandButton>().ToArray();
                         Check(buttons.Select(button => button.Text).SequenceEqual(new[] { "Скопировать ключ", "Закрыть" }),
@@ -158,7 +213,7 @@ namespace ServiceTool
                 }
                 string sqlFolder = Path.Combine(fixture, "updated-structure", "_SQL");
                 var baseline = BundleCloudSource.Baseline();
-                string server2022 = Path.Combine(sqlFolder, BundleSqlFolders.Names(baseline).Single(name => name.Contains("2022")));
+                string server2022 = Path.Combine(fixture, "legacy-cu", "_SQL", BundleSqlFolders.Names(baseline).Single(name => name.Contains("2022")));
                 string update = "SQLServer2022-KB5023127-x64.exe";
                 Directory.CreateDirectory(server2022);
                 File.WriteAllText(Path.Combine(server2022, "SQLServer2022-x64-RUS.iso"), "inert");
@@ -207,6 +262,13 @@ namespace ServiceTool
                 Directory.Delete(extractedStudio, true);
                 File.WriteAllText(Path.Combine(studioFolder, "SSMS_22.zip"), "inert");
                 Check(SqlInstallPackages.Read(studioFolder).Single().file == "SSMS_22.zip", "Old underscore ZIP is still recognized");
+                File.WriteAllText(Path.Combine(studioFolder, "SSMS-23.4.zip"), "inert");
+                Check(SqlInstallPackages.Read(studioFolder).Select(step => step.file).OrderBy(name => name)
+                    .SequenceEqual(new[] { "SSMS_22.zip", "SSMS-23.4.zip" }.OrderBy(name => name)),
+                    "Two local SSMS versions stay selectable");
+                File.Delete(Path.Combine(studioFolder, "SSMS_22.zip"));
+                Check(SqlInstallPackages.Read(studioFolder).Single().file == "SSMS-23.4.zip",
+                    "The newer SSMS version suppresses the obsolete missing-file hint");
                 bool rejected = false;
                 try { SqlInstallPackages.Resolve(express, "../other.exe"); } catch (InvalidDataException) { rejected = true; }
                 Check(rejected, "Manifest cannot escape the package");
@@ -385,8 +447,10 @@ namespace ServiceTool
                     var stopButton=workspaceButtons.Single(button=>button.Text=="Отменить");
                     var destinationField=ControlsUnder(workspace).OfType<BrandTextBox>().Single(field=>!field.ReadOnly);
                     deployButton.PerformClick();Application.DoEvents();
-                    Check(stopButton.Enabled&&!deployButton.Enabled&&!destinationField.Enabled,"Active extraction locks conflicting actions and destination");
-                    stopButton.PerformClick();
+                    Check(!stopButton.Visible&&!deployButton.Enabled&&!destinationField.Enabled,"Active extraction hides download actions and locks conflicting controls");
+                    var escape = typeof(BundleDownloadForm).GetMethod("ProcessCmdKey",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    Check((bool)escape.Invoke(workspace, new object[] { new Message(), Keys.Escape }), "Esc cancels extraction in place");
                     var cancelWait = System.Diagnostics.Stopwatch.StartNew();
                     while ((!cancelledWorkspace || !deployButton.Enabled || !destinationField.Enabled) && cancelWait.ElapsedMilliseconds < 5000)
                     {
@@ -428,6 +492,20 @@ namespace ServiceTool
                     Application.DoEvents();
                     var bar=ControlsUnder(page).OfType<DownloadProgressView>().Single();
                     Check(!bar.Visible,"SQL progress stays hidden before extraction");
+                    var palette = ThemePalette.Create(dark);
+                    typeof(SqlManagerPage).GetMethod("ShowInstalled", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                        .Invoke(page, new object[] { new[] { "SQL Server 2022" } });
+                    var installed = ControlsUnder(page).OfType<Label>().Single(label => label.Text.StartsWith("В системе: "));
+                    Check(installed.Font.Bold && installed.ForeColor.ToArgb() == palette.Good.ToArgb(), "Detected SQL summary is bold and green");
+                    var topButtons = ControlsUnder(page.GetControlFromPosition(0, 2)).OfType<BrandButton>()
+                        .OrderBy(button => button.Left).ToArray();
+                    Check(topButtons.Length == 3 && topButtons[0].Text == "Запустить мастер установки" &&
+                        topButtons[1].Text == "Проверить локально" && topButtons[2].Text == "Скачать наборы",
+                        "Install, local check and download appear left to right");
+                    var firstLower = ControlsUnder(page.GetControlFromPosition(0, 5)).OfType<BrandButton>().First();
+                    int upperGap = installed.PointToScreen(Point.Empty).Y - topButtons[0].PointToScreen(new Point(0, topButtons[0].Height)).Y;
+                    int lowerGap = firstLower.PointToScreen(Point.Empty).Y - installed.PointToScreen(new Point(0, installed.Height)).Y;
+                    Check(upperGap > 0 && Math.Abs(upperGap - lowerGap) <= 2, "Balanced gaps around the SQL summary: " + upperGap + " / " + lowerGap + " at " + scale);
                     var gridBefore = ControlsUnder(page).OfType<ServiceGrid>().Single().Height;
                     typeof(SqlManagerPage).GetMethod("SetExtractionProgressVisible", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
                         .Invoke(page, new object[] { true });
@@ -435,18 +513,23 @@ namespace ServiceTool
                     Check(bar.Visible && bar.Height>0 && page.ClientRectangle.Contains(bar.Bounds),"Extraction progress fits in the SQL workspace");
                     var grid=ControlsUnder(page).OfType<ServiceGrid>().Single();
                     Check(grid.Rows.Count==2 && grid.TouchScrollingEnabled, "SQL rows and touch input");
+                    Check(grid.Columns[0].HeaderText == "Выпуск" && grid.Columns[1].HeaderText == "Имя пакета", "SQL package headings");
+                    var packages = grid.Rows.Cast<DataGridViewRow>().Select(row => new { Row = row, Name = Convert.ToString(row.Cells[1].Value) }).ToArray();
+                    Check(packages.Any(row => row.Name.EndsWith(" / Основной пакет")) &&
+                        packages.Single(row => row.Name.EndsWith(" / Пакет обновления")).Row.Cells[1].Style.ForeColor == palette.Warning,
+                        "Primary files are labelled and the update name is yellow in both themes");
+                    Check(SqlInstallPackages.IsUpdate("sqlserver2025-kb5129223-x64.exe") &&
+                        SqlInstallPackages.IsUpdate("SQLServer_Update.exe") &&
+                        !SqlInstallPackages.IsUpdate("SQLServer2025-x64-RUS.iso"), "Update detection is case insensitive");
                     var buttons=ControlsUnder(page).OfType<BrandButton>().ToArray();
-                    Check(buttons.Length==7 && buttons.All(button=>button.Height>0 && button.Parent.ClientRectangle.Contains(button.Bounds)), "SQL buttons stay within footer panels");
+                    Check(buttons.Length==6 && buttons.All(button=>button.Height>0 && button.Parent.ClientRectangle.Contains(button.Bounds)), "SQL buttons stay within footer panels");
                     Check(buttons.GroupBy(button=>button.Parent).All(group=>group.Select(button=>button.Height).Distinct().Count()==1), "SQL buttons match heights within each row");
-                    var prepare=buttons.Single(button=>button.Text=="Подготовить свой набор");
                     var menu=buttons.Single(button=>button.Text=="В меню");
                     var close=buttons.Single(button=>button.Text=="Закрыть");
-                    Check(prepare.Width > menu.Width && menu.Width == close.Width &&
-                        TextRenderer.MeasureText(prepare.Text, prepare.Font).Width + 16 <= prepare.Width, "Custom set button fits its entire caption on one line");
-                    var showJournal=buttons.Single(button=>button.Text=="Показать журнал");
-                    Check(prepare.Parent==menu.Parent && showJournal.Parent==menu.Parent && menu.Parent==close.Parent &&
-                        prepare.Right<showJournal.Left && showJournal.Right<menu.Left && menu.Right<close.Left &&
-                        prepare.Top==menu.Top && menu.Top==close.Top,"SQL footer buttons follow the expected order");
+                    var showJournal=buttons.Single(button=>button.Text=="Журнал");
+                    Check(showJournal.Parent==menu.Parent && menu.Parent==close.Parent &&
+                        showJournal.Right<menu.Left && menu.Right<close.Left &&
+                        showJournal.Top==menu.Top && menu.Top==close.Top,"SQL footer buttons follow the expected order");
                     Check(grid.Height < gridBefore && grid.Parent.Bottom<=page.GetControlFromPosition(0,2).Top,"Only active progress takes space away from the table");
                     var journal = (JournalTextBox)typeof(SqlManagerPage)
                         .GetField("journal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(page);
@@ -467,9 +550,10 @@ namespace ServiceTool
                         Application.DoEvents();
                         Check(grid.DisplayedRowCount(false)>0 && bar.Bottom<=page.GetControlFromPosition(0,5).Top,
                             "SQL table and progress remain visible in a compact workspace");
-                        Check(buttons.All(button=>button.Parent.ClientRectangle.Contains(button.Bounds)) &&
-                            TextRenderer.MeasureText(prepare.Text,prepare.Font).Width+16<=prepare.Width,
-                            "SQL compact footer preserves the custom set caption");
+                        Check(buttons.All(button=>button.Parent.ClientRectangle.Contains(button.Bounds)), "SQL compact footer remains visible");
+                        foreach (var action in topButtons)
+                        using (var graphics = action.CreateGraphics())
+                            Check(action.Height >= action.MeasureCaptionHeight(graphics), "SQL action caption fits on compact screens: " + action.Text);
                     }
                     if(scale==1F)using(var image=new Bitmap(page.Width,page.Height)){
                         page.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));
@@ -493,6 +577,7 @@ namespace ServiceTool
                         "Applied software has no embedded SQL entry");
                 using(var form=new SqlModuleForm())
                 {
+                    Check(form.ClientSize == new Size(1100, 470), "SQL opens at the compact reference size");
                     form.Show(); Application.DoEvents();
                     var page=ControlsUnder(form).OfType<SqlManagerPage>().Single();
                     var timer=System.Diagnostics.Stopwatch.StartNew();

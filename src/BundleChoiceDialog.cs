@@ -94,8 +94,8 @@ namespace ServiceTool
             grid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
             grid.DefaultCellStyle.BackColor = colors.Surface;
             grid.DefaultCellStyle.ForeColor = colors.Text;
-            grid.DefaultCellStyle.SelectionBackColor = colors.Selection;
-            grid.DefaultCellStyle.SelectionForeColor = colors.SelectionText;
+            grid.DefaultCellStyle.SelectionBackColor = colors.RowSelection;
+            grid.DefaultCellStyle.SelectionForeColor = colors.Text;
             grid.ColumnHeadersDefaultCellStyle.BackColor = colors.SurfaceAlt;
             grid.ColumnHeadersDefaultCellStyle.ForeColor = colors.Text;
             grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = colors.SurfaceAlt;
@@ -127,7 +127,7 @@ namespace ServiceTool
                 SelectedRoot = (string)grid.CurrentRow.Tag;
                 DialogResult = DialogResult.OK;
             };
-            ModuleNavigation.StandardFooter(footer, cancel, select);
+            ModuleNavigation.StandardFooter(footer, select, cancel);
             layout.Controls.Add(footer, 0, 2);
             Controls.Add(layout);
             CancelButton = cancel;

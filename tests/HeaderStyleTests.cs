@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -20,6 +21,33 @@ namespace ServiceTool
             if(result<0)result=DwmGetWindowAttribute(form.Handle,19,out value,sizeof(int));
             if(result>=0){Check(value==(dark?1:0),"Native caption: "+form.GetType().Name+" dark="+dark);captions++;}
         }
+
+        private static void CheckToggleSize(Form form)
+        {
+            Size expected;
+            using (var graphics = form.CreateGraphics()) expected = ThemeToggleButton.StandardSize(graphics.DpiY / 96F);
+            foreach (var toggle in Children(form).OfType<ThemeToggleButton>().Where(control => control.Visible))
+                Check(toggle.Size == expected, "Common theme switch size in " + form.GetType().Name +
+                    ": " + toggle.Size + " expected " + expected);
+        }
+
+        private static void CheckCompactTools(Form form, bool dark)
+        {
+            float scale;
+            using (var graphics = form.CreateGraphics()) scale = graphics.DpiY / 96F;
+            form.ClientSize = new Size((int)Math.Round(950 * scale), (int)Math.Round(680 * scale));
+            Application.DoEvents();
+            var theme = Children(form).OfType<ThemeToggleButton>().Single();
+            var choose = Children(form).OfType<Button>().Single(button => button.Text == "Выбрать папку");
+            int gap = choose.PointToScreen(Point.Empty).Y - theme.PointToScreen(new Point(0, theme.Height)).Y;
+            CheckToggleSize(form);
+            Check(gap >= Math.Round(10 * scale), "Tools header leaves a visible gap above folder selection: " + gap);
+            using (var image = new Bitmap(form.Width, form.Height))
+            {
+                form.DrawToBitmap(image, new Rectangle(Point.Empty, image.Size));
+                image.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, dark ? "tools-header-dark.png" : "tools-header-light.png"));
+            }
+        }
         [STAThread] private static int Main()
         {
             try
@@ -38,6 +66,7 @@ namespace ServiceTool
                         // Compare equal usable widths above every module's minimum;
                         // portrait/minimum-width behavior is covered separately.
                         form.Show();form.ClientSize=new Size(2400,1800);Application.DoEvents();form.PerformLayout();Application.DoEvents();Caption(form,dark);
+                        CheckToggleSize(form);
                         var root=Children(form).OfType<TableLayoutPanel>().First();
                         var logo=Children(form).OfType<PictureBox>().First();
                         int logoTop = root.PointToClient(logo.PointToScreen(Point.Empty)).Y;
@@ -66,10 +95,11 @@ namespace ServiceTool
                         typeof(Control).GetMethod("RecreateHandle",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).Invoke(form,null);
                         Application.DoEvents();Check(root.Padding==beforeRecreate,"Recreated handle must not rescale header twice: "+form.GetType().Name);
                         Caption(form,dark);
+                        if (form is ToolsDeploymentForm) CheckCompactTools(form, dark);
                     }
                     var colors=ThemePalette.Create(dark);
-                    Form[] dialogs={new AboutDialog(colors,null),new LibraryActionDialog(colors,null,new LibraryCheck[0]),new ServiceAccountDialog(colors,ServiceInstallProfile.Default(@"C:\fixture\HttpService.exe"),false),new LogArchiveDialog(colors,"BARS",new List<LogDateFolder>(),DateTime.Today),new SoftwareRemoteDialog(colors,null,"anydesk")};
-                    foreach(var form in dialogs)using(form){form.StartPosition=FormStartPosition.Manual;form.Location=new Point(-20000,-20000);form.ShowInTaskbar=false;form.Show();Application.DoEvents();Caption(form,dark);}
+                    Form[] dialogs={new AboutDialog(colors,null),new LibraryActionDialog(colors,null,new LibraryCheck[0]),new ServiceAccountDialog(colors,ServiceInstallProfile.Default(@"C:\fixture\HttpService.exe"),false),new LogArchiveDialog(colors,"BARS",new List<LogDateFolder>(),DateTime.Today),new SoftwareRemoteDialog(colors,null,"anydesk"),new TenantHostsDialog(colors,null)};
+                    foreach(var form in dialogs)using(form){form.StartPosition=FormStartPosition.Manual;form.Location=new Point(-20000,-20000);form.ShowInTaskbar=false;form.Show();Application.DoEvents();Caption(form,dark);CheckToggleSize(form);}
                 }
                 Console.WriteLine("HeaderStyleTests: "+count+" passed; "+captions+" supported native caption checks. No system changes.");return 0;
             }

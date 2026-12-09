@@ -27,7 +27,20 @@ namespace ServiceTool
             Check(LibraryDevExpress.DescribeArchives("11DevExpress 2013.2.7.7z").Single().Id == all[1].Id,
                 "A numeric prefix can directly precede the product name.");
             Check(!LibraryDevExpress.MatchesArchive("DevExpress 99.9.9.7z") && !LibraryDevExpress.MatchesArchive("DevExpress 8.2.exe"),
-                "Other versions and executable installers are not archive profiles.");
+                "Unknown assembly families and executable installers are excluded.");
+            var patch = LibraryDevExpress.DescribeArchives("DevExpress_22.1.25.7z").Single();
+            Check(patch.Version == "22.1.25" && patch.Id != all[3].Id && LibraryDevExpress.IsArchive(patch),
+                "New patches inherit the family's inventory and have an independent component identity.");
+            var patchAlias = LibraryDevExpress.DescribeArchives("DevExpress 2013.2.19.7z").Single();
+            Check(patchAlias.Version == "13.2.19" && patchAlias.Id != all[1].Id,
+                "New patches also follow the old 2013 naming convention.");
+            var patchCloud = BundlePackageIdentity.Read(null, "/_libraries/DevExpress_22.1.25.7z");
+            Check(patchCloud != null && patchCloud.Key == "library|" + patch.Id, "Cloud and local patch identities agree.");
+            Directory.CreateDirectory(Path.Combine(root, "DevExpress 22.1.25"));
+            Directory.CreateDirectory(Path.Combine(root, "DevExpress 22.1.4"));
+            LibraryDevExpress.DeleteVersionFolder(root, "22.1.25");
+            Check(!Directory.Exists(Path.Combine(root, "DevExpress 22.1.25")) &&
+                Directory.Exists(Path.Combine(root, "DevExpress 22.1.4")), "Deleting a patch preserves the previous version.");
             var combined = LibraryDevExpress.DescribeArchives("12.devexpress.7z").ToArray();
             Check(combined.Select(p => p.Version).SequenceEqual(Versions.Skip(2)) &&
                 LibraryDevExpress.ArchivePriority(all[2]) > LibraryDevExpress.ArchivePriority(combined[0]),

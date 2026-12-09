@@ -68,6 +68,7 @@ namespace ServiceTool
         {
             int number;
             if (StandardPositions.TryGetValue(package.Id, out number)) return number;
+            if (LibraryDevExpress.IsPackage(package)) return package.Order + 1;
             number = LeadingPosition(package.RelativePath);
             return number >= 2 && number <= 18 ? number : 19;
         }
@@ -121,7 +122,7 @@ namespace ServiceTool
         internal static void MergeDiscovered(IEnumerable<LibraryPackage> packages)
         {
             var all = All().Where(p => !LibraryDevExpress.IsPackage(p))
-                .Concat(LibraryDevExpress.DefaultPackages()).ToDictionary(p => p.Id);
+                .Concat(LibraryDevExpress.DefaultPackages()).Concat(LibraryDevExpress.AdditionalManagedPackages()).ToDictionary(p => p.Id);
             foreach (LibraryPackage package in packages) all[package.Id] = package;
             Replace(all.Values);
         }

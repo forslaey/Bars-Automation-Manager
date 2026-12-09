@@ -1,5 +1,8 @@
 using System;
+using System.Drawing;
 using System.Linq;
+using System.Reflection;
+using System.Windows.Forms;
 namespace ServiceTool
 {
  internal static class DotNetPresentationTests
@@ -31,7 +34,30 @@ namespace ServiceTool
      "Ordinary cleanup removes only the old copy after verified publication");
    }
    finally { System.IO.Directory.Delete(folder,true); }
-   Console.WriteLine("PASS: "+count+" .NET presentation assertions; no system reads or installers.");return 0;
+   Application.EnableVisualStyles();
+   foreach (bool dark in new[] {false,true})
+   using (var form = new DotNetUpdatesForm(() => null))
+   {
+    form.SetTheme(dark, false);
+    form.StartPosition = FormStartPosition.Manual;
+    form.Location = new Point(-16000, -16000);
+    form.Show();
+    float scale = form.DeviceDpi / 96F;
+    WindowPlacement.Center(form, new Rectangle(-16000, -16000, (int)Math.Round(720 * scale), (int)Math.Round(336 * scale)));
+    var grid = (DataGridView)typeof(DotNetUpdatesForm).GetField("grid", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(form);
+    var settle = System.Diagnostics.Stopwatch.StartNew();
+    do
+    {
+     Application.DoEvents();
+     System.Threading.Thread.Sleep(10);
+    }
+    while (settle.ElapsedMilliseconds < 1500 && grid.Height < grid.ColumnHeadersHeight + grid.Rows[0].Height);
+    Check(grid.Height >= grid.ColumnHeadersHeight + grid.Rows[0].Height,
+     "A compact .NET window must show a complete row. DPI " + form.DeviceDpi +
+     ", grid " + grid.Height + ", header " + grid.ColumnHeadersHeight + ", row " + grid.Rows[0].Height);
+    form.Close();
+   }
+   Console.WriteLine("PASS: "+count+" .NET presentation and compact-window assertions; no system reads or installers.");return 0;
   }catch(Exception ex){Console.Error.WriteLine(ex);return 1;}}
  }
 }

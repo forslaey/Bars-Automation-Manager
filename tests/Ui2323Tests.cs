@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -18,9 +18,9 @@ namespace ServiceTool
         [STAThread] static int Main(){try{
             Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
             var state=new Dictionary<string,string>{{"admin.EnableLUA","0"},{"firewall.Domain","True"},{"firewall.Private","False"},{"firewall.Public","True"},{"folders.Count","1"},{"folders.Checked","7"},{"folders.Restricted","0"},{"folders.Errors","0"},{"folders.Skipped","0"}};
-            Check(SystemSettingsPresentation.Status("admin",state)=="Отключено","Exact UAC state");Check(SystemSettingsPresentation.Status("firewall",state).Contains("Частный: отключено"),"Russian firewall state");Check(SystemSettingsPresentation.Status("folders",state).StartsWith("Полные права на папки выданы\n"),"Verified recursive permissions status");state["folders.Restricted"]="1";Check(!SystemSettingsPresentation.Status("folders",state).StartsWith("Полные права на папки выданы\n"),"Partial grants never claim full access");state.Remove("folders.Errors");Check(!SystemSettingsPresentation.Status("folders",state).StartsWith("Полные права на папки выданы\n"),"Missing audit field never claims full access");
+            Check(SystemSettingsPresentation.Status("admin",state)=="UAC отключён. Часть правил не проверена","Partial administrator readback");Check(SystemSettingsPresentation.Status("firewall",state)=="Отключено 1 из 3 профилей" && SystemSettingsPresentation.FirewallDetails(state).Contains("Частный: отключено"),"Firewall summary and details");Check(SystemSettingsPresentation.Status("folders",state).StartsWith("Полный доступ подтверждён"),"Verified recursive permissions status");state["folders.Restricted"]="1";Check(!SystemSettingsPresentation.Status("folders",state).StartsWith("Полный доступ подтверждён"),"Partial grants never claim full access");state.Remove("folders.Errors");Check(!SystemSettingsPresentation.Status("folders",state).StartsWith("Полный доступ подтверждён"),"Missing audit field never claims full access");
             foreach(var p in InitialSystemSettings.PasswordPolicies)state["passwords."+p.Name]=InitialSystemSettings.Value(p.Bars);
-            Check(SystemSettingsPresentation.Status("passwords",state).StartsWith("Политики BARS применены"),"Password profile compared with actual values");state["passwords.MinimumPasswordLength"]="8";Check(SystemSettingsPresentation.Status("passwords",state).Contains("отличаются"),"Different password policy detected");
+            Check(SystemSettingsPresentation.Status("passwords",state).StartsWith("Ограничения для локальных паролей сняты"),"Password settings compared with actual values");state["passwords.MinimumPasswordLength"]="8";Check(SystemSettingsPresentation.Status("passwords",state).Contains("отличаются"),"Different password policy detected");
             Check(MainForm.ServiceActionMessage(new ServiceEntry{Name="Fixture",DisplayName="Тестовая служба"},"startup","auto-delayed").Contains("с задержкой"),"Russian service action");
             foreach(bool dark in new[]{false,true})
             {
@@ -49,7 +49,7 @@ namespace ServiceTool
                 using(var form=new MainForm(null,true)){
                     form.SetTheme(dark,false);Show(form);var log=Field<TextBox>(form,"log");int initial=log.TextLength;
                     for(int i=0;i<30;i++)form.GetType().GetMethod("AppendLog",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(form,new object[]{"Проверка действия "+i});
-                    All(form).OfType<Button>().Single(b=>b.Text=="Показать журнал").PerformClick(); Application.DoEvents();
+                    All(form).OfType<Button>().Single(b=>b.Text=="Журнал").PerformClick(); Application.DoEvents();
                     var journal=form.OwnedForms.Single();
                     var live=All(journal).OfType<JournalTextBox>().Single();
                     Check(log.TextLength>initial && live.Text==log.Text && live.FirstVisibleLine>0,"Service action log automatically follows newest entry");

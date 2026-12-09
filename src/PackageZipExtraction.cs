@@ -84,7 +84,7 @@ namespace ServiceTool
                 var checksums = ZipIntegrity.ReadChecksums(source, entries.Count, token);
                 var buffer = new byte[64 * 1024];
                 for (int i = 0; i < entries.Count; i++)
-                    ZipIntegrity.CopyEntry(entries[i], checksums[i], null, buffer, token);
+                    ZipIntegrity.CopyEntry(source, entries[i], checksums[i], null, buffer, token);
                 return entries.Select(entry => entry.FullName.Replace('\\', '/')).ToArray();
             }
         }
@@ -122,7 +122,7 @@ namespace ServiceTool
                         if(wrapped)relative=relative.Substring(prefix.Length);
                         if (directory)
                         {
-                            ZipIntegrity.CopyEntry(entry, checksums[i], null, buffer, token);
+                            ZipIntegrity.CopyEntry(source, entry, checksums[i], null, buffer, token);
                             if (relative.Length != 0)
                                 Directory.CreateDirectory(WindowsFilePath.ForIo(YandexBundleSource.LocalPath(staging, "/" + relative.TrimEnd('/'))));
                             continue;
@@ -131,7 +131,7 @@ namespace ServiceTool
                         Directory.CreateDirectory(WindowsFilePath.ForIo(Path.GetDirectoryName(destination)));
                         using (var output = new FileStream(WindowsFilePath.ForIo(destination), FileMode.CreateNew))
                         {
-                            ZipIntegrity.CopyEntry(entry, checksums[i], output, buffer, token, count =>
+                            ZipIntegrity.CopyEntry(source, entry, checksums[i], output, buffer, token, count =>
                             {
                                 written+=count;
                                 if(report!=null&&clock.ElapsedMilliseconds>=80){report(new TransferProgress{Stage="Распаковываем комплект…",File=relative,Bytes=written,Total=total});clock.Restart();}

@@ -25,9 +25,11 @@ namespace ServiceTool
         internal static ManagerApplicationContext ActiveContext;
         internal Form CurrentWindow { get; private set; }
 
-        internal ManagerApplicationContext(Func<Form> initialWindow) : this(initialWindow, () => new ManagerHub()) { }
+        internal ManagerApplicationContext(Func<Form> initialWindow, Action beforeShow = null)
+            : this(initialWindow, () => new ManagerHub(), beforeShow: beforeShow) { }
 
-        internal ManagerApplicationContext(Func<Form> initialWindow, Func<ManagerHub> hubFactory, Func<ManagerHub, string, DialogResult> confirm = null)
+        internal ManagerApplicationContext(Func<Form> initialWindow, Func<ManagerHub> hubFactory,
+            Func<ManagerHub, string, DialogResult> confirm = null, Action beforeShow = null)
         {
             createHub = hubFactory;
             confirmExit = confirm ?? ((owner, message) => BrandMessageBox.Show(owner, message,
@@ -36,6 +38,7 @@ namespace ServiceTool
             try
             {
                 Form window = CreateWindow(initialWindow);
+                if (beforeShow != null) beforeShow();
                 ShowWindow(window);
                 if (!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("BARS_MANAGER_LAUNCH_DIRECTORY")))
                 {
@@ -134,6 +137,7 @@ namespace ServiceTool
                 window = child;
             }
             CurrentWindow = window;
+            if (hub != null && window != hub) hub.ClearCardAccent();
             if (window.WindowState == FormWindowState.Minimized) window.WindowState = FormWindowState.Normal;
             if (!window.Visible) window.Show();
             window.Activate();
@@ -143,6 +147,7 @@ namespace ServiceTool
         {
             var window = (Form)sender;
             CurrentWindow = window;
+            if (hub != null && window != hub) hub.ClearCardAccent();
             bool dark = ThemePreference.LoadDark();
             var services = window as MainForm;
             if (services != null && (services.BackColor.GetBrightness() < .5F) != dark) services.SetTheme(dark, false);
@@ -166,10 +171,10 @@ namespace ServiceTool
             var operationDialogs = Application.OpenForms.Cast<Form>()
                 .Where(form => form.Visible && IsOwnedByModule(form)).Reverse().ToArray();
             var active = modules.Values.Concat(operationDialogs).OfType<IModuleOperation>().Select(module => module.ActiveOperation);
-            var running = active.Where(item => item != null).Select(item => "• " + item).ToArray();
+            var running = active.Where(item => !String.IsNullOrWhiteSpace(item)).Select(OperationMessage.FinishSentence).ToArray();
             if (running.Length != 0 && confirmExit(hub,
                 "Закрыть программу и все открытые модули?\r\n\r\nСейчас выполняется:\r\n" + String.Join("\r\n", running) +
-                "\r\n\r\nМенеджер запросит отмену там, где это поддерживается. Для остальных действий нужно дождаться завершения.") != DialogResult.Yes) return;
+                "\r\n\r\nМенеджер запросит отмену там, где это поддерживается. Переданные Windows команды служб могут продолжиться после закрытия. Другие операции могут потребовать завершения.") != DialogResult.Yes) return;
 
             exitRequested = true;
             hub.BeginInvoke((MethodInvoker)(() => CloseDialogs(operationDialogs)));

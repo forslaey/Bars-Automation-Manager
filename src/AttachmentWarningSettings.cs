@@ -140,7 +140,7 @@ namespace ServiceTool
             if (ContainsExe(current)) return;
             string applied = string.IsNullOrEmpty(current) || current.EndsWith(";", StringComparison.Ordinal)
                 ? current + Extension : current + ";" + Extension;
-            store.WriteBackup(new[] { current == null ? "0" : "1", "=" + current, applied });
+            if (backup == null) store.WriteBackup(new[] { current == null ? "0" : "1", "=" + current, applied });
             WriteAndVerify(store, applied);
         }
 

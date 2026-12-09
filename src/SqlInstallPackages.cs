@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -21,6 +21,13 @@ namespace ServiceTool
     internal static class SqlInstallPackages
     {
         internal const string ManifestName = "package.json";
+        private static readonly Regex UpdateName = new Regex(@"(?:^|[^a-z])(?:kb(?:\d+)?(?![a-z0-9])|updates?(?![a-z]))",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        internal static bool IsUpdate(string path)
+        {
+            return !String.IsNullOrEmpty(path) && UpdateName.IsMatch(Path.GetFileNameWithoutExtension(path));
+        }
 
         internal static string Resolve(string folder, string relative)
         {
@@ -75,26 +82,27 @@ namespace ServiceTool
             var expected = (catalog??ExpectedFiles())[Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar))];
             var available = Discover(folder).Select(path => path.Substring(prefix.Length).Replace(Path.DirectorySeparatorChar, '/')).ToArray();
             var present = new HashSet<string>(available.Select(InstallerName), StringComparer.OrdinalIgnoreCase);
-            foreach (string launcher in available.Where(path => Path.GetFileName(path).StartsWith("vs_SSMS", StringComparison.OrdinalIgnoreCase)))
-                foreach (string directory in launcher.Split('/').Take(launcher.Count(ch => ch == '/')))
-                    if (IsStudioArchive(directory + ".zip")) present.Add(InstallerName(directory + ".zip"));
             return available.Concat(expected.Where(path => !present.Contains(InstallerName(path))))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Select(relative => new SqlInstallStep { file = relative, label = Path.GetFileName(relative) })
-                .OrderBy(step => Path.GetFileName(step.file).IndexOf("-KB", StringComparison.OrdinalIgnoreCase) >= 0)
+                .OrderBy(step => IsUpdate(step.file))
                 .ThenBy(step => step.file, StringComparer.CurrentCultureIgnoreCase).ToArray();
         }
 
         private static bool IsStudioArchive(string file)
         {
-            return IsArchive(file) && (file.StartsWith("SSMS_", StringComparison.OrdinalIgnoreCase) ||
-                file.StartsWith("SSMS ", StringComparison.OrdinalIgnoreCase));
+            if (!IsArchive(file)) return false;
+            string stem = Path.GetFileNameWithoutExtension(file);
+            return stem.Equals("SSMS", StringComparison.OrdinalIgnoreCase) ||
+                Regex.IsMatch(stem, @"^SSMS[ _.-]+\S", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         }
 
         private static string InstallerName(string path)
         {
             string file = Path.GetFileName(path);
-            if (IsStudioArchive(file)) return file.Replace('_', ' ');
+            if (IsStudioArchive(file) || (file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                (file.StartsWith("vs_SSMS", StringComparison.OrdinalIgnoreCase) ||
+                    file.StartsWith("SSMS-Setup", StringComparison.OrdinalIgnoreCase)))) return "SSMS";
             // A present update replaces the missing-file hint for the same SQL Server year.
             var update = Regex.Match(file, @"^SQLServer(?<year>[0-9]{4}).*-KB[0-9]+-x64\.exe$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -125,23 +133,6 @@ namespace ServiceTool
                     foreach (var file in Discover(child)) yield return file;
         }
 
-        internal static void Save(string folder, SqlInstallStep[] steps)
-        {
-            foreach (var step in steps) Resolve(folder, step.file);
-            string target = YandexBundleSource.LocalPath(folder, "/" + ManifestName);
-            string temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            bool extended = WindowsFilePath.ForIo(temporary) != temporary;
-            temporary = WindowsFilePath.ForIo(temporary, extended);
-            target = WindowsFilePath.ForIo(target, extended);
-            try
-            {
-                File.WriteAllText(temporary, new JavaScriptSerializer().Serialize(new { steps }));
-                if (File.Exists(target)) File.Replace(temporary, target, null);
-                else File.Move(temporary, target);
-            }
-            finally { if (File.Exists(temporary)) File.Delete(temporary); }
-        }
-
         internal static string[] Installed()
         {
             var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -152,14 +143,14 @@ namespace ServiceTool
                 using (var instances = root.OpenSubKey(sql + @"Instance Names\SQL"))
                     if (instances != null) foreach (string name in instances.GetValueNames())
                     using (var setup = root.OpenSubKey(sql + Convert.ToString(instances.GetValue(name)) + @"\Setup"))
-                        result.Add("SQL Server " + name + (setup == null ? "" : " · " + Convert.ToString(setup.GetValue("Version"))));
+                        result.Add("SQL Server " + name + (setup == null ? "" : ", версия " + Convert.ToString(setup.GetValue("Version"))));
                 using (var uninstall = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"))
                     if (uninstall != null) foreach (string key in uninstall.GetSubKeyNames())
                     using (var product = uninstall.OpenSubKey(key))
                     {
                         string name = product == null ? "" : Convert.ToString(product.GetValue("DisplayName"));
                         if (name.IndexOf("SQL Server Management Studio", StringComparison.OrdinalIgnoreCase) >= 0)
-                            result.Add(name + " · " + Convert.ToString(product.GetValue("DisplayVersion")));
+                            result.Add(name + ", версия " + Convert.ToString(product.GetValue("DisplayVersion")));
                     }
             }
             return result.OrderBy(name => name).ToArray();
@@ -190,6 +181,7 @@ namespace ServiceTool
         internal sealed class LaunchResult
         {
             internal string MountedImage, StagingDirectory;
+            internal System.Threading.Tasks.Task<int> Completion;
         }
 
         internal static LaunchResult Run(string path, CancellationToken token)
@@ -222,11 +214,11 @@ namespace ServiceTool
                 {
                     SoftwareTrust.Signature(path, "Microsoft Corporation");
                     string arguments=Path.GetFileName(path).StartsWith("vs_SSMS",StringComparison.OrdinalIgnoreCase)
-                        ? (File.Exists(Path.Combine(Path.GetDirectoryName(path),"Layout.json"))?"--noWeb":"") : "";
+                        ? (File.Exists(Path.Combine(Path.GetDirectoryName(path),"Layout.json"))?"--wait --noWeb":"--wait") : "";
                     token.ThrowIfCancellationRequested();
-                    LaunchInstaller(path, arguments, Process.Start);
+                    Process wizard = LaunchInstaller(path, arguments, Process.Start);
                     launched = true;
-                    return new LaunchResult { MountedImage = image, StagingDirectory = stage };
+                    return new LaunchResult { MountedImage = image, StagingDirectory = stage, Completion = WaitForInstaller(wizard) };
                 }
             }
             catch (Exception error)
@@ -245,12 +237,39 @@ namespace ServiceTool
             }
         }
 
-        internal static void LaunchInstaller(string path, string arguments, Func<ProcessStartInfo, Process> start)
+        internal static async System.Threading.Tasks.Task RunInInstallerQueue(
+            Func<System.Threading.Tasks.Task> run, CancellationToken token, Action<string> waiting)
+        {
+            const string label = "мастер SQL Server и SSMS";
+            using (await WindowsOperationQueue.EnterAsync(() => waiting(WindowsOperationQueue.WaitingMessage),
+                () => token.IsCancellationRequested, owner: label))
+            using (await WindowsOperationQueue.EnterAsync(() => waiting(WindowsOperationQueue.WaitingFor(WindowsOperationQueue.Resource.BarsPrograms)),
+                () => token.IsCancellationRequested, WindowsOperationQueue.Resource.BarsPrograms, label))
+            {
+                token.ThrowIfCancellationRequested();
+                await run();
+            }
+        }
+
+        internal static Process LaunchInstaller(string path, string arguments, Func<ProcessStartInfo, Process> start)
         {
             var info = new ProcessStartInfo(path, arguments)
             { WorkingDirectory = Path.GetDirectoryName(path), UseShellExecute = true, Verb = "runas" };
-            using (var process = start(info))
-                if (process == null) throw new IOException("Мастер установки не запущен.");
+            var process = start(info);
+            if (process == null) throw new IOException("Мастер установки не запущен.");
+            return process;
+        }
+
+        internal static System.Threading.Tasks.Task<int> WaitForInstaller(Process process)
+        {
+            return System.Threading.Tasks.Task.Run(() =>
+            {
+                using (process)
+                {
+                    process.WaitForExit();
+                    return process.ExitCode;
+                }
+            });
         }
 
         internal static bool RequiresShortPath(string path)
@@ -312,7 +331,13 @@ namespace ServiceTool
         internal static string KeyFile(string folder, string installer)
         {
             if (!ShowsKeys(folder, installer)) return null;
-            foreach (string root in new[] { Path.GetDirectoryName(installer), folder }.Distinct(StringComparer.OrdinalIgnoreCase))
+            var roots = new[] { Path.GetDirectoryName(installer), folder }.Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (string root in roots)
+            {
+                string path = YandexBundleSource.LocalPath(root, "/" + SqlKeyEnvelope.FileName);
+                if (File.Exists(WindowsFilePath.ForIo(path))) return path;
+            }
+            foreach (string root in roots)
                 foreach (string name in new[] { "ket.txt", "key.txt", "Ключи установки.txt" })
                 {
                     string path = YandexBundleSource.LocalPath(root, "/" + name);
@@ -321,26 +346,27 @@ namespace ServiceTool
             return null;
         }
 
-        internal static string ReadKeys(string path)
+        internal static string ReadKeys(string path, string masterPassword = null)
         {
+            bool encrypted = Path.GetFileName(path).Equals(SqlKeyEnvelope.FileName, StringComparison.OrdinalIgnoreCase);
             using (var stream = File.OpenRead(WindowsFilePath.ForIo(path)))
             {
-                if (stream.Length > 64 * 1024) throw new InvalidDataException("Файл ключей больше 64 КБ.");
-                byte[] bytes = new byte[checked((int)stream.Length)];
-                int offset = 0;
-                while (offset < bytes.Length)
-                {
-                    int read = stream.Read(bytes, offset, bytes.Length - offset);
-                    if (read == 0) break;
-                    offset += read;
-                }
+                int limit = encrypted ? SqlKeyEnvelope.MaximumEnvelopeBytes : SqlKeyEnvelope.MaximumPlainBytes;
+                if (stream.Length > limit) throw new InvalidDataException("Файл ключей превышает допустимый размер.");
+                byte[] bytes;
+                using (var reader = new BinaryReader(stream)) bytes = reader.ReadBytes(checked((int)stream.Length));
                 try
                 {
-                    using (var data = new MemoryStream(bytes, 0, offset))
-                    using (var reader = new StreamReader(data, new UTF8Encoding(false, true), true))
-                        return reader.ReadToEnd();
+                    if (encrypted) return SqlKeyEnvelope.Open(bytes, masterPassword ?? WorkstationMasterPassword.Read());
+                    try
+                    {
+                        using (var data = new MemoryStream(bytes))
+                        using (var reader = new StreamReader(data, new UTF8Encoding(false, true), true))
+                            return reader.ReadToEnd();
+                    }
+                    catch (DecoderFallbackException) { return Encoding.GetEncoding(1251).GetString(bytes); }
                 }
-                catch (DecoderFallbackException) { return Encoding.GetEncoding(1251).GetString(bytes, 0, offset); }
+                finally { Array.Clear(bytes, 0, bytes.Length); }
             }
         }
     }

@@ -1,5 +1,8 @@
-﻿param([string] $OutputDirectory = $PSScriptRoot, [switch] $Sign, [string] $CertificateThumbprint, [string] $TimestampServer = 'http://timestamp.digicert.com', [string] $ReferenceAssemblies, [switch] $EmbedWorkstationSettings, [string] $WorkstationTemplate, [switch] $InitializeServiceToolsPassword, [string] $WorkstationTemplateCertificateThumbprint, [string] $CashDeskKeyFile)
+param([string] $OutputDirectory = $PSScriptRoot, [switch] $Sign, [string] $CertificateThumbprint, [string] $TimestampServer = 'http://timestamp.digicert.com', [string] $ReferenceAssemblies, [switch] $EmbedWorkstationSettings, [string] $WorkstationTemplate, [switch] $InitializeServiceToolsPassword, [string] $WorkstationTemplateCertificateThumbprint, [string] $CashDeskKeyFile, [switch] $PublicBuild, [string] $ZipCrcLibrary)
 $ErrorActionPreference = 'Stop'
+if ($PublicBuild -and ($EmbedWorkstationSettings -or $WorkstationTemplate -or $InitializeServiceToolsPassword -or $CashDeskKeyFile)) {
+    throw 'Публичная сборка несовместима с параметрами встраивания внутренних данных.'
+}
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = $PSScriptRoot }
 $taskCompiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $taskCompiler)) { $taskCompiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
@@ -52,21 +55,39 @@ try {
     if ($Sign) { foreach ($taskArchitecture in @('x86','x64')) { & (Join-Path $PSScriptRoot 'tools\Sign-File.ps1') -FilePath (Join-Path $taskBuild "Installer.$taskArchitecture.exe") -CertificateThumbprint $CertificateThumbprint -TimestampServer $TimestampServer } }
     $taskSources = @(Get-ChildItem -LiteralPath $taskSource -File -Filter '*.cs' | ForEach-Object FullName)
     $taskResources = @("/resource:$(Join-Path $taskAssets 'BundleManifest.json'),BARS.BundleManifest.json", "/resource:$(Join-Path $taskAssets 'BarsHeader.png'),BARS.Logo.png", "/resource:$(Join-Path $taskAssets 'BarsHeaderDark.png'),BARS.Logo.Dark.png", "/resource:$(Join-Path $taskAssets '12-novyy-god-300dpi.png'),BARS.NewYear.png", "/resource:$(Join-Path $taskAssets 'Bars.ico'),BARS.Icon.ico", "/resource:$(Join-Path $taskAssets 'AnyDesk.png'),BARS.AnyDesk.png", "/resource:$(Join-Path $taskAssets 'RuDesktop.png'),BARS.RuDesktop.png")
-    $taskResources += "/resource:$(Join-Path $taskAssets 'Leya.png'),BARS.Leya.png"
+    $taskResources += "/resource:$(Join-Path $taskAssets 'PolinaPortrait.png'),BARS.PolinaPortrait.png"
+    $taskResources += "/resource:$(Join-Path $taskAssets 'FerrisHappy.png'),BARS.FerrisHappy.png"
+    $taskResources += "/resource:$(Join-Path $PSScriptRoot 'CHANGELOG.md'),BARS.Changelog.md"
+    foreach ($asset in Get-ChildItem -LiteralPath (Join-Path $taskAssets "About") -Filter "*.png" -File) {
+        $taskResources += "/resource:$($asset.FullName),BARS.About.$($asset.Name)"
+    }
+    $taskResources += "/resource:$(Join-Path $taskAssets 'BarsIcon.png'),BARS.StartupIcon.png"
+    $taskResources += "/resource:$(Join-Path $taskAssets 'TableIcons.png'),BARS.TableIcons.png"
+    foreach ($cert in Get-ChildItem -LiteralPath (Join-Path $taskAssets 'MintsifryCertificates') -File -Filter '*.cer') {
+        $taskResources += "/resource:$($cert.FullName),BARS.Mintsifry.$($cert.Name)"
+    }
+    foreach ($event in @('Completed', 'Error', 'Attention')) {
+        $taskResources += "/resource:$(Join-Path $taskAssets ('notification-' + $event.ToLowerInvariant() + '.wav')),BARS.Sound.$event.wav"
+    }
     $taskResources += "/resource:$(Join-Path $taskAssets 'WinacDiamond.png'),BARS.WinacDiamond.png"
     $taskResources += "/resource:$(Join-Path $taskAssets 'ResetUserProfile.cmd'),BARS.ResetUserProfile"
     $taskResources += "/resource:$(Join-Path $taskAssets 'VcArchive7za.bin'),BARS.VcArchive7za"
+    $taskResources += "/resource:$(Join-Path $taskAssets 'BarsControlSigner.cer'),BARS.WorkstationControlSigner"
     $taskResources += "/resource:$(Join-Path $taskAssets 'VcArchive7za-LICENSE.txt'),BARS.VcArchive7zaLicense"
+    if ($ZipCrcLibrary) {
+        $taskResources += "/resource:$((Get-Item -LiteralPath $ZipCrcLibrary -ErrorAction Stop).FullName),BARS.ZipCrc"
+        $taskResources += "/resource:$(Join-Path $PSScriptRoot 'tools\ZipCrc\LICENSES.txt'),BARS.ZipCrc.Licenses"
+    }
     $archivePasswordFile = Join-Path $taskAssets 'ArchivePassword.key'
-    if (Test-Path -LiteralPath $archivePasswordFile -PathType Leaf) {
+    if (!$PublicBuild -and (Test-Path -LiteralPath $archivePasswordFile -PathType Leaf)) {
         $taskResources += "/resource:$archivePasswordFile,BARS.ArchivePassword,private"
     }
-    if (Test-Path -LiteralPath $serviceToolsPasswordFile -PathType Leaf) {
+    if (!$PublicBuild -and (Test-Path -LiteralPath $serviceToolsPasswordFile -PathType Leaf)) {
         if ((Get-Item -LiteralPath $serviceToolsPasswordFile).Length -ne 48) { throw 'Повреждён ресурс пароля служебных программ.' }
         $taskResources += "/resource:$serviceToolsPasswordFile,BARS_SERVICE_TOOLS_PASSWORD,private"
     }
     $serviceInstallerPasswordFile = Join-Path $taskAssets 'ServiceInstallerPassword.key'
-    if (Test-Path -LiteralPath $serviceInstallerPasswordFile -PathType Leaf) {
+    if (!$PublicBuild -and (Test-Path -LiteralPath $serviceInstallerPasswordFile -PathType Leaf)) {
         if ((Get-Item -LiteralPath $serviceInstallerPasswordFile).Length -ne 48) { throw 'Повреждён ресурс пароля модуля установки.' }
         $taskResources += "/resource:$serviceInstallerPasswordFile,BARS_SERVICE_INSTALLER_PASSWORD,private"
     }

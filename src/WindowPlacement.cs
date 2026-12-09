@@ -7,11 +7,9 @@ namespace ServiceTool
     internal sealed class WindowPlacement
     {
         private Rectangle bounds;
-        private FormWindowState state;
         internal void Capture(Form form)
         {
             bounds = form.WindowState == FormWindowState.Normal ? form.Bounds : form.RestoreBounds;
-            state = form.WindowState == FormWindowState.Maximized ? FormWindowState.Maximized : FormWindowState.Normal;
         }
         internal Rectangle WorkingArea { get { return Screen.FromRectangle(bounds).WorkingArea; } }
         internal void Restore(Form form)
@@ -19,7 +17,6 @@ namespace ServiceTool
             form.StartPosition = FormStartPosition.Manual;
             form.WindowState = FormWindowState.Normal;
             form.Bounds = Fit(bounds, Screen.FromRectangle(bounds).WorkingArea);
-            form.WindowState = state;
         }
         internal static Rectangle Fit(Rectangle bounds, Rectangle area)
         {

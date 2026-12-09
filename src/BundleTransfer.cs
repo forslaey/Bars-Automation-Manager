@@ -87,12 +87,31 @@ namespace ServiceTool
                 }
             }
         }
+        internal static bool IsLocalStorageFailure(Exception error)
+        {
+            if (error is UnauthorizedAccessException) return true;
+            if (!(error is IOException)) return false;
+            switch (unchecked((uint)error.HResult))
+            {
+                case 0x80070003: // Path not found
+                case 0x80070005: // Access denied
+                case 0x80070020: // Sharing violation
+                case 0x80070021: // Lock violation
+                case 0x80070027: // Handle disk full
+                case 0x80070070: // Disk full
+                case 0x800700CE: // Path too long
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         static void WaitRetry(int delay,CancellationToken token,Action<string> stage,string reason)
         {
             var watch=System.Diagnostics.Stopwatch.StartNew();
             while(watch.ElapsedMilliseconds<delay){
                 int remaining=Math.Max(1,delay-(int)watch.ElapsedMilliseconds);
-                if(stage!=null)stage("Повтор через "+((remaining+999)/1000)+" с · "+reason);
+                if(stage!=null)stage("Повтор через "+((remaining+999)/1000)+" с. "+OperationMessage.FinishSentence(reason));
                 if(token.WaitHandle.WaitOne(Math.Min(1000,remaining)))token.ThrowIfCancellationRequested();
             }
         }
@@ -135,7 +154,7 @@ namespace ServiceTool
                                 request=>{request.Timeout=90000;request.ServicePoint.ConnectionLimit=6;},ValidateDownloadUri);
                         },file.Size,file.Size,file.Sha256!=null,part);
                 }
-                catch(IOException ex){throw new BundleTransientException("Сетевое чтение прервано.",ex);}
+                catch(DownloadReadException ex){throw new BundleTransientException(ex.Message,ex);}
             }
             token.ThrowIfCancellationRequested();
             if(new FileInfo(part).Length!=file.Size)throw new BundleTransientException("Передача оборвалась до получения полного файла: "+file.Path,null);
@@ -171,7 +190,9 @@ namespace ServiceTool
             {
                 BundleMaintenance.ValidateAgainstLocal(root,part,file,token,identities);
                 bool opaqueSoft=BundleRemoteFile.IsSoftContent(file.Path) && SoftwareCatalog.PackageId(file.Path)==null;
-                if(originalHash!=null&&!BundleRemoteFile.IsBarsPackage(file.Path)&&!opaqueSoft&&!(file.Group=="Утилиты"&&ToolArchives.Supports(file.Path)))BundlePackageIdentity.ValidateUpgrade(destination,part,file.Path);
+                if(originalHash!=null&&!BundleRemoteFile.IsBarsPackage(file.Path)&&!opaqueSoft&&!(file.Group=="Утилиты"&&ToolArchives.Supports(file.Path))&&
+                    !(file.Group=="Запускатель"&&BundlePackageIdentity.Read(destination,file.Path)==null))
+                    BundlePackageIdentity.ValidateUpgrade(destination,part,file.Path);
                 if(stage!=null)stage("Публикация");
                 BundlePublication.Publish(part,destination,originalHash,token,null);
                 if (identities != null) identities.Published(destination);

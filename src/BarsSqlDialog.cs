@@ -17,6 +17,7 @@ namespace ServiceTool
         private readonly BrandButton discover, databases, check, save;
         private readonly JournalTextBox status;
         private readonly BrandCheckBox standard;
+        private readonly ThemePalette colors;
         private readonly ServiceGrid programs = new ServiceGrid();
         private readonly Dictionary<BarsSqlConfiguration.Target, string> saveErrors = new Dictionary<BarsSqlConfiguration.Target, string>();
         private readonly HashSet<string> serverOptions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -36,15 +37,17 @@ namespace ServiceTool
 
         internal BarsSqlDialog(ThemePalette colors, Icon icon, IEnumerable<BarsSqlConfiguration.Target> targets,
             BarsSqlConfiguration initial = null, Func<SqlConnectionStringBuilder, bool, CancellationToken, Task<string[]>> connect = null,
-            bool services = false, Func<string[], Action<string>, CancellationToken, Task> search = null)
+            bool services = false, Func<string[], Action<string>, CancellationToken, Task> search = null,
+            Func<string> initialPassword = null)
         {
             var entries = targets.ToArray();
             if (entries.Length == 0) throw new ArgumentException("Нет пакетов для настройки SQL.", "targets");
+            this.colors = colors;
             pending = entries.Where(target => target.CanSave).ToList();
             total = pending.Count;
             initialSettings = initial == null ? new SqlConnectionStringBuilder() : initial.Entries[0].Read();
-            standardPassword = BarsWorkstationSettings.Read(BarsWorkstationSettings.RemotePassword);
-            connect = connect ?? BarsSqlConfiguration.Connect;
+            standardPassword = initialPassword == null ? BarsWorkstationSettings.Read(BarsWorkstationSettings.RemotePassword) : initialPassword();
+            connect = connect ?? BarsSqlConfiguration.ConnectAndRemember;
             search = search ?? BarsSqlDiscovery.Search;
             Text = "Подключение к базе данных";
             Icon = icon;
@@ -65,7 +68,7 @@ namespace ServiceTool
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 128));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 176));
-            foreach (int height in new[] { 44, 44, 44, 36, 44 })
+            foreach (int height in new[] { 48, 44, 44, 36, 48 })
                 layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
@@ -84,7 +87,7 @@ namespace ServiceTool
             var passwordFrame = new PathFieldFrame(password);
             var userLabel = AddRow(layout, 1, "Логин", userFrame, null);
             var passwordLabel = AddRow(layout, 2, "Пароль", passwordFrame, null);
-            standard = new BrandCheckBox { Text = "Использовать фирменную пару логин-пароль...", Palette = colors,
+            standard = new BrandCheckBox { Text = "Использовать фирменную пару логин-пароль", Palette = colors,
                 BackColor = colors.Canvas, Dock = DockStyle.Fill, Margin = Padding.Empty, TabIndex = 3 };
             layout.Controls.Add(standard, 0, 3);
             layout.SetColumnSpan(standard, 3);
@@ -135,6 +138,7 @@ namespace ServiceTool
             foreach (string address in BarsSqlDiscovery.LocalInstances().Concat(recent)) AddServer(address);
             database.Text = initialSettings.InitialCatalog;
             user.Text = initialSettings.IntegratedSecurity ? "" : initialSettings.UserID;
+            password.Text = initialSettings.IntegratedSecurity ? "" : initialSettings.Password;
             string manualUser = "", manualPassword = "";
             standard.CheckedChanged += delegate
             {
@@ -153,6 +157,8 @@ namespace ServiceTool
                 arrangeCredentials();
                 UpdateButtons();
             };
+            if (initial != null && initial.IsNew && entries.Length == 1 && !String.IsNullOrEmpty(standardPassword))
+                standard.Checked = true;
             discover.Click += async delegate
             {
                 await FindServers(search, new[] { server.Text, initialSettings.DataSource }.Concat(recent).ToArray());
@@ -168,7 +174,7 @@ namespace ServiceTool
             {
                 await connect(Settings(true), false, token);
                 token.ThrowIfCancellationRequested();
-                SetStatus("Подключение к выбранной базе подтверждено.");
+                SetStatus("Подключение к выбранной базе подтверждено.", colors.Good);
             }); };
             save.Click += async delegate
             {
@@ -211,13 +217,13 @@ namespace ServiceTool
                         var target = (BarsSqlConfiguration.Target)row.Tag;
                         if (!target.CanSave) continue;
                         row.Cells[1].Value = saveErrors.ContainsKey(target) ? "Не сохранено" : "Сохранено";
-                        row.Cells[1].Style.ForeColor = saveErrors.ContainsKey(target) ? colors.Danger : colors.Good;
+                        TableRowStatus.Apply(row, 1, colors, saveErrors.ContainsKey(target) ? RowStatusTone.Unavailable : RowStatusTone.Ready);
                     }
                     if (failures.Count != 0)
                     {
                         var firstError = programs.Rows.Cast<DataGridViewRow>().First(row => saveErrors.ContainsKey((BarsSqlConfiguration.Target)row.Tag));
                         programs.CurrentCell = firstError.Cells[0];
-                        SetStatus("Сохранено: " + (total - pending.Count) + " из " + total + ".");
+                        SetStatus("Сохранено: " + (total - pending.Count) + " из " + total + ".", colors.Danger);
                         return;
                     }
                     DialogResult = DialogResult.OK;
@@ -259,12 +265,13 @@ namespace ServiceTool
             programs.ColumnHeadersHeight = 34;
             programs.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
             programs.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            programs.SelectionMark = colors.SeaWave;
             programs.ColumnHeadersDefaultCellStyle.BackColor = programs.ColumnHeadersDefaultCellStyle.SelectionBackColor = colors.SurfaceAlt;
             programs.ColumnHeadersDefaultCellStyle.ForeColor = programs.ColumnHeadersDefaultCellStyle.SelectionForeColor = colors.Text;
             programs.DefaultCellStyle = new DataGridViewCellStyle
             {
                 Padding = new Padding(8, 3, 8, 3), BackColor = colors.Surface, ForeColor = colors.Text,
-                SelectionBackColor = colors.Selection, SelectionForeColor = colors.SelectionText, WrapMode = DataGridViewTriState.True
+                SelectionBackColor = colors.RowSelection, SelectionForeColor = colors.Text, WrapMode = DataGridViewTriState.True
             };
             programs.RowTemplate.MinimumHeight = 34;
             programs.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCellsExceptHeaders;
@@ -277,7 +284,7 @@ namespace ServiceTool
                 var row = programs.Rows[programs.Rows.Add(name, target.CanSave ? "Ожидает" : "Нет профиля SQL")];
                 row.Tag = target;
                 row.Cells[0].ToolTipText = target.Program;
-                if (!target.CanSave) row.Cells[1].Style.ForeColor = colors.Muted;
+                TableRowStatus.Apply(row, 1, colors, target.CanSave ? RowStatusTone.Neutral : RowStatusTone.Unavailable);
             }
             scroll.Bind(programs);
             card.Controls.Add(programs);
@@ -301,9 +308,10 @@ namespace ServiceTool
             }
         }
 
-        private void SetStatus(string message)
+        private void SetStatus(string message, Color? ink = null)
         {
             notice = message;
+            status.ForeColor = ink ?? colors.Text;
             ShowDetails();
         }
 
@@ -401,16 +409,16 @@ namespace ServiceTool
                 if (!token.IsCancellationRequested) SetStatus(ex.Number == 18456
                     ? "SQL Server отклонил вход. Проверь имя пользователя и пароль."
                     : ex.Number == 4060 ? "У этой учётной записи нет доступа к выбранной базе."
-                    : "Подключение к SQL Server не удалось. Код " + ex.Number + ".");
+                    : "Подключение к SQL Server не удалось. Код " + ex.Number + ".", colors.Danger);
             }
-            catch (InvalidOperationException ex) { if (!token.IsCancellationRequested) SetStatus(ex.Message); }
+            catch (InvalidOperationException ex) { if (!token.IsCancellationRequested) SetStatus(ex.Message, colors.Danger); }
             catch (ArgumentException)
             {
-                if (!token.IsCancellationRequested) SetStatus("Проверь введённые параметры SQL Server.");
+                if (!token.IsCancellationRequested) SetStatus("Проверь введённые параметры SQL Server.", colors.Danger);
             }
             catch (Exception error)
             {
-                if (!token.IsCancellationRequested) SetStatus("Не удалось выполнить запрос к SQL Server. Код 0x" + error.HResult.ToString("X8") + ".");
+                if (!token.IsCancellationRequested) SetStatus("Не удалось выполнить запрос к SQL Server. Код 0x" + error.HResult.ToString("X8") + ".", colors.Danger);
             }
             finally
             {
@@ -459,7 +467,8 @@ namespace ServiceTool
         private static Label AddRow(TableLayoutPanel layout, int row, string caption, Control field, Control button)
         {
             field.AccessibleName = caption; field.Dock = DockStyle.Fill; field.Margin = Padding.Empty;
-            var label = new Label { Text = caption, Dock = DockStyle.Fill, Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft };
+            var label = new InputCaptionLabel { Text = caption + ":", Dock = DockStyle.Fill,
+                Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft };
             layout.Controls.Add(label, 0, row);
             if (button == null)
             {
@@ -543,11 +552,24 @@ namespace ServiceTool
         internal void Fill(string[] values)
         {
             choices.BeginUpdate();
-            try { choices.Items.Clear(); choices.Items.AddRange(values); }
+            try
+            {
+                choices.Items.Clear();
+                choices.Items.AddRange(choices.LiveManagedItems
+                    ? values.Where(value => !String.IsNullOrWhiteSpace(value)).Select(value => value.Trim())
+                        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+                    : values);
+            }
             finally { choices.EndUpdate(); }
         }
 
-        internal void Append(string value) { choices.AddManagedItem(value); }
+        internal void Append(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value)) return;
+            value = value.Trim();
+            if (!choices.Items.Cast<string>().Contains(value, StringComparer.OrdinalIgnoreCase))
+                choices.AddManagedItem(value);
+        }
 
         protected override void OnLayout(LayoutEventArgs e)
         {

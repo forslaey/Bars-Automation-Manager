@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,6 +23,11 @@ namespace ServiceTool
         {
             AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
             AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
+            if (args.Length > 0 && args[0].StartsWith("--monitor-", StringComparison.Ordinal))
+            {
+                if (args[0] == "--monitor-tray") { Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false); }
+                return MonitorHost.Run(args);
+            }
             if (args.Length > 0 && args[0] == "--apply-manager-update") return ManagerUpdates.Apply(args);
             if (args.Length > 0 && args[0] == "--library-worker") return LibrarySession.RunWorker(args);
             if (args.Length > 0 && args[0] == "--cleanup-helpers")
@@ -37,6 +43,16 @@ namespace ServiceTool
             PerformanceTrace.StartUi();
             try
             {
+                if (args.Length >= 1 && args[0] == "--sql-backup-preview")
+                {
+                    bool sample = !args.Contains("real");
+                    using (var preview = new SqlBackupEditor(!args.Contains("light"), sample))
+                    {
+                        WindowPlacement.Center(preview, Screen.FromPoint(Cursor.Position).WorkingArea);
+                        Application.Run(preview);
+                    }
+                    return 0;
+                }
                 if (args.Length > 0 && args[0] == "--manage-service") return ServiceManagement.RunHelper(args);
                 if (args.Length > 0 && args[0] == "--install-profile-helper") return ServiceProfileInstaller.RunHelper(args);
                 if ((args.Length == 2 || args.Length == 3) && args[0] == "--preview")
@@ -70,6 +86,7 @@ namespace ServiceTool
                     return 0;
                 }
                 using (var activation = new EventWaitHandle(false, EventResetMode.AutoReset, ManagerInstanceName + ".Activate"))
+                using (var updateRequest = new EventWaitHandle(false, EventResetMode.AutoReset, ManagerUpdates.ManualRequestEvent))
                 using (var instance = new Mutex(false, ManagerInstanceName))
                 {
                     bool acquired;
@@ -77,18 +94,52 @@ namespace ServiceTool
                     catch (AbandonedMutexException) { acquired = true; }
                     if (!acquired)
                     {
-                        activation.Set();
+                        if (args.Length == 1 && args[0] == "--check-manager-updates") updateRequest.Set();
+                        else activation.Set();
                         return 0;
                     }
                     try
                     {
-                        EmbeddedHelpers.CleanupStale();
-                        ApplicationStorage.MigrateLegacy();
-                        UserProfileReset.EnsureAvailable();
-                        Func<Form> initialWindow = args.Length == 1 && (args[0] == "--services" || File.Exists(args[0]))
-                            ? (Func<Form>)(() => new MainForm(args[0] == "--services" ? null : args[0], false))
-                            : (() => new ManagerHub());
-                        using (var context = new ManagerApplicationContext(initialWindow))
+                        ManagerUpdates.RememberLauncher();
+                        if (args.Length == 1 && args[0] == "--check-manager-updates") updateRequest.Set();
+                        NotificationSounds.Enable();
+                        Rectangle workingArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+                        ManagerApplicationContext context;
+                        using (var splash = new StartupSplash(workingArea, ThemePreference.LoadDark(), scanSettings: true))
+                        {
+                            var scan = Task.Run(() => StartupSettingsSnapshot.Capture());
+                            EmbeddedHelpers.CleanupStale();
+                            ApplicationStorage.MigrateLegacy();
+                            UserProfileReset.EnsureAvailable();
+                            if (WorkstationMasterPassword.Read(verifyPassword: true) == null)
+                            {
+                                var control = WorkstationAuthorization.Find(WorkstationMasterPassword.SavedControlPath());
+                                if (!WorkstationMasterPassword.Migrate(control))
+                                {
+                                    splash.Dispose();
+                                    using (new WindowActionKeyFilter())
+                                    using (var setup = new WorkstationPasswordDialog(ThemePalette.Create(ThemePreference.LoadDark()),
+                                        requireAccess: true, control: control))
+                                    {
+                                        WindowPlacement.Center(setup, workingArea);
+                                        if (StartupPasswordPrompt.Show(setup, activation) != DialogResult.OK ||
+                                            WorkstationMasterPassword.Read() == null) return 0;
+                                    }
+                                }
+                            }
+                            Func<ManagerHub> createHub = () => new ManagerHub(() => Interlocked.Exchange(ref scan, null));
+                            context = new ManagerApplicationContext(() =>
+                            {
+                                Form window = args.Length == 1 && (args[0] == "--services" || File.Exists(args[0]))
+                                    ? (Form)new MainForm(args[0] == "--services" ? null : args[0], false)
+                                    : createHub();
+                                WindowPlacement.Center(window, workingArea);
+                                return window;
+                            }, createHub, beforeShow: splash.Dispose);
+                            PerformanceTrace.Mark("app.initial-window-shown");
+                        }
+                        using (context)
+                        using (var actionKeys = new WindowActionKeyFilter())
                         using (var serviceTools = new ServiceToolsShortcut(ServiceToolsPassword.ReadEmbeddedVerifier(),
                             ServiceToolsPassword.ReadInstallerVerifier()))
                         using (var activationTimer = new System.Windows.Forms.Timer { Interval = 150 })
@@ -97,7 +148,7 @@ namespace ServiceTool
                             updateTimer.Tick += delegate
                             {
                                 var window = context.CurrentWindow;
-                                if (window == null || window.IsDisposed || !window.Visible ||
+                                if (window == null || window.IsDisposed || !window.Visible || !window.Enabled ||
                                     window.WindowState == FormWindowState.Minimized || context.ExitConfirmed) return;
                                 if (ManagerUpdates.CheckInProgress) return;
                                 updateTimer.Interval = 60 * 60 * 1000;
@@ -106,14 +157,25 @@ namespace ServiceTool
                             updateTimer.Start();
                             var initial = context.CurrentWindow;
                             if (initial != null)
-                                initial.BeginInvoke((MethodInvoker)delegate
+                                initial.BeginInvoke((MethodInvoker)async delegate
                                 {
-                                    if (!initial.IsDisposed && initial.Visible) ManagerUpdates.SignalReady();
+                                    if (initial.IsDisposed || !initial.Visible) return;
+                                    bool updated = !String.IsNullOrEmpty(Environment.GetEnvironmentVariable(ManagerUpdates.ReadyVariable));
+                                    ManagerUpdates.SignalReady();
+                                    if (updated) await MonitorHost.UpdateInstalled(initial);
                                 });
                             activationTimer.Tick += delegate
                             {
                                 if (activation.WaitOne(0)) context.ShowHub();
-                                if (!context.ExitConfirmed) ManagerUpdates.ShowPending(context.CurrentWindow);
+                                var owner = context.CurrentWindow;
+                                if (!context.ExitConfirmed && owner != null && owner.Enabled && owner.Visible && updateRequest.WaitOne(0))
+                                {
+                                    if (owner.WindowState == FormWindowState.Minimized) owner.WindowState = FormWindowState.Normal;
+                                    owner.Activate();
+                                    ManagerUpdates.Check(owner, true);
+                                }
+                                if (!context.ExitConfirmed && context.CurrentWindow != null && context.CurrentWindow.Enabled)
+                                    ManagerUpdates.ShowPending(context.CurrentWindow);
                             };
                             activationTimer.Start();
                             Application.Run(context);
@@ -139,6 +201,8 @@ namespace ServiceTool
     internal sealed class Card : Panel
     {
         public Color BorderColor = Color.FromArgb(178, 196, 184);
+        internal float BorderWidth = 1F;
+        private bool accented;
         public Card()
         {
             BackColor = Color.White;
@@ -146,14 +210,35 @@ namespace ServiceTool
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
+        internal static Card CreateDialogFrame(ThemePalette palette)
+        {
+            return new Card { Dock = DockStyle.Fill, BackColor = palette.Canvas, BorderColor = palette.SeaWave,
+                BorderWidth = 2F, Padding = new Padding(8) };
+        }
+
+        internal void SetAccent(bool value)
+        {
+            if (accented == value) return;
+            accented = value;
+            if (Visible && IsHandleCreated)
+            {
+                Invalidate();
+                Update();
+            }
+        }
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
             e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             using (var background = new SolidBrush(Parent == null ? BackColor : Parent.BackColor))
                 e.Graphics.FillRectangle(background, e.ClipRectangle);
-            using (var path = BrandButton.RoundRect(new Rectangle(1, 1, Math.Max(1, Width - 3), Math.Max(1, Height - 3)), 10F * e.Graphics.DpiX / 96F))
-            using (Pen pen = new Pen(BorderColor))
+            float scale = e.Graphics.DpiX / 96F;
+            float stroke = accented || BorderWidth > 1F ? Math.Max(2F, (float)Math.Round((accented ? 2F : BorderWidth) * scale)) : 1F;
+            int inset = Math.Max(1, (int)Math.Ceiling(stroke / 2F));
+            Color edge = accented ? ThemePalette.SeaWaveColor(BackColor.GetBrightness() < .5F) : BorderColor;
+            using (var path = BrandButton.RoundRect(new Rectangle(inset, inset, Math.Max(1, Width - 2 * inset - 1),
+                Math.Max(1, Height - 2 * inset - 1)), 10F * scale))
+            using (Pen pen = new Pen(edge, stroke))
             using (Brush brush = new SolidBrush(BackColor))
             {
                 e.Graphics.FillPath(brush, path);
@@ -188,7 +273,7 @@ namespace ServiceTool
                 var colors=editor.Palette??ThemePalette.Create(false);
                 BackColor=editor.BackColor;
                 EdgeColor=colors.InputBorder;
-                FocusColor=colors.Accent;
+                FocusColor=colors.SeaWave;
                 Invalidate();
             };
             Layout+=delegate
@@ -212,8 +297,8 @@ namespace ServiceTool
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            using (var pen = new Pen(ContainsFocus ? FocusColor : EdgeColor))
-                e.Graphics.DrawRectangle(pen, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
+            bool focused = Enabled && ContainsFocus;
+            ThemePalette.DrawInputFrame(e.Graphics, ClientSize, focused ? FocusColor : EdgeColor);
         }
     }
 
@@ -227,7 +312,7 @@ namespace ServiceTool
         private readonly Color muted = Color.FromArgb(91, 107, 128);
         private readonly Color blue = Color.FromArgb(37, 99, 235);
         private readonly Font serviceHeaderFont = new Font("Segoe UI", 10.5F, FontStyle.Bold);
-        private readonly TextBox pathBox = new BrandTextBox();
+        private readonly TextBox pathBox = new BrandTextBox { KeepCaretOnFocus = true };
         private readonly PathFieldFrame pathField = new PathFieldFrame();
         private readonly FlushLabel fileTitle = new FlushLabel();
         private readonly Label statusTitle = new FlushLabel();
@@ -238,10 +323,11 @@ namespace ServiceTool
         private readonly RefreshToggle autoRefreshToggle = new RefreshToggle();
         private DateTime? lastChecked;
         private readonly Button chooseButton;
+        private readonly Button serviceSqlButton;
+        private bool serviceSqlOpening;
         private readonly Button installButton;
         private readonly Button removeButton;
         private readonly Button refreshButton;
-        private readonly Button servicesButton;
         private readonly Button themeToggleButton;
         private readonly Button installProfileButton;
         private readonly ToolTip toolTips = new ToolTip();
@@ -280,19 +366,24 @@ namespace ServiceTool
         private bool operationRunning, closeAfterServiceAction;
         string IModuleOperation.ActiveOperation { get { return !operationRunning ? null : logArchiveRunning ? "Службы и агенты: сбор логов" : "Службы и агенты: действие со службой"; } }
         private CancellationTokenSource procedureWaitCancellation;
+        private CancellationTokenSource serviceCommandCancellation;
+        private Button cancelServiceWait;
         private bool logArchiveRunning, closeAfterLogArchive;
         private CancellationTokenSource logArchiveCancellation;
         private bool verified;
         private List<ServiceEntry> matches = new List<ServiceEntry>();
         private bool closing;
         private Func<DialogResult> confirmBusyClose;
+        private Func<DialogResult> confirmServiceCommandClose;
         internal const string BusyCloseMessage = "Я ещё работаю со службой.\r\n\r\nПосле закрытия проверь результат установки, удаления или другого действия в оснастке «Службы» Windows.\r\n\r\nЗакрыть окно после завершения действия?";
+        private const string CommandCloseMessage = "Закрыть окно и отменить ожидание?\r\n\r\nЕсли команда уже передана Windows, она может продолжить выполняться.";
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
                 closing = true;
+                if (serviceCommandCancellation != null) serviceCommandCancellation.Cancel();
                 brandImage.Image = null;
                 if (lightBrandLogo != null) lightBrandLogo.Dispose();
 
@@ -329,6 +420,7 @@ namespace ServiceTool
             preview = previewMode;
             confirmBusyClose = delegate { return BrandMessageBox.Show(this, BusyCloseMessage, "Процедура ещё выполняется",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2); };
+            confirmServiceCommandClose = () => BrandMessageBox.ConfirmStop(this, CommandCloseMessage);
             DoubleBuffered = true;
             Text = "Менеджер служб";
             Font = new Font("Segoe UI", 10F);
@@ -383,9 +475,9 @@ namespace ServiceTool
             TableLayoutPanel themeSelector = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = new Padding(0) };
             themeSelector.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             themeSelector.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            themeSelector.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            themeSelector.RowStyles.Add(new RowStyle(SizeType.Absolute, ThemeToggleButton.StandardSize(1F).Height));
             themeSelector.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            themeToggleButton = new ThemeToggleButton { AccessibleName = "Переключить светлую и тёмную тему", Dock = DockStyle.Fill, Margin = new Padding(0) };
+            themeToggleButton = new ThemeToggleButton { AccessibleName = "Переключить светлую и тёмную тему", Anchor = AnchorStyles.None, Margin = Padding.Empty };
             themeToggleButton.Click += delegate { SetTheme(!palette.Dark, true); };
             themeSelector.Controls.Add(themeToggleButton, 0, 1);
             header.Controls.Add(themeSelector, 2, 0);
@@ -393,13 +485,11 @@ namespace ServiceTool
 
             Card fileCard = new Card { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 10) };
             fileCard.Padding = new Padding(ModuleHeadingStyle.Left, ModuleHeadingStyle.Top, 12, 10);
-            TableLayoutPanel fileLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Margin = new Padding(0), Padding = new Padding(0) };
+            TableLayoutPanel fileLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty };
             fileLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             fileLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-            fileLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            fileLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
-            fileLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            fileLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+            fileLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            fileLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
             fileCard.Controls.Add(fileLayout);
             fileTitle.Text = "Перетащи сюда .exe-файл службы BARS или выбери файл кнопкой.";
             fileTitle.Font = new Font(Font, FontStyle.Bold);
@@ -412,12 +502,16 @@ namespace ServiceTool
             fileTitle.InkLeft = g => moduleTitle.PointToScreen(Point.Empty).X - fileTitle.PointToScreen(Point.Empty).X;
             ((FlushLabel)statusTitle).InkLeft = g => moduleTitle.PointToScreen(Point.Empty).X - statusTitle.PointToScreen(Point.Empty).X;
             fileLayout.Controls.Add(moduleTitle,0,0);
-            fileLayout.Controls.Add(fileTitle, 0, 2);
-            TableLayoutPanel fileInput = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 1, ColumnCount = 2, Margin = new Padding(0) };
+            TableLayoutPanel fileInput = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 3, Margin = Padding.Empty };
             fileInput.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             fileInput.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 192));
-            fileInput.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            fileLayout.Controls.Add(fileInput, 0, 4);
+            fileInput.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 224));
+            fileInput.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            fileInput.RowStyles.Add(new RowStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
+            fileInput.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            fileInput.Controls.Add(fileTitle, 0, 0);
+            fileInput.SetColumnSpan(fileTitle, 2);
+            fileLayout.Controls.Add(fileInput, 0, 2);
             pathBox.ReadOnly = true;
             pathBox.AutoSize = true;
             pathBox.Multiline = false;
@@ -430,7 +524,7 @@ namespace ServiceTool
             pathBox.TabStop = false;
             pathBox.Text = ".exe пока не выбран";
             pathField.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            pathField.Margin = new Padding(0, 0, 12, 0);
+            pathField.Margin = new Padding(0, 0, ModuleNavigation.ActionGap, 0);
             pathField.Controls.Add(pathBox);
             pathField.Layout += delegate { ApplyPathTextInset(); };
             pathField.Click += delegate { pathBox.Focus(); };
@@ -443,12 +537,18 @@ namespace ServiceTool
                 if (pathBox.IsHandleCreated && !pathBox.IsDisposed)
                     pathBox.BeginInvoke((MethodInvoker)ApplyPathTextInset);
             };
-            fileInput.Controls.Add(pathField, 0, 0);
-            chooseButton = MakeButton("Выбрать службу...", false);
+            fileInput.Controls.Add(pathField, 0, 2);
+            chooseButton = MakeButton("Выбрать службу…", false);
             chooseButton.Dock = DockStyle.Fill;
             chooseButton.Margin = new Padding(0);
             chooseButton.Click += delegate { SelectFile(); };
-            fileInput.Controls.Add(chooseButton, 1, 0);
+            fileInput.Controls.Add(chooseButton, 1, 2);
+            serviceSqlButton = MakeButton("Подключение к базе данных", false);
+            serviceSqlButton.Name = "ConfigureServiceSql";
+            serviceSqlButton.Dock = DockStyle.Fill;
+            serviceSqlButton.Margin = new Padding(ModuleNavigation.ActionGap, 0, 0, 0);
+            serviceSqlButton.Click += async delegate { await ConfigureServiceSql(); };
+            fileInput.Controls.Add(serviceSqlButton, 2, 2);
             layout.Controls.Add(fileCard, 0, 1);
 
             Card registered = new Card { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 10), Padding = new Padding(12) };
@@ -482,7 +582,7 @@ namespace ServiceTool
             statusLayout.Controls.Add(statusTitle, 0, 0);
             statusLayout.Controls.Add(statusDetail, 0, 1);
             statusLayout.SetColumnSpan(statusDetail, 2);
-            autoRefreshToggle.Text = "Проверять каждый 10с.";
+            autoRefreshToggle.Text = "Проверять каждые 10 с.";
             autoRefreshToggle.AccessibleName = "Автообновление каждые 10 секунд";
             autoRefreshToggle.AccessibleDescription = "По умолчанию включено; обновление каждые 10 секунд";
             autoRefreshToggle.Checked = true;
@@ -497,14 +597,14 @@ namespace ServiceTool
             refreshSlot.Controls.Add(autoRefreshToggle);statusLayout.Controls.Add(refreshSlot,1,0);
             refreshSlot.Layout+=delegate
             {
-                if(servicesButton==null||servicesGrid.Parent==null)return;using(var graphics=autoRefreshToggle.CreateGraphics())
+                if(installButton==null||servicesGrid.Parent==null)return;using(var graphics=autoRefreshToggle.CreateGraphics())
                 {
                     int prefix=1+(int)Math.Round(42*graphics.DpiX/96F)+(int)(8*graphics.DpiX/96F);
                     int text=TextRenderer.MeasureText(graphics,autoRefreshToggle.Text,autoRefreshToggle.Font,Size.Empty,TextFormatFlags.NoPadding|TextFormatFlags.SingleLine).Width;
                     int width=prefix+text;
                     int height=Math.Min(refreshSlot.ClientSize.Height,(int)Math.Round(28*graphics.DpiY/96F));
                     int end=refreshSlot.PointToClient(servicesGrid.PointToScreen(new Point(servicesGrid.ClientSize.Width,0))).X;
-                    int above=refreshSlot.PointToClient(servicesButton.PointToScreen(new Point(0,servicesButton.Height))).Y;
+                    int above=refreshSlot.PointToClient(installButton.PointToScreen(new Point(0,installButton.Height))).Y;
                     int below=refreshSlot.PointToClient(servicesGrid.PointToScreen(Point.Empty)).Y;
                     width = Math.Min(width, refreshSlot.ClientSize.Width);
                     autoRefreshToggle.Bounds = new Rectangle(Math.Max(0, Math.Min(end, refreshSlot.ClientSize.Width) - width),
@@ -514,17 +614,15 @@ namespace ServiceTool
             serviceLayout.Controls.Add(statusLayout, 0, 2);
 
             Panel actions = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, 7, 0, 7) };
-            TableLayoutPanel actionButtons = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0), ColumnCount = 6, RowCount = 1 };
+            TableLayoutPanel actionButtons = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0), ColumnCount = 5, RowCount = 1 };
             actionButtons.Padding=new Padding(0,0,14,0);actionButtons.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            for (int i = 0; i < 6; i++) actionButtons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F/6));
+            for (int i = 0; i < actionButtons.ColumnCount; i++) actionButtons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F / actionButtons.ColumnCount));
             installButton = MakeButton("Установить службу", true);
             removeButton = MakeButton("Удалить службу", false);
             refreshButton = MakeButton("Обновить статус", false);
-            servicesButton = MakeButton("Открыть службы", false);
             installProfileButton = MakeButton("Настройка установки", false);
-            installButton.Dock = removeButton.Dock = refreshButton.Dock = servicesButton.Dock = DockStyle.Fill;
+            installButton.Dock = removeButton.Dock = refreshButton.Dock = DockStyle.Fill;
             installButton.Margin = removeButton.Margin = refreshButton.Margin = new Padding(0, 0, 10, 0);
-            servicesButton.Margin = Padding.Empty;
             installProfileButton.Dock = DockStyle.Fill;
             installProfileButton.Margin = new Padding(0, 0, 10, 0);
             installProfileButton.Click += async delegate { await ConfigureInstallProfile(); };
@@ -535,20 +633,47 @@ namespace ServiceTool
                 if (procedureWaitCancellation != null) { procedureWaitCancellation.Cancel(); activity.Text = "Прекращаем ожидание и проверяем регистрацию…"; }
                 else await RefreshStatusAsync(false);
             };
-            servicesButton.Click += delegate { OpenServices(); };
             actionButtons.Controls.Add(installButton, 0, 0);
             actionButtons.Controls.Add(removeButton, 1, 0);
             actionButtons.Controls.Add(installProfileButton, 2, 0);
             actionButtons.Controls.Add(refreshButton, 3, 0);
-            actionButtons.Controls.Add(servicesButton, 4, 0);var diagnostics=MakeButton("Диагностика",false);diagnostics.Dock=DockStyle.Fill;diagnostics.Margin=Padding.Empty;diagnostics.Click+=async delegate{if(System.IO.File.Exists(pathBox.Text)){using(var executableDialog=new ServiceProbeForm(pathBox.Text))await ModuleNavigation.ShowOwnedAsync(this, executableDialog);return;}if(servicesGrid.CurrentRow==null||servicesGrid.CurrentRow.Index>=managedRows.Count){using(var picker=new System.Windows.Forms.OpenFileDialog{Filter="Приложения (*.exe)|*.exe",Title="Выбери EXE уже запущенной службы или консольного приложения"}){if(ScopedDialogs.Show(this, picker)!=DialogResult.OK)return;using(var executableDialog=new ServiceProbeForm(picker.FileName))await ModuleNavigation.ShowOwnedAsync(this, executableDialog);}return;}using(var dialog=new ServiceProbeForm(managedRows[servicesGrid.CurrentRow.Index].Name))await ModuleNavigation.ShowOwnedAsync(this, dialog);};actionButtons.Controls.Add(diagnostics,5,0);ModuleNavigation.EqualButtons(actionButtons,serviceScroll);
+            var diagnostics = MakeButton("Диагностика", false);
+            diagnostics.Dock = DockStyle.Fill;
+            diagnostics.Margin = Padding.Empty;
+            diagnostics.Click += async delegate
+            {
+                var service = SelectedService();
+                string path = service != null ? service.Name : File.Exists(pathBox.Text) ? pathBox.Text : null;
+                if (path == null)
+                {
+                    using (var picker = new OpenFileDialog { Filter = "Приложения (*.exe)|*.exe",
+                        Title = "Выбери службу или консольное приложение" })
+                    {
+                        if (ScopedDialogs.Show(this, picker) != DialogResult.OK) return;
+                        path = picker.FileName;
+                    }
+                }
+                using (var dialog = new ServiceProbeForm(path)) await ModuleNavigation.ShowOwnedAsync(this, dialog);
+            };
+            actionButtons.Controls.Add(diagnostics, 4, 0);
+            var monitorServices = MakeButton("Мониторинг служб", false);
+            monitorServices.Dock = DockStyle.Fill;
+            monitorServices.Margin = serviceSqlButton.Margin;
+            monitorServices.Click += async delegate
+            {
+                using (var window = new MonitorWindow(palette.Dark))
+                    await ModuleNavigation.ShowOwnedAsync(this, window);
+            };
+            fileInput.Controls.Add(monitorServices, 2, 0);
+            ModuleNavigation.EqualButtons(actionButtons, serviceScroll);
             // Match the right header slot to the actual last action column, including DPI rounding.
             EventHandler alignRefresh = delegate
             {
-                int required=Math.Max(servicesButton.Width,autoRefreshToggle.PreferredSize.Width+serviceScroll.Width+30);
+                int required=Math.Max(diagnostics.Width,autoRefreshToggle.PreferredSize.Width+serviceScroll.Width+30);
                 if(statusLayout.ColumnStyles[1].Width!=required)statusLayout.ColumnStyles[1].Width=required;
             };
             servicesGrid.SizeChanged+=delegate{refreshSlot.PerformLayout();};
-            servicesButton.SizeChanged += alignRefresh;
+            diagnostics.SizeChanged += alignRefresh;
             actionButtons.Layout += delegate { alignRefresh(null, EventArgs.Empty); };
             actions.Controls.Add(actionButtons);
             serviceLayout.Controls.Add(actions, 0, 0);
@@ -591,8 +716,8 @@ namespace ServiceTool
             servicesGrid.DefaultCellStyle.Padding = new Padding(5);
             servicesGrid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
             servicesGrid.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
-            servicesGrid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(225, 236, 255);
-            servicesGrid.DefaultCellStyle.SelectionForeColor = ink;
+            servicesGrid.DefaultCellStyle.SelectionBackColor = palette.RowSelection;
+            servicesGrid.DefaultCellStyle.SelectionForeColor = palette.Text;
             servicesGrid.GridColor = Color.FromArgb(235, 239, 245);
 
             servicesGrid.Columns.Add("DisplayName", "Название службы");
@@ -613,12 +738,13 @@ namespace ServiceTool
             float[] columnWeights = { 30, 27, 12, 31 };
             for (int i = 0; i < servicesGrid.Columns.Count; i++) servicesGrid.Columns[i].FillWeight = columnWeights[i];
             servicesGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            TableIcons.Attach(servicesGrid, 0, row => TableIcon.CommandPrompt);
             servicesGrid.CellFormatting += delegate(object sender, DataGridViewCellFormattingEventArgs e)
             {
                 if (e.RowIndex < 0 || e.ColumnIndex < 0 || e.Value == null) return;
                 DataGridViewCell cell = servicesGrid.Rows[e.RowIndex].Cells[e.ColumnIndex];
-                int width = cell.Size.Width - cell.InheritedStyle.Padding.Horizontal - 8;
-                e.Value = WrapCellText(Convert.ToString(e.Value), cell.InheritedStyle.Font ?? servicesGrid.Font, Math.Max(30, width));
+                int width = cell.Size.Width - e.CellStyle.Padding.Horizontal - 8;
+                e.Value = WrapCellText(Convert.ToString(e.Value), e.CellStyle.Font ?? servicesGrid.Font, Math.Max(30, width));
                 e.FormattingApplied = true;
             };
             servicesGrid.CurrentCellChanged += delegate
@@ -631,24 +757,24 @@ namespace ServiceTool
             {
                 if (!bindingServices && e.RowIndex >= 0) SelectServiceExecutable();
             };
-            TableLayoutPanel management = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 70, Padding = new Padding(0, 6, 0, 0), RowCount = 2, ColumnCount = 4 };
-            foreach (float share in new[] { 18F, 18F, 20F, 44F })
+            TableLayoutPanel management = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 70, Padding = new Padding(0, 6, 0, 0), RowCount = 2, ColumnCount = 5 };
+            foreach (float share in new[] { 16F, 16F, 16F, 16F, 36F })
                 management.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, share));
             management.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
             management.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             Label managementLabel = new FlushLabel { Text = "Действия для выбранной службы", Tag = "muted", Font = new Font("Segoe UI", 9F, FontStyle.Bold), Dock = DockStyle.Fill, Margin = Padding.Empty, InkLeft = g => 3 };
             management.Controls.Add(managementLabel, 0, 0);
-            management.SetColumnSpan(managementLabel, 3);
-            Label startupLabel = new FlushLabel { Text = "Режим запуска:", Tag = "muted", Font = new Font("Segoe UI", 9F, FontStyle.Bold), Dock = DockStyle.Fill, Margin = Padding.Empty };
-            management.Controls.Add(startupLabel, 3, 0);
+            management.SetColumnSpan(managementLabel, 4);
+            Label startupLabel = new InputCaptionLabel { Text = "Режим запуска:", Tag = "muted", Font = new Font("Segoe UI", 9F, FontStyle.Bold), Dock = DockStyle.Fill, Margin = Padding.Empty };
+            management.Controls.Add(startupLabel, 4, 0);
             startButton = MakeButton("Запустить", false);
             stopButton = MakeButton("Остановить", false);
             collectLogsButton = MakeButton("Собрать логи", false);
             collectLogsButton.Dock = DockStyle.Fill;
-            collectLogsButton.Margin = new Padding(0, 0, 8, 0);
+            collectLogsButton.Margin = new Padding(0, 0, ModuleNavigation.ActionGap, 0);
             collectLogsButton.Click += async delegate { await CollectLogsAsync(); };
             startButton.Dock = stopButton.Dock = DockStyle.Fill;
-            startButton.Margin = stopButton.Margin = new Padding(0, 0, 8, 0);
+            startButton.Margin = stopButton.Margin = new Padding(0, 0, ModuleNavigation.ActionGap, 0);
             startupCombo.Dock = DockStyle.None;
             startupCombo.Anchor = AnchorStyles.Left | AnchorStyles.Right;
             startupCombo.Margin = Padding.Empty;
@@ -682,6 +808,11 @@ namespace ServiceTool
             management.Controls.Add(startButton, 0, 1);
             management.Controls.Add(stopButton, 1, 1);
             management.Controls.Add(collectLogsButton, 2, 1);
+            var servicesButton = MakeButton("Открыть службы", false);
+            servicesButton.Dock = DockStyle.Fill;
+            servicesButton.Margin = new Padding(0, 0, ModuleNavigation.ActionGap, 0);
+            servicesButton.Click += delegate { OpenServices(); };
+            management.Controls.Add(servicesButton, 3, 1);
             Panel startupSlot = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
             startupSlot.Controls.Add(startupCombo);
             startupSlot.Layout += delegate
@@ -691,7 +822,7 @@ namespace ServiceTool
                 int dropWidth=width;foreach(object item in startupCombo.Items)dropWidth=Math.Max(dropWidth,TextRenderer.MeasureText(Convert.ToString(item),startupCombo.Font).Width+40);
                 startupCombo.DropDownWidth=dropWidth;
             };
-            management.Controls.Add(startupSlot, 3, 1);
+            management.Controls.Add(startupSlot, 4, 1);
             servicesGrid.Margin = Padding.Empty;
             management.Margin = Padding.Empty;
             management.Dock = DockStyle.Fill;
@@ -718,12 +849,24 @@ namespace ServiceTool
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
             footer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            footer.Controls.Add(activity, 0, 0);
+            var footerStatus = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            cancelServiceWait = MakeButton("Отменить ожидание", false);
+            cancelServiceWait.Dock = DockStyle.Right;
+            cancelServiceWait.AutoSize = true;
+            cancelServiceWait.Padding = new Padding(8, 0, 8, 0);
+            cancelServiceWait.Visible = false;
+            cancelServiceWait.Click += delegate
+            {
+                if (serviceCommandCancellation != null) serviceCommandCancellation.Cancel();
+            };
+            footerStatus.Controls.Add(activity);
+            footerStatus.Controls.Add(cancelServiceWait);
+            footer.Controls.Add(footerStatus, 0, 0);
             Button menuButton = MakeButton("В меню", false);
             ModuleNavigation.Configure(menuButton);
             menuButton.Click += delegate { if (ModuleNavigation.ReturnToHub()) return; MenuRequested = true; Close(); };
             footer.Controls.Add(menuButton, 1, 0);
-            Button showJournal = MakeButton("Показать журнал", false);
+            Button showJournal = MakeButton("Журнал", false);
             showJournal.Click += delegate { liveJournal.Show(); };
             Button close = MakeButton("Закрыть", false);
             close.Click += delegate { Close(); };
@@ -738,34 +881,47 @@ namespace ServiceTool
             {
                 if (!IsHandleCreated || WindowState == FormWindowState.Minimized) return;
                 float scale;
-                int headingHeight, hintHeight, inputHeight, actionsHeight;
+                int headingHeight, hintHeight, inputHeight, actionsHeight, managementButtonHeight;
                 using (var graphics = CreateGraphics())
                 {
                     scale = graphics.DpiY / 96F;
+                    if (fileInput.ClientSize.Width > 0)
+                    {
+                        int chooseWidth = Math.Min((int)Math.Round(192 * scale), fileInput.ClientSize.Width * 28 / 100);
+                        int sqlWidth = Math.Min((int)Math.Round(224 * scale), fileInput.ClientSize.Width * 34 / 100);
+                        if (fileInput.ColumnStyles[1].Width != chooseWidth) fileInput.ColumnStyles[1].Width = chooseWidth;
+                        if (fileInput.ColumnStyles[2].Width != sqlWidth) fileInput.ColumnStyles[2].Width = sqlWidth;
+                    }
                     const TextFormatFlags labelFlags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
                     headingHeight = Math.Max((int)Math.Round(32 * scale), TextRenderer.MeasureText(graphics, moduleTitle.Text, moduleTitle.Font, Size.Empty, labelFlags).Height);
                     hintHeight = Math.Max((int)Math.Round(22 * scale), TextRenderer.MeasureText(graphics, fileTitle.Text, fileTitle.Font, Size.Empty, labelFlags).Height);
-                    inputHeight = Math.Max((int)Math.Round(38 * scale),
-                        Math.Max(pathField.Height, ((BrandButton)chooseButton).MeasureCaptionHeight(graphics)));
+                    inputHeight = Math.Max((int)Math.Round(38 * scale), Math.Max(pathField.Height,
+                        Math.Max(((BrandButton)chooseButton).MeasureCaptionHeight(graphics),
+                            Math.Max(((BrandButton)serviceSqlButton).MeasureCaptionHeight(graphics),
+                                ((BrandButton)monitorServices).MeasureCaptionHeight(graphics)))));
                     actionsHeight = 0;
                     foreach (BrandButton button in actionButtons.Controls)
                         if (button.Width > 16)
                             actionsHeight = Math.Max(actionsHeight, button.MeasureCaptionHeight(graphics) + button.Margin.Vertical);
                     actionsHeight += actions.Padding.Vertical;
+                    managementButtonHeight = management.Controls.OfType<BrandButton>().Where(button => button.Width > 16)
+                        .Select(button => button.MeasureCaptionHeight(graphics)).DefaultIfEmpty(0).Max();
                 }
                 bool compact = ClientSize.Height / scale < 770;
                 int banner = (int)Math.Round((compact ? 48 : 96) * scale);
-                int themeHeight = (int)Math.Round(42 * scale);
-                int fileHeight = Math.Max((int)Math.Round((compact ? 100 : 130) * scale), headingHeight + hintHeight + inputHeight
-                    + fileCard.Margin.Vertical + fileCard.Padding.Vertical + 2 * (int)Math.Round(3 * scale));
+                Size toggleSize = ThemeToggleButton.StandardSize(scale);
+                int buttonGap = ModuleNavigation.ScaleGap(scale);
+                int fileInputHeight = Math.Max(hintHeight, inputHeight) * 2 + buttonGap;
+                int fileHeight = headingHeight + fileInputHeight + fileCard.Margin.Vertical + fileCard.Padding.Vertical
+                    + (int)Math.Round((compact ? 4 : 10) * scale);
                 actionsHeight = Math.Max(actionsHeight, (int)Math.Round((compact ? 46 : 56) * scale));
                 int statusHeight = (int)Math.Round((compact ? 36 : 52) * scale);
                 int managementHeight = Math.Max((int)Math.Round((compact ? 68 : 70) * scale),
-                    startupCombo.Height + management.Padding.Vertical + (int)Math.Ceiling(management.RowStyles[0].Height));
+                    Math.Max(startupCombo.Height, managementButtonHeight) + management.Padding.Vertical + (int)Math.Ceiling(management.RowStyles[0].Height));
                 if (layout.RowStyles[0].Height == banner && layout.RowStyles[1].Height == fileHeight &&
-                    themeSelector.RowStyles[1].Height == themeHeight &&
-                    fileLayout.RowStyles[0].Height == headingHeight && fileLayout.RowStyles[2].Height == hintHeight &&
-                    fileLayout.RowStyles[4].Height == inputHeight && serviceLayout.RowStyles[0].Height == actionsHeight &&
+                    themeSelector.RowStyles[1].Height == toggleSize.Height && themeToggleButton.Size == toggleSize &&
+                    fileLayout.RowStyles[0].Height == headingHeight && fileLayout.RowStyles[2].Height == fileInputHeight &&
+                    fileInput.RowStyles[1].Height == buttonGap && serviceLayout.RowStyles[0].Height == actionsHeight &&
                     serviceLayout.RowStyles[2].Height == statusHeight && serviceLayout.RowStyles[4].Height == managementHeight) return;
                 layout.SuspendLayout();
                 try
@@ -773,15 +929,16 @@ namespace ServiceTool
                     layout.RowStyles[0].Height = banner;
                     layout.RowStyles[1].Height = fileHeight;
                     fileLayout.RowStyles[0].Height = headingHeight;
-                    fileLayout.RowStyles[2].Height = hintHeight;
-                    fileLayout.RowStyles[4].Height = inputHeight;
+                    fileLayout.RowStyles[2].Height = fileInputHeight;
+                    fileInput.RowStyles[1].Height = buttonGap;
                     serviceLayout.RowStyles[0].Height = actionsHeight;
                     serviceLayout.RowStyles[2].Height = statusHeight;
                     serviceLayout.RowStyles[4].Height = managementHeight;
                     management.Height = managementHeight;
                     header.Margin = new Padding(0, 0, 0, (int)Math.Round((compact ? 4 : 12) * scale));
                     header.Padding = new Padding(0, (int)Math.Round((compact ? 0 : 8) * scale), 0, 0);
-                    themeSelector.RowStyles[1].Height = themeHeight;
+                    themeSelector.RowStyles[1].Height = toggleSize.Height;
+                    themeToggleButton.Size = toggleSize;
                     brandSlot.Visible = !compact;
                 }
                 finally { layout.ResumeLayout(true); }
@@ -864,9 +1021,7 @@ namespace ServiceTool
 
         private Button MakeButton(string text, bool primary)
         {
-            BrandButton button = new BrandButton { Text = text, Primary = primary, Palette = palette };
-            button.Font = new Font("Segoe UI", 9.5F, primary ? FontStyle.Bold : FontStyle.Regular);
-            return button;
+            return new BrandButton { Text = text, Primary = primary, Palette = palette };
         }
 
         private void ApplyPathTextInset()
@@ -916,16 +1071,17 @@ namespace ServiceTool
             servicesGrid.GridColor = palette.Border;
             servicesGrid.DefaultCellStyle.BackColor = palette.Surface;
             servicesGrid.DefaultCellStyle.ForeColor = palette.Text;
-            servicesGrid.DefaultCellStyle.SelectionBackColor = palette.Selection;
-            servicesGrid.DefaultCellStyle.SelectionForeColor = palette.SelectionText;
+            servicesGrid.DefaultCellStyle.SelectionBackColor = palette.RowSelection;
+            servicesGrid.DefaultCellStyle.SelectionForeColor = palette.Text;
             servicesGrid.AlternatingRowsDefaultCellStyle.BackColor = palette.SurfaceAlt;
             servicesGrid.AlternatingRowsDefaultCellStyle.ForeColor = palette.Text;
-            servicesGrid.AlternatingRowsDefaultCellStyle.SelectionBackColor = palette.Selection;
-            servicesGrid.AlternatingRowsDefaultCellStyle.SelectionForeColor = palette.SelectionText;
+            servicesGrid.AlternatingRowsDefaultCellStyle.SelectionBackColor = palette.RowSelection;
+            servicesGrid.AlternatingRowsDefaultCellStyle.SelectionForeColor = palette.Text;
             servicesGrid.ColumnHeadersDefaultCellStyle.BackColor = palette.SurfaceAlt;
             servicesGrid.ColumnHeadersDefaultCellStyle.ForeColor = palette.Text;
             servicesGrid.ColumnHeadersDefaultCellStyle.SelectionBackColor = palette.SurfaceAlt;
             servicesGrid.ColumnHeadersDefaultCellStyle.SelectionForeColor = palette.Text;
+            foreach (DataGridViewRow row in servicesGrid.Rows) StyleServiceRow(row);
             startupCombo.BackColor = palette.SurfaceAlt;
             startupCombo.ForeColor = palette.Text;
             ((BrandComboBox)startupCombo).Palette = palette;
@@ -963,7 +1119,7 @@ namespace ServiceTool
                 background = palette.SurfaceAlt;
                 control.BackColor = background;
                 pathField.EdgeColor = palette.InputBorder;
-                pathField.FocusColor = palette.Accent;
+                pathField.FocusColor = palette.SeaWave;
                 pathField.Invalidate();
             }
             if (control == pathBox) control.BackColor = palette.SurfaceAlt;
@@ -1029,8 +1185,8 @@ namespace ServiceTool
         {
             if (e.Index < 0) return;
             bool selected = (e.State & DrawItemState.Selected) != 0;
-            Color background = selected ? palette.Selection : palette.SurfaceAlt;
-            Color foreground = selected ? palette.SelectionText : palette.Text;
+            Color background = selected ? palette.RowSelection : palette.SurfaceAlt;
+            Color foreground = selected ? palette.Text : palette.Text;
             using (Brush brush = new SolidBrush(background)) e.Graphics.FillRectangle(brush, e.Bounds);
             TextRenderer.DrawText(e.Graphics, Convert.ToString(startupCombo.Items[e.Index]), startupCombo.Font,
                 new Rectangle(e.Bounds.X + 7, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 12), e.Bounds.Height), foreground,
@@ -1202,7 +1358,7 @@ namespace ServiceTool
         {
             using (OpenFileDialog dialog = new OpenFileDialog())
             {
-                dialog.Title = "Выбери .exe службы BARS";
+                dialog.Title = "Выбери службу Барса";
                 dialog.Filter = ".exe службы BARS (*.exe)|*.exe";
                 dialog.CheckFileExists = true;
                 dialog.Multiselect = false;
@@ -1339,6 +1495,7 @@ namespace ServiceTool
                         row.Cells[0].ToolTipText = entry.DisplayName + Environment.NewLine + entry.BinaryPath;
                         foreach (DataGridViewCell cell in row.Cells)
                             if (cell.ColumnIndex != 0) cell.ToolTipText = Convert.ToString(cell.Value);
+                        StyleServiceRow(row);
                     }
                 }
                 else for (int i = 0; i < managedRows.Count; i++)
@@ -1346,8 +1503,9 @@ namespace ServiceTool
                     ServiceEntry entry = managedRows[i];
                     DataGridViewRow row = servicesGrid.Rows[i];
                     row.Tag = entry;
-                    string[] values = { entry.DisplayName, entry.Name,
-                        currentServiceNames.Contains(entry.Name) ? StateText(entry.State) : "Не проверено", RenderedStartupMode(entry) };
+                    string state = currentServiceNames.Contains(entry.Name) ? StateText(entry.State) : "Не проверено";
+                    bool stateChanged = !String.Equals(row.Cells[2].Value as string, state, StringComparison.Ordinal);
+                    string[] values = { entry.DisplayName, entry.Name, state, RenderedStartupMode(entry) };
                     for (int column = 0; column < values.Length; column++)
                     {
                         DataGridViewCell cell = row.Cells[column];
@@ -1355,6 +1513,7 @@ namespace ServiceTool
                         string tip = column == 0 ? entry.DisplayName + Environment.NewLine + entry.BinaryPath : values[column];
                         if (cell.ToolTipText != tip) cell.ToolTipText = tip;
                     }
+                    if (stateChanged) StyleServiceRow(row);
                 }
                 if (rebuild || focusSelectedExecutable)
                 {
@@ -1706,6 +1865,16 @@ namespace ServiceTool
                 AppendLog(processStillRunning
                     ? "Ожидание завершено. Процесс процедуры " + procedureProcessId + " ещё не завершился. Проверяем регистрацию…"
                     : "Выполнение работы со службой BARS завершено. Код выхода: " + exitCode + ".");
+                if (detachedProcedure != null && PaymentInstallerRegistered(executable, install, waitReason))
+                {
+                    // This vendor installer stays open after creating the SCM entry.
+                    // Continue tracking its process while releasing the queue for other SCM commands.
+                    ObserveServiceTask(detachedProcedure);
+                    detachedProcedure = null;
+                    systemOperation.Dispose();
+                    systemOperation = null;
+                    AppendLog("Служба платежей зарегистрирована. Команды Windows доступны, хотя процесс установки ещё открыт.");
+                }
                 if(!install&&!processStillRunning&&exitCode!=1602&&exitCode!=unchecked((int)0x80008096)&&
                     (exitCode==1060||removalNames.Length>0))
                 {
@@ -1840,6 +2009,12 @@ namespace ServiceTool
             }
         }
 
+        internal static bool PaymentInstallerRegistered(string executable, bool install, ProcedureWaitReason reason)
+        {
+            return install && reason == ProcedureWaitReason.RegistrationObserved &&
+                String.Equals(Path.GetFileName(executable), "Bars.PaymentProcessing.Service.exe", StringComparison.OrdinalIgnoreCase);
+        }
+
         private async Task<bool> PrepareServiceRemovalAsync(string executable, CancellationToken cancellation)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -1905,6 +2080,7 @@ namespace ServiceTool
         {
             bool ready = !operationRunning && !refreshing && verified && !String.IsNullOrEmpty(selectedPath);
             chooseButton.Enabled = !operationRunning;
+            serviceSqlButton.Enabled = !operationRunning && !serviceSqlOpening && ServiceSqlConfiguration.Supports(selectedPath);
             installProfileButton.Enabled = !operationRunning && !String.IsNullOrEmpty(selectedPath);
             installButton.Enabled = ready && matches.Count == 0 && selectedFileKind != ServiceFileKind.OrdinaryProgram;
             removeButton.Enabled = ready && matches.Count > 0;
@@ -1912,6 +2088,36 @@ namespace ServiceTool
             refreshButton.Enabled = !refreshing && (!operationRunning || procedureWaitCancellation != null);
             servicesGrid.Enabled = !operationRunning;
             UpdateServiceControls();
+        }
+
+        private async Task ConfigureServiceSql()
+        {
+            string executable = selectedPath;
+            if (operationRunning || serviceSqlOpening || !ServiceSqlConfiguration.Supports(executable)) return;
+            serviceSqlOpening = true;
+            UpdateActions();
+            try
+            {
+                var service = SelectedService();
+                string systemName = service != null && ExecutablePaths.Matches(service.BinaryPath, executable)
+                    ? service.Name : matches.Count == 1 ? matches[0].Name : null;
+                var configuration = await Task.Run(() => ServiceSqlConfiguration.OpenForService(executable, systemName));
+                if (closing || IsDisposed || operationRunning || !String.Equals(executable, selectedPath, StringComparison.OrdinalIgnoreCase)) return;
+                using (var dialog = new ServiceSqlDialog(palette, Icon, executable, configuration))
+                    await ModuleNavigation.ShowOwnedAsync(this, dialog, centerOnDisplay: true);
+            }
+            catch (Exception error)
+            {
+                if (closing || IsDisposed) return;
+                string message = error is IOException || error is UnauthorizedAccessException || error is InvalidOperationException
+                    ? error.Message : "Не удалось прочитать файл конфигурации.";
+                BrandMessageBox.Show(this, message, "Подключение к базе данных", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                serviceSqlOpening = false;
+                if (!closing && !IsDisposed) UpdateActions();
+            }
         }
 
         private static string EndMessage(string message)
@@ -1944,6 +2150,10 @@ namespace ServiceTool
             ServiceEntry entry = SelectedService();
             if (entry == null || operationRunning || refreshing || !catalogCurrent || !currentServiceNames.Contains(entry.Name)) return;
             string serviceName = entry.Name;
+            var commandCancellation = new CancellationTokenSource();
+            serviceCommandCancellation = commandCancellation;
+            CancellationToken cancellation = commandCancellation.Token;
+            cancelServiceWait.Enabled = cancelServiceWait.Visible = true;
             operationRunning = true;
             timer.Stop();
             UpdateActions();
@@ -1954,12 +2164,21 @@ namespace ServiceTool
             int result = -1;
             Exception failure = null;
             bool cancelled = false;
+            Task<int> command = null;
+            IDisposable lease = null;
             try
             {
-                using (action == "stop" ? null : await WindowsOperationQueue.EnterAsync(
-                    () => activity.Text = WindowsOperationQueue.WaitingFor(WindowsOperationQueue.Resource.Services),
-                    () => closing, WindowsOperationQueue.Resource.Services, serviceName))
-                {
+                if (action != "stop") lease = await WindowsOperationQueue.EnterAsync(
+                    () =>
+                    {
+                        string waiting = WindowsOperationQueue.WaitingFor(WindowsOperationQueue.Resource.Services);
+                        SetStatus("Команда ожидает в очереди", waiting, blue);
+                        activity.Text = waiting;
+                    },
+                    () => cancellation.IsCancellationRequested, WindowsOperationQueue.Resource.Services, serviceName);
+                cancellation.ThrowIfCancellationRequested();
+                SetStatus(description, entry.DisplayName + ", имя службы: " + serviceName, blue);
+                activity.Text = "Выполняется действие для выбранной службы…";
                 if(action=="start")
                 {
                     string registeredExecutable;
@@ -1967,37 +2186,56 @@ namespace ServiceTool
                     {
                         try
                         {
-                            if(HttpServiceConfiguration.Prepare(registeredExecutable,validateOnly:true))
+                            if (await UntilServiceWaitCancelled(Task.Run(() =>
+                                HttpServiceConfiguration.Prepare(registeredExecutable, validateOnly: true)), cancellation))
                                 AppendLog("Перед запуском будет сохранён полный путь к расширению HttpService и резервная копия конфига.");
                         }
                         catch(UnauthorizedAccessException){AppendLog("Конфиг будет проверен помощником с правами администратора.");}
                         catch(System.Security.SecurityException){AppendLog("Конфиг будет проверен помощником с правами администратора.");}
                         List<string> portMessages;
-                        try { portMessages = await Task.Run(() => ServiceStartupPorts.Check(registeredExecutable, entry.ProcessId)); }
+                        try { portMessages = await UntilServiceWaitCancelled(
+                            Task.Run(() => ServiceStartupPorts.Check(registeredExecutable, entry.ProcessId)), cancellation); }
                         catch (Exception error)
                         {
                             if (!(error is IOException || error is ArgumentException || error is UnauthorizedAccessException ||
                                 error is Win32Exception || error is System.Security.SecurityException || error is NotSupportedException)) throw;
                             portMessages = new List<string> { "Не удалось выполнить проверку портов службы." };
                         }
-                        if (closing || closeAfterServiceAction) return;
+                        cancellation.ThrowIfCancellationRequested();
                         foreach (string message in portMessages) AppendLog(entry.Name + ". " + message);
                     }
                     else AppendLog(entry.Name + ". Проверка портов недоступна: путь к файлу службы не определён.");
                 }
-                result = await runServiceHelper(serviceName, action, mode);
-                }
+                cancellation.ThrowIfCancellationRequested();
+                command = runServiceHelper(serviceName, action, mode);
+                result = await UntilServiceWaitCancelled(command, cancellation);
             }
             catch (OperationCanceledException) { cancelled = true; }
             catch (Win32Exception ex) { cancelled = ex.NativeErrorCode == 1223; if (!cancelled) failure = ex; }
             catch (Exception ex) { failure = ex; }
             finally
             {
+                if (lease != null) WindowsOperationQueue.ReleaseAfter(lease, command);
+                serviceCommandCancellation = null;
+                commandCancellation.Dispose();
                 operationRunning = false;
-                if (closeAfterServiceAction && !IsDisposed) BeginInvoke((MethodInvoker)Close);
-                if (!closing) { UpdateRefreshTimer(); UpdateActions(); }
+                if (!closing)
+                {
+                    cancelServiceWait.Visible = false;
+                    UpdateRefreshTimer();
+                    UpdateActions();
+                }
             }
             if (closing) return;
+            if (cancellation.IsCancellationRequested)
+            {
+                string message = command == null ? "Команда Windows не отправлена." :
+                    "Если Windows уже приняла команду, она может продолжить выполняться.";
+                SetStatus("Ожидание отменено", message, muted);
+                activity.Text = message;
+                AppendLog(serviceName + ". " + message);
+                return;
+            }
             await RefreshStatusAsync(false);
             if (closing) return;
             if (cancelled)
@@ -2009,6 +2247,23 @@ namespace ServiceTool
             if (failure != null) { HandleOperationError(failure); UpdateActions(); return; }
             if (result != 0)
             {
+                var latest = managedRows.Find(item => item.Name == serviceName);
+                if (action == "start" && result == 1460 && catalogCurrent && latest != null)
+                {
+                    if (latest.State == "Running")
+                    {
+                        SetStatus("Служба запущена", latest.DisplayName, Color.FromArgb(21, 128, 85));
+                        AppendLog("Служба " + serviceName + " подтвердила запуск после ожидания.");
+                        return;
+                    }
+                    if (latest.State == "Start Pending")
+                    {
+                        string pending = "Windows продолжает запуск. Менеджер обновит состояние в таблице.";
+                        SetStatus("Служба ещё запускается", pending, Color.DarkOrange);
+                        AppendLog(serviceName + ". " + pending);
+                        return;
+                    }
+                }
                 if(result==1053){string explanation="Windows не получила вовремя ответ от службы на команду запуска или управления. Это может быть связано с ошибкой конфигурации, отсутствующей зависимостью, недоступным оборудованием или долгим запуском. Проверь журнал службы за время этой попытки, её конфигурацию, требуемые .NET Runtime / ASP.NET Core Runtime нужной разрядности и подключение оборудования. Сначала обнови статус: после тайм-аута запуск мог продолжиться. Код Windows: 1053.";SetStatus("Служба не ответила вовремя на команду Windows",explanation,Color.Firebrick);AppendLog(serviceName+": "+explanation);return;}
                 if (result == 1064)
                 {
@@ -2044,6 +2299,23 @@ namespace ServiceTool
                 SetStatus("Процедура выполнена, но результат не подтверждён", "Обнови статус: ожидаемое состояние выбранной службы пока не удалось подтвердить.", Color.DarkOrange);
                 AppendLog("Код выхода 0, но ожидаемое состояние службы не подтверждено.");
             }
+        }
+
+        private static async Task<T> UntilServiceWaitCancelled<T>(Task<T> work, CancellationToken cancellation)
+        {
+            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellation.Register(() => cancelled.TrySetResult(true)))
+            {
+                if (await Task.WhenAny(work, cancelled.Task) == work) return await work;
+            }
+            ObserveServiceTask(work);
+            throw new OperationCanceledException(cancellation);
+        }
+
+        private static void ObserveServiceTask(Task work)
+        {
+            work.ContinueWith(task => Trace.WriteLine(task.Exception), CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
         }
 
         private Task<int> RunServiceHelperAsync(string serviceName, string action, string mode)
@@ -2111,6 +2383,18 @@ namespace ServiceTool
             }
             if (operationRunning)
             {
+                if (serviceCommandCancellation != null)
+                {
+                    if (!ModuleNavigation.ExitConfirmed && confirmServiceCommandClose() != DialogResult.Yes)
+                    {
+                        e.Cancel = true;
+                        MenuRequested = false;
+                        return;
+                    }
+                    closing = true;
+                    serviceCommandCancellation.Cancel();
+                    return;
+                }
                 e.Cancel = true;
                 if (closeAfterServiceAction) return;
                 if (ModuleNavigation.ExitConfirmed || confirmBusyClose() == DialogResult.Yes)
@@ -2151,6 +2435,14 @@ namespace ServiceTool
                 case "Continue Pending": return "Служба зарегистрирована и возобновляет работу";
                 default: return "Служба зарегистрирована, состояние неизвестно";
             }
+        }
+
+        private void StyleServiceRow(DataGridViewRow row)
+        {
+            var entry = row.Tag as ServiceEntry;
+            bool known = entry != null && currentServiceNames.Contains(entry.Name);
+            TableRowStatus.Apply(row, 2, palette, known && entry.State == "Running" ? RowStatusTone.Ready :
+                known && entry.State == "Stopped" ? RowStatusTone.Unavailable : RowStatusTone.Neutral);
         }
 
         private static string StateText(string state)

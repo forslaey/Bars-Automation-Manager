@@ -18,7 +18,9 @@ namespace ServiceTool
         private sealed class Row
         {
             internal string Package, Path, SingleExecutable;
-            internal bool Ready, Damaged, CanDownload, Selected, Expanded, HasVariants, Shortcut;
+            internal TableIcon Icon;
+            internal Bitmap Artwork;
+            internal bool Ready, Damaged, CanDownload, Selected, Expanded, HasVariants, Shortcut, Unavailable;
         }
         internal ToolsWorkspaceGrid()
         {
@@ -49,6 +51,8 @@ namespace ServiceTool
             grid.CellMouseDown+=delegate(object sender,DataGridViewCellMouseEventArgs e){if(e.Button==MouseButtons.Left)Toggle(e.RowIndex,e.ColumnIndex);};
             grid.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Space&&grid.CurrentCell!=null){Toggle(grid.CurrentCell.RowIndex,grid.CurrentCell.ColumnIndex);e.Handled=e.SuppressKeyPress=true;}};
             grid.CellPainting+=PaintCheck;
+            TableIcons.Attach(grid, 1, rendered => rendered.Tag is Row ? ((Row)rendered.Tag).Icon : TableIcon.None,
+                rendered => rendered.Tag is Row ? ((Row)rendered.Tag).Artwork : null);
             Controls.Add(grid);
             Controls.Add(scroll);
             scroll.Bind(grid);
@@ -62,8 +66,8 @@ namespace ServiceTool
             grid.GridColor=colors.Border;
             grid.DefaultCellStyle.BackColor=colors.Surface;
             grid.DefaultCellStyle.ForeColor=colors.Text;
-            grid.DefaultCellStyle.SelectionBackColor=colors.Selection;
-            grid.DefaultCellStyle.SelectionForeColor=colors.SelectionText;
+            grid.DefaultCellStyle.SelectionBackColor=colors.RowSelection;
+            grid.DefaultCellStyle.SelectionForeColor=colors.Text;
             grid.EnableHeadersVisualStyles=false;
             grid.ColumnHeadersDefaultCellStyle.BackColor=colors.SurfaceAlt;
             grid.ColumnHeadersDefaultCellStyle.ForeColor=colors.Text;
@@ -71,6 +75,8 @@ namespace ServiceTool
             grid.ColumnHeadersDefaultCellStyle.SelectionForeColor=colors.Text;
             grid.ColumnHeadersDefaultCellStyle.Alignment=DataGridViewContentAlignment.MiddleCenter;
             scroll.Palette=colors;scroll.BackColor=colors.Surface;
+            foreach (DataGridViewRow rendered in grid.Rows)
+                if (rendered.Tag is Row) StyleStatus(rendered, (Row)rendered.Tag);
             Invalidate(true);
         }
         protected override void OnSizeChanged(EventArgs e){base.OnSizeChanged(e);Fit();}
@@ -96,9 +102,12 @@ namespace ServiceTool
             internal bool Exists;
             internal ToolArchives.ReadState State;
             internal string[] Executables;
+            internal Dictionary<string, byte[]> Artwork;
+            internal byte[] PackageIcon;
         }
 
-        internal static LocalPackage[] ReadPackages(string local,IEnumerable<string> online,System.Threading.CancellationToken token)
+        internal static LocalPackage[] ReadPackages(string local,IEnumerable<string> online,System.Threading.CancellationToken token,
+            ZipInspectionBatch inspected = null)
         {
             token.ThrowIfCancellationRequested();
             string[] localNames;
@@ -110,9 +119,9 @@ namespace ServiceTool
             catch(DirectoryNotFoundException){localNames=new string[0];}
             var names=localNames.Concat(online).Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(name=>name,StringComparer.CurrentCultureIgnoreCase);
-            return names.Select(name=>
+            return ZipCheckBatch.Run(names.ToArray(),ToolArchives.IsZip,(name,checkToken)=>
             {
-                token.ThrowIfCancellationRequested();
+                checkToken.ThrowIfCancellationRequested();
                 string path=Path.Combine(local,name);
                 string expected=ToolsDeployment.ShortcutExecutable(name);
                 var result=new LocalPackage{Name=name,Exists=Directory.Exists(path)||File.Exists(path),Executables=new string[0]};
@@ -122,26 +131,49 @@ namespace ServiceTool
                     if(File.Exists(path)&&ToolArchives.Supports(path))
                     {
                         string[] contents;
-                        result.State=ToolArchives.Inspect(path,token,out contents);
-                        if(expected!=null)
-                            result.Executables=ToolArchives.NormalizeEntries(path,contents)
-                                .Where(entry=>ToolsDeployment.MatchesShortcutExecutable(entry,expected))
-                                .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(entry=>entry,StringComparer.CurrentCultureIgnoreCase).ToArray();
+                        result.State=inspected!=null&&inspected.TryGet(path,out contents)
+                            ?ToolArchives.ReadState.Ready:ToolArchives.Inspect(path,checkToken,out contents);
+                        if(result.State==ToolArchives.ReadState.Ready)
+                        {
+                            var matching = contents.Where(entry => expected == null
+                                ? entry.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                                : ToolsDeployment.MatchesShortcutExecutable(entry,expected))
+                                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                            if(expected != null || matching.Length == 1)
+                            {
+                                var artwork = ToolExecutableIcons.Read(path, matching, checkToken);
+                                string preferred = ToolExecutableIcons.Preferred(matching);
+                                if (preferred != null) artwork.TryGetValue(preferred, out result.PackageIcon);
+                                string wrapper = ToolArchives.WrapperPrefix(path, contents);
+                                result.Artwork = wrapper == null ? artwork : artwork.ToDictionary(
+                                    item => item.Key.Substring(wrapper.Length), item => item.Value, StringComparer.OrdinalIgnoreCase);
+                            }
+                            if(expected != null)
+                                result.Executables = ToolArchives.NormalizeEntries(path, contents)
+                                    .Where(entry => ToolsDeployment.MatchesShortcutExecutable(entry, expected))
+                                    .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(entry => entry, StringComparer.CurrentCultureIgnoreCase).ToArray();
+                        }
                     }
                     else if(expected!=null)
+                    {
                         result.Executables=ToolsDeployment.ShortcutCandidates(path,expected).Select(entry=>entry.Replace('\\','/')).ToArray();
+                        result.Artwork=ToolExecutableIcons.Read(path,result.Executables,checkToken);
+                        string preferred=ToolExecutableIcons.Preferred(result.Executables);
+                        if(preferred!=null)result.Artwork.TryGetValue(preferred,out result.PackageIcon);
+                    }
                 }
                 catch(InvalidDataException){result.State=ToolArchives.ReadState.Damaged;}
                 catch(IOException){result.State=ToolArchives.ReadState.Unavailable;}
                 catch(UnauthorizedAccessException){result.State=ToolArchives.ReadState.Unavailable;}
                 return result;
-            }).ToArray();
+            },token);
         }
 
         internal void LoadRows(LocalPackage[] local,Dictionary<string,Tuple<string,bool,bool>> catalog)
         {
             var old=grid.Rows.Cast<DataGridViewRow>().Select(row=>(Row)row.Tag)
                 .Where(row=>row!=null).ToDictionary(row=>row.Package+"|"+row.Path,StringComparer.OrdinalIgnoreCase);
+            DisposeArtwork();
             grid.Rows.Clear();
             packages.Clear();
             foreach(var package in local)
@@ -151,7 +183,9 @@ namespace ServiceTool
                 bool online=catalog.TryGetValue(name,out item);
                 bool damaged=package.State==ToolArchives.ReadState.Damaged;
                 bool ready=package.Exists&&package.State==ToolArchives.ReadState.Ready;
-                var row=new Row{Package=name,Ready=ready,Damaged=damaged,CanDownload=online&&item.Item3,Selected=online&&item.Item3};
+                var row=new Row{Package=name,Icon=TableIcons.ToolPackage(name),Artwork=ToolExecutableIcons.Decode(package.PackageIcon),Ready=ready,Damaged=damaged,
+                    Unavailable=package.State==ToolArchives.ReadState.Unavailable,
+                    CanDownload=online&&item.Item3,Selected=online&&item.Item3};
                 Row saved;
                 if(old.TryGetValue(name+"|",out saved)){row.Selected=(row.CanDownload||row.Ready)&&saved.Selected;row.Expanded=saved.Expanded;}
                 var executables=ready?package.Executables:new string[0];
@@ -164,6 +198,8 @@ namespace ServiceTool
                 packages.Add(name,row);
                 row.HasVariants=executables.Length>1;
                 string localSource=ready ? PackageSourceLabels.LocalBundle : ToolArchives.ReadStatus(package.State);
+                if (!row.Ready && !row.CanDownload && String.IsNullOrEmpty(localSource))
+                    localSource = "Файл недоступен для скачивания";
                 string source=PackageSourceLabels.Combine(localSource, online ? item.Item1 : null);
                 var rendered=Add(row,row.HasVariants?(row.Expanded?"▾  ":"▸  ")+name:name,source);
                 if(online && ready)
@@ -175,17 +211,35 @@ namespace ServiceTool
                 if(executables.Length<2)continue;
                 foreach(string executable in executables)
                 {
-                    var child=new Row{Package=name,Path=executable,Ready=true};
+                    byte[] image=null;
+                    if(package.Artwork!=null)package.Artwork.TryGetValue(executable,out image);
+                    var child=new Row{Package=name,Path=executable,Icon=row.Icon,Artwork=ToolExecutableIcons.Decode(image),Ready=true};
                     if(old.TryGetValue(name+"|"+executable,out saved)){child.Shortcut=saved.Shortcut;child.Selected=saved.Selected;}else child.Selected=child.Shortcut=row.Selected;
-                    Add(child,"    "+executable,"").Visible=row.Expanded;
+                    Add(child,executable,"").Visible=row.Expanded;
                 }
             }
             Fit();
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if(disposing)DisposeArtwork();
+            base.Dispose(disposing);
+        }
+        private void DisposeArtwork()
+        {
+            foreach(DataGridViewRow rendered in grid.Rows)
+            {
+                var row=rendered.Tag as Row;
+                if(row==null||row.Artwork==null)continue;
+                row.Artwork.Dispose();
+                row.Artwork=null;
+            }
         }
         private DataGridViewRow Add(Row row,string name,string state)
         {
             var rendered=grid.Rows[grid.Rows.Add(row.Selected,name,state,row.Shortcut)];
             rendered.Tag=row;
+            StyleStatus(rendered, row);
             rendered.Cells[1].ToolTipText=name.Trim();
             return rendered;
         }
@@ -270,6 +324,12 @@ namespace ServiceTool
             grid.Invalidate();
             var changed=SelectionChanged;if(changed!=null)changed(this,EventArgs.Empty);
         }
+        private void StyleStatus(DataGridViewRow rendered, Row row)
+        {
+            TableRowStatus.Apply(rendered, 2, colors, row.Damaged || row.Unavailable || (!row.Ready && !row.CanDownload) ? RowStatusTone.Unavailable :
+                row.Ready && !row.CanDownload ? RowStatusTone.Ready : RowStatusTone.Neutral);
+        }
+
         private void PaintCheck(object sender,DataGridViewCellPaintingEventArgs e)
         {
             if(e.RowIndex<0||e.ColumnIndex!=0&&e.ColumnIndex!=3)return;
@@ -281,20 +341,14 @@ namespace ServiceTool
             {
                 bool enabled=e.ColumnIndex!=3||row.Selected&&packages[row.Package].Selected;
                 bool chosen=e.ColumnIndex==0?row.Selected:row.Shortcut&&enabled;
-                int size=(int)Math.Round(18*e.Graphics.DpiX/96F);
-                var rect=new Rectangle(e.CellBounds.X+(e.CellBounds.Width-size)/2,e.CellBounds.Y+(e.CellBounds.Height-size)/2,size,size);
-                var graphicsState=e.Graphics.Save();
-                try
-                {
-                    e.Graphics.SetClip(e.CellBounds,System.Drawing.Drawing2D.CombineMode.Intersect);
-                    e.Graphics.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    using(var fill=new SolidBrush(chosen?colors.Accent:colors.Surface))e.Graphics.FillEllipse(fill,rect);
-                    using(var edge=new Pen(chosen?colors.Accent:colors.Border))e.Graphics.DrawEllipse(edge,rect);
-                    if(chosen)using(var dot=new SolidBrush(colors.AccentText))e.Graphics.FillEllipse(dot,Rectangle.Inflate(rect,-size/3,-size/3));
-                }
-                finally{e.Graphics.Restore(graphicsState);}
+                if (enabled)
+                    ChoiceMark.DrawCell(e.Graphics, e.CellBounds, colors, chosen);
+                else
+                    ChoiceMark.DrawDash(e.Graphics, e.CellBounds, grid.Font, colors.Muted);
             }
-            e.Paint(e.CellBounds,DataGridViewPaintParts.Border|DataGridViewPaintParts.Focus);
+            else if (e.ColumnIndex == 0)
+                ChoiceMark.DrawUnavailable(e.Graphics, e.CellBounds, colors);
+            e.Paint(e.CellBounds,DataGridViewPaintParts.Border);
             e.Handled=true;
         }
     }

@@ -20,7 +20,11 @@ namespace ServiceTool
 
                 if (managedInstaller) return ServiceFileKind.Installer;
                 string markers = ReadMarkers(path);
-                if (HasInstaller(markers)) return ServiceFileKind.Installer;
+                if (HasInstaller(markers) ||
+                    (IsMobileCashDesk(version.OriginalFilename) && Contains(version.CompanyName, "ДатаКрат") &&
+                     Contains(markers, "ServiceBase") && Contains(markers, "ServiceProcessInstaller") &&
+                     Contains(markers, "RunInstallerAttribute")))
+                    return ServiceFileKind.Installer;
 
                 string assembly = Path.ChangeExtension(path, ".dll");
                 if (File.Exists(Path.ChangeExtension(path, ".runtimeconfig.json")) && File.Exists(assembly))
@@ -37,6 +41,11 @@ namespace ServiceTool
             catch (UnauthorizedAccessException) { }
             catch (System.ComponentModel.Win32Exception) { }
             return ServiceFileKind.Unknown;
+        }
+
+        internal static bool IsMobileCashDesk(string fileName)
+        {
+            return String.Equals(fileName, "Bars.Mobile.CashDesk.Service.exe", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool HasInstaller(string markers)

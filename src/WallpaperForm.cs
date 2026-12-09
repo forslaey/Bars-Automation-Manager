@@ -29,7 +29,7 @@ namespace ServiceTool
         {
             var button = WallpaperButton(colors, category, column == 1);
             button.Click += delegate { Category = category; DialogResult = DialogResult.OK; };
-            layout.Controls.Add(button, column, 0);
+            layout.Controls.Add(button, column * 2, 0);
         }
 
         internal static string[] Images(string root, string category)
@@ -113,8 +113,9 @@ namespace ServiceTool
 
         internal static TableLayoutPanel ButtonsLayout()
         {
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 2, RowCount = 1 };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 3, RowCount = 1 };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             return layout;
@@ -123,7 +124,7 @@ namespace ServiceTool
         internal static BrandButton WallpaperButton(ThemePalette colors, string text, bool primary)
         {
             return new BrandButton { Text = text, Palette = colors, Primary = primary, Dock = DockStyle.Fill,
-                Margin = primary ? new Padding(6, 0, 0, 0) : new Padding(0, 0, 6, 0) };
+                Margin = Padding.Empty };
         }
     }
 
@@ -163,7 +164,7 @@ namespace ServiceTool
             more.Click += async delegate { await Next(); };
             confirm.Click += async delegate { await Confirm(); };
             layout.Controls.Add(more, 0, 0);
-            layout.Controls.Add(confirm, 1, 0);
+            layout.Controls.Add(confirm, 2, 0);
             Controls.Add(layout);
             Load += delegate
             {

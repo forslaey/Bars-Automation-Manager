@@ -58,9 +58,26 @@ namespace ServiceTool
                 form.SetTheme(dark,false);form.StartPosition=FormStartPosition.Manual;form.Location=new Point(-20000,-20000);form.ShowInTaskbar=false;form.Show();Application.DoEvents();
                 if(scale!=1F){form.Scale(new SizeF(scale,scale));Application.DoEvents();}
                 var grid=Field<ServiceGrid>(form,"grid");var row=grid.Rows.Cast<DataGridViewRow>().Single(r=>Convert.ToString(r.Tag)=="kiosk");grid.CurrentCell=row.Cells[0];Application.DoEvents();
-                var apply=Field<BrandButton>(form,"applyButton");var restore=Field<BrandButton>(form,"standardButton");Check(apply.Text=="Применить настройки КСО"&&apply.Enabled,"Kiosk selected action");Check(restore.Text=="Вернуть прежние настройки"&&!restore.Enabled,"No blind default restore");
+                Check(row.Index == grid.RowCount - 1, "Touchscreen settings are last");
+                using (var confirmation = InitialSystemSettingsForm.CreateKioskConfirmation(ThemePalette.Create(dark)))
+                {
+                    if (scale != 1F) confirmation.Scale(new SizeF(scale, scale));
+                    var buttons = Children(confirmation).OfType<BrandButton>().ToArray();
+                    var text = Children(confirmation).OfType<JournalTextBox>().Single();
+                    Check(text.Text.Contains("касс самообслуживания с сенсорным экраном") &&
+                        text.Text.Contains("свернуть полноэкранное приложение"), "Kiosk confirmation explains purpose and effect");
+                    Check(buttons.Any(button => button.Text == "Применить" && button.DialogResult == DialogResult.OK) &&
+                        buttons.Any(button => button.Text == "Отмена" && button.DialogResult == DialogResult.Cancel) &&
+                        confirmation.AcceptButton == confirmation.CancelButton, "Kiosk confirmation defaults to cancellation");
+                    confirmation.Shown += delegate
+                    {
+                        confirmation.BeginInvoke((MethodInvoker)delegate { confirmation.CancelButton.PerformClick(); });
+                    };
+                    Check(confirmation.ShowDialog(form) == DialogResult.Cancel, "Cancelling the warning returns without applying");
+                }
+                var apply=Field<BrandButton>(form,"applyButton");var restore=Field<BrandButton>(form,"standardButton");Check(apply.Text=="Применить настройки"&&apply.Enabled,"Kiosk selected action");Check(restore.Text=="Откатить настройки"&&!restore.Enabled,"No blind default restore");
                 var show=typeof(InitialSystemSettingsForm).GetMethod("ShowState",BindingFlags.Instance|BindingFlags.NonPublic);
-                show.Invoke(form,new object[]{"kiosk.Configured=1\nkiosk.Support=Supported\nkiosk.Backup=1\nkiosk.BackupState=Есть"});grid.CurrentCell=row.Cells[0];Check(restore.Enabled,"Valid backup enables restore");Check(Convert.ToString(row.Cells[2].Value).Contains("всех пользователей"),"Computer-wide status");
+                show.Invoke(form,new object[]{"kiosk.Configured=1\nkiosk.Support=Supported\nkiosk.Backup=1\nkiosk.BackupState=Есть"});grid.CurrentCell=row.Cells[0];Check(restore.Enabled,"Valid backup enables restore");Check(Convert.ToString(row.Cells[2].Value).Contains("Ограничения КСО заданы"),"Applied kiosk restrictions status");
                 show.Invoke(form,new object[]{"kiosk.Configured=1\nkiosk.Support=Unconfirmed\nkiosk.Backup=1"});Check(Convert.ToString(row.Cells[2].Value).Contains("не подтверждено"),"Home warning visible");
                 show.Invoke(form,new object[]{"kiosk.Configured=0\nkiosk.Support=Unavailable\nkiosk.Backup=0"});grid.CurrentCell=grid.Rows[0].Cells[0];grid.CurrentCell=row.Cells[0];Check(!apply.Enabled&&!restore.Enabled,"Unsupported OS disables mutation");
                 foreach (var size in new[] { new Size(1080,840), new Size(1500,900), new Size(850,1100) })
@@ -84,6 +101,14 @@ namespace ServiceTool
                 }
                 if(scale==1F){form.Size=new Size(1080,840);show.Invoke(form,new object[]{"kiosk.Configured=1\nkiosk.Support=Supported\nkiosk.Backup=1\nkiosk.BackupState=Есть"});grid.CurrentCell=row.Cells[0];for(int i=0;i<5;i++)Application.DoEvents();grid.FirstDisplayedScrollingRowIndex=row.Index;for(int i=0;i<5;i++)Application.DoEvents();Check(grid.GetRowDisplayRectangle(row.Index,false).Height>0,"Kiosk row reachable on final page");using(var image=new Bitmap(form.Width,form.Height)){form.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));image.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"kiosk-"+dark+".png"));}}
                 form.Close();
+            }
+        }
+        static IEnumerable<Control> Children(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                yield return child;
+                foreach (var nested in Children(child)) yield return nested;
             }
         }
         [STAThread] static int Main(){try{Application.EnableVisualStyles();Core();UI();Console.WriteLine("KioskTouchTests: "+checks+" passed; "+constrainedViewports+" synthetic oversized-DPI viewports could not fit a complete row and were not scroll-verified. In-memory registry fixtures and preview UI only; no Windows policy changed.");return 0;}catch(Exception ex){Console.Error.WriteLine(ex);return 1;}}

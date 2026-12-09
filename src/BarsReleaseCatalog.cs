@@ -207,7 +207,7 @@ namespace ServiceTool
             { "Bars.Video_v2.12.2.168.exe", "2DBB4F3BCBA114E8B453AE0B31B4F05EA8A591BF0D878808019CC3E730EFEAB0" },
         };
 
-        private static string ProductKey(string name)
+        internal static string ProductKey(string name)
         {
             var match = System.Text.RegularExpressions.Regex.Match(name ?? "",
                 @"^(Bars\.[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)_v\d+(?:\.\d+){1,3}\.exe$",

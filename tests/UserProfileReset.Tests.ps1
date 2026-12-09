@@ -81,6 +81,7 @@ try {
     $clear = @(
         (Join-Path $current 'theme.txt'), (Join-Path $current 'bundle-root.txt'), (Join-Path $current 'services.xml.lock'),
         (Join-Path $current 'service-executable-directory.txt'),
+        (Join-Path $current 'workstation-password.bin'), (Join-Path $current ('workstation-password.bin.' + $id + '.tmp')),
         (Join-Path $current 'library-catalog.xml'), (Join-Path $current 'software-password-fixture.bin'),
         (Join-Path $current ('services.xml.' + $id + '.tmp')), (Join-Path $current ('.profile-reset-' + $id + '.tmp')),
         (Join-Path $current 'SoftwareCache\cached.dat'), (Join-Path $current 'LibraryReports\report.txt'),
@@ -91,7 +92,8 @@ try {
     $keep = @(
         (Join-Path $current 'signing.json'), (Join-Path $current 'UninstallBackups\user-file.txt'),
         (Join-Path $transfer 'recovery\last-copy.bak'), (Join-Path $userRoot 'Diagnostics\other-app.txt'),
-        (Join-Path $outside 'keep.txt')
+        (Join-Path $outside 'keep.txt'), (Join-Path $outside '_barsmanager\service.dtk'),
+        (Join-Path $outside '_soft\_SQL\SQL Server 2022\service.dtk')
     )
     foreach ($file in $clear + $keep) {
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
@@ -150,6 +152,9 @@ try {
     Assert-Reset (!(Test-Path -LiteralPath $current)) 'The entire current profile directory is gone.'
     foreach ($file in $machineFiles) { Assert-Reset (!(Test-Path -LiteralPath $file)) ('Expected full cleanup of ' + $file) }
     foreach ($file in $unrelated + @((Join-Path $outside 'keep.txt'))) { Assert-Reset (Test-Path -LiteralPath $file) ('Expected preservation of ' + $file) }
+    foreach ($file in $keep | Where-Object { $_ -like (Join-Path $outside '*service.dtk') }) {
+        Assert-Reset (Test-Path -LiteralPath $file) ('Full reset leaves the kit file in place: ' + $file)
+    }
     Assert-Reset (!(Test-Path -LiteralPath (Join-Path 'HKCU:\' $history))) 'The full reset cleans the private registry branch.'
     Assert-Reset ((Run-ResetFixture 'YES' '2') -eq 0) 'An independent copy can repeat the full cleanup.'
     $null = $generator.Invoke($null, $generatorArgs)

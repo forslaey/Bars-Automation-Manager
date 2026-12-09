@@ -108,6 +108,22 @@ namespace ServiceTool
             finally { Registry.CurrentUser.DeleteSubKeyTree(path, false); }
         }
 
+        private static void CheckBroadcastNames()
+        {
+            var source = IPAddress.Parse("192.0.2.12");
+            var stopped = new TaskCompletionSource<bool>();
+            Check(BarsSqlDiscovery.MatchesBroadcastSource(@"SQL-FIXTURE\Named_SQL", source,
+                host => Task.FromResult(host == "SQL-FIXTURE" ? new[] { source } : new IPAddress[0]),
+                stopped.Task, CancellationToken.None).GetAwaiter().GetResult(), "Matching SQL Browser name is selectable");
+            Check(!BarsSqlDiscovery.MatchesBroadcastSource(@"SQL-FIXTURE\Named_SQL", source,
+                host => Task.FromResult(new[] { IPAddress.Parse("192.0.2.99") }),
+                stopped.Task, CancellationToken.None).GetAwaiter().GetResult(), "Conflicting hosts mapping is excluded");
+            stopped.SetResult(true);
+            var unfinished = new TaskCompletionSource<IPAddress[]>();
+            Check(!BarsSqlDiscovery.MatchesBroadcastSource("SQL-FIXTURE", source, host => unfinished.Task,
+                stopped.Task, CancellationToken.None).GetAwaiter().GetResult(), "DNS cannot exceed the search window");
+        }
+
         private static int Main()
         {
             try
@@ -116,6 +132,7 @@ namespace ServiceTool
                 CheckUdp(false);
                 CheckUdp(true);
                 CheckHistory();
+                CheckBroadcastNames();
                 Console.WriteLine("PASS: SSRP parsing, directed UDP, multiple replies, cancellation, subnet masks and recent servers.");
                 return 0;
             }

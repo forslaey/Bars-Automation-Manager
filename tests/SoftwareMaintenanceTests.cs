@@ -45,6 +45,34 @@ namespace ServiceTool
      else Check(command.Arguments==(id=="anydesk"?"--remove":"/S"),"Documented removal switch "+id);
     }
     Reject(()=>SoftwareMaintenance.RemovalCommand("rudesktop",@"C:\fixture\app.exe","not-a-product-code","log"),"MSI requires valid product code");
+    foreach(var registered in new[]{
+      Tuple.Create("bandicam","unins000.exe","/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"),
+      Tuple.Create("bandicam","uninstall.exe",""),
+      Tuple.Create("startallback","StartAllBackCfg.exe","/uninstall /silent"),
+      Tuple.Create("winrar","uninstall.exe",""),
+      Tuple.Create("telegram","unins001.exe","/VERYSILENT /SUPPRESSMSGBOXES /NORESTART")})
+    {
+      string directory=Path.Combine(root,registered.Item1);
+      Directory.CreateDirectory(directory);
+      string target=Path.Combine(directory,registered.Item2);
+      File.WriteAllText(target,"inert fixture");
+      var product=new LibraryRegisteredProduct{Key="manual",Uninstall=LibraryPlan.Quote(target)+" /ignored"};
+      var app=SoftwareCatalog.Find(registered.Item1);
+      var command=SoftwareMaintenance.ServiceRemovalCommand(app.Id,Path.Combine(directory,app.Exe),product);
+      Check(command.FileName==target && command.Arguments==registered.Item3 && !command.UseShellExecute,
+       "Manual installation uses the registered executable and only approved arguments: "+app.Id);
+      Reject(()=>SoftwareMaintenance.ServiceRemovalCommand(app.Id,Path.Combine(root,"other",app.Exe),product),"External registered path rejected");
+    }
+    string chromeApp=Path.Combine(root,"Chrome","Application");
+    string chromeInstaller=Path.Combine(chromeApp,"126.0.0.0","Installer");
+    Directory.CreateDirectory(chromeInstaller);
+    string chromeSetup=Path.Combine(chromeInstaller,"setup.exe");
+    File.WriteAllText(chromeSetup,"inert fixture");
+    var chromeRecord=new LibraryRegisteredProduct{Key="Google Chrome",Uninstall=LibraryPlan.Quote(chromeSetup)+" --uninstall"};
+    Check(SoftwareMaintenance.ChromeRemoval(Path.Combine(chromeApp,"chrome.exe"),chromeRecord,true).Arguments=="--uninstall --force-uninstall" &&
+        SoftwareMaintenance.ChromeRemoval(Path.Combine(chromeApp,"chrome.exe"),chromeRecord,false).Arguments.EndsWith(" --system-level"),
+        "Manually installed Chrome supports user and machine scope");
+    Reject(()=>SoftwareMaintenance.ChromeRemoval(Path.Combine(root,"other","chrome.exe"),chromeRecord,true),"Foreign Chrome setup path rejected");
     string settings=Path.Combine(root,"AppSettings"),other=Path.Combine(root,"Other");Directory.CreateDirectory(Path.Combine(settings,"nested"));Directory.CreateDirectory(other);File.WriteAllText(Path.Combine(other,"keep.txt"),"keep");string readonlyFile=Path.Combine(settings,"nested","settings.ini");File.WriteAllText(readonlyFile,"inert fixture");File.SetAttributes(readonlyFile,FileAttributes.ReadOnly);
     Reject(()=>SoftwareMaintenance.DeleteSettings(root,root),"Parent itself cannot be erased");
     Reject(()=>SoftwareMaintenance.DeleteSettings(other,settings),"Outside target cannot be erased");
@@ -58,6 +86,29 @@ namespace ServiceTool
       Call(form,"ToggleSelection",1);var checks=Field<Dictionary<string,SoftwareCheck>>(form,"checks");var packages=Field<Dictionary<string,SoftwarePackage>>(form,"packages");checks["anydesk"]=new SoftwareCheck{Id="anydesk",State=LibraryState.Installed,Version="9.8.2",Detail="Установлена · x86"};packages["anydesk"].Version="9.8.2";Call(form,"UpdateRows");Call(form,"ToggleSelection",3);
       Check(!Field<BrandButton>(form,"install").Enabled&&Field<BrandButton>(form,"remove").Enabled&&Field<BrandButton>(form,"access").Enabled,"Already installed remote app enables delete/access but not same-version installation");
       packages["anydesk"].Version="9.8.3";Call(form,"UpdateRows");Check(Field<BrandButton>(form,"install").Enabled,"Genuine remote-app update available");Call(form,"ToggleSelection",3);Check(!Field<BrandButton>(form,"remove").Enabled&&!Field<BrandButton>(form,"access").Enabled,"Cleared selection immediately disables actions");form.Close();
+     }
+     using(var form=new SoftwareManagerForm(true,id=>null,true))
+     {
+      form.SetTheme(dark,false);Show(form);
+      var checks=Field<Dictionary<string,SoftwareCheck>>(form,"checks");
+      var packages=Field<Dictionary<string,SoftwarePackage>>(form,"packages");
+      var apps=SoftwareCatalog.ServiceApps;
+      foreach(var app in apps)
+      {
+       checks[app.Id]=new SoftwareCheck{Id=app.Id,State=LibraryState.Installed,Version="7.5.1",Detail="x64"};
+       packages[app.Id].Version="7.5.1";
+      }
+      Call(form,"UpdateRows");
+      for(int index=0;index<apps.Length;index++)
+      {
+       Call(form,"ToggleSelection",index);
+       Check(Field<BrandButton>(form,"remove").Enabled && !Field<BrandButton>(form,"install").Enabled,
+        "Confirmed manual or managed installation can be removed, and equal version is disabled: "+apps[index].Id);
+       Call(form,"ToggleSelection",index);
+      }
+      packages["telegram"].Version="7.5.2";
+      Call(form,"UpdateRows");Call(form,"ToggleSelection",Array.FindIndex(apps,app=>app.Id=="telegram"));
+      Check(Field<BrandButton>(form,"install").Enabled,"A newer Telegram release can be selected for update");
      }
      using(var form=new WindowsFeaturesForm(true))
      {

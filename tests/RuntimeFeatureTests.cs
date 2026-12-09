@@ -31,7 +31,7 @@ namespace ServiceTool
    bool rejected=false;try{DotNetUpdates.Parse(json.Replace("https://builds.dotnet.microsoft.com","https://example.org"),new[]{local});}catch(InvalidDataException){rejected=true;}Check(rejected,"Unofficial URL rejected");
    Application.EnableVisualStyles();
    foreach(bool dark in new[]{false,true})using(var form=new DotNetUpdatesForm(()=>null)){
-    form.SetTheme(dark,false);form.Show();Application.DoEvents();var table=Children(form).OfType<DataGridView>().Single();Check(table.Rows.Count>0&&table.Rows.Cast<DataGridViewRow>().All(r=>Convert.ToString(r.Cells[4].Value)=="Нажми проверку версий"),"Local catalog is shown without an automatic network check");
+    form.SetTheme(dark,false);form.Show();Application.DoEvents();var table=Children(form).OfType<DataGridView>().Single();Check(table.Rows.Count>0&&table.Rows.Cast<DataGridViewRow>().All(r=>Convert.ToString(r.Cells[3].Value)=="Не проверено"&&Convert.ToString(r.Cells[4].Value)=="Проверь версии в сети"&&!Convert.ToBoolean(r.Cells[0].Value)),"Local catalog is shown without an automatic network check");
     foreach(var b in Children(form).OfType<BrandButton>())Check(b.Parent.ClientRectangle.Contains(b.Bounds),"Update button fits: "+b.Text);
     string proof=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"runtime-updates");Directory.CreateDirectory(proof);using(var image=new System.Drawing.Bitmap(form.Width,form.Height)){form.DrawToBitmap(image,new System.Drawing.Rectangle(System.Drawing.Point.Empty,form.Size));image.Save(Path.Combine(proof,"updates-"+dark+".png"));}
    }

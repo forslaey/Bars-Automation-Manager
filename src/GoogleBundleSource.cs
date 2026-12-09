@@ -95,16 +95,48 @@ namespace ServiceTool
    return new BundleRemoteFile { Path = path, Size = size, Sha256 = sha, TransferId = transferId };
   }
 
-  internal List<BundleRemoteFile> Scan(IEnumerable<BundleRemoteFile> manifest,CancellationToken token,Action<string> log,bool independentTools=false,bool toolsOnly=false,Func<List<BundleRemoteFile>> softwareReference=null)
+  internal static object[] CompletePublicPage(object[] rows, string html, string path,
+      IDictionary<string,BundleRemoteFile> expected)
+  {
+   var result = rows.ToList();
+   var existing = new HashSet<string>(rows.OfType<object[]>().Select(row => row[0] as string), StringComparer.Ordinal);
+   foreach (Match entry in Regex.Matches(html, @"<div class=""flip-entry"" id=""entry-([a-zA-Z0-9_-]+)""[^>]*>[\s\S]*?<div class=""flip-entry-title"">([^<]+)</div>"))
+   {
+    string id = entry.Groups[1].Value;
+    if (!existing.Add(id)) continue;
+    string name = WebUtility.HtmlDecode(entry.Groups[2].Value);
+    if (String.IsNullOrEmpty(name) || name.Contains("/")) throw new InvalidDataException("Некорректное имя Google");
+    string relative = path + "/" + name;
+    BundleRemoteFile known;
+    if (!expected.TryGetValue(relative, out known) || String.IsNullOrEmpty(known.Sha256))
+     throw new InvalidDataException("Нет проверенных метаданных Google для " + relative + ". Для полного каталога используй Google Drive API.");
+    var row = new object[16];
+    row[0] = id;
+    row[2] = name;
+    row[3] = "application/octet-stream";
+    row[13] = known.Size;
+    result.Add(row);
+   }
+   return result.ToArray();
+  }
+
+  static object[] PublicPage(string id, string path, IDictionary<string,BundleRemoteFile> expected, CancellationToken token)
+  {
+   var rows = Parse(ReadText("https://drive.google.com/drive/folders/" + id, token));
+   // The public folder page can stop at 50 entries without a continuation token.
+   if (rows.Length < 50) return rows;
+   return CompletePublicPage(rows, ReadText("https://drive.google.com/embeddedfolderview?id=" + id, token), path, expected);
+  }
+
+  internal List<BundleRemoteFile> Scan(IEnumerable<BundleRemoteFile> manifest,CancellationToken token,Action<string> log,bool independentTools=false,bool toolsOnly=false)
   {
    var nextIds = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
    string apiKey = Environment.GetEnvironmentVariable("BARS_GOOGLE_DRIVE_API_KEY");
    var expected=manifest.ToDictionary(f=>f.Path,StringComparer.OrdinalIgnoreCase);var result=new List<BundleRemoteFile>();
-   Dictionary<string,BundleRemoteFile> currentSoftware = null;
    var pending=new Queue<string[]>();pending.Enqueue(new[]{FolderId,""});var seen=new HashSet<string>();var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);int count=0;
    while(pending.Count>0){token.ThrowIfCancellationRequested();var batch=new List<string[]>();while(batch.Count<4&&pending.Count>0)batch.Add(pending.Dequeue());
     var pages = batch.Select(directory => System.Threading.Tasks.Task.Run(() => String.IsNullOrWhiteSpace(apiKey)
-        ? Parse(ReadText("https://drive.google.com/drive/folders/" + directory[0], token))
+        ? PublicPage(directory[0], directory[1], expected, token)
         : DrivePages(directory[0], url => ReadText(url, token, apiKey), token).Cast<object>().ToArray(), token)).ToArray();
     try { System.Threading.Tasks.Task.WaitAll(pages); }
     catch (AggregateException)
@@ -128,6 +160,17 @@ namespace ServiceTool
 
      if (row[13] == null) continue;
      long size=Convert.ToInt64(row[13]);BundleRemoteFile reference;
+     if (expected.TryGetValue(path, out reference) && reference.Size == size && !String.IsNullOrEmpty(reference.Sha256) &&
+         (path.StartsWith("/_tools/", StringComparison.OrdinalIgnoreCase) || BundlePackageIdentity.IsDynamicLibraryArchive(path)))
+     {
+      string googleHash = row.Length > 15 ? row[15] as string : null;
+      if (String.IsNullOrEmpty(googleHash) || String.Equals(googleHash,reference.Sha256,StringComparison.OrdinalIgnoreCase))
+      {
+       nextIds[path] = id;
+       result.Add(new BundleRemoteFile {Path=path,Size=size,Sha256=reference.Sha256});
+       continue;
+      }
+     }
      if(independentTools&&path.StartsWith("/_tools/",StringComparison.OrdinalIgnoreCase))
      {
       if(directory[1].Equals("/_tools",StringComparison.OrdinalIgnoreCase)&&ToolArchives.Supports(path))
@@ -143,28 +186,11 @@ namespace ServiceTool
       result.Add(IndependentFile(path,size,id,String.IsNullOrWhiteSpace(apiKey)?null:row));
       continue;
      }
-     bool vendor = directory[1].Equals("/_soft", StringComparison.OrdinalIgnoreCase) && SoftwareCatalog.PackageId(name) != null;
      bool matched = expected.TryGetValue(path, out reference) && reference.Size == size;
-     if (vendor && independentTools && !toolsOnly && !String.IsNullOrWhiteSpace(apiKey))
+     if (independentTools && !toolsOnly && !String.IsNullOrWhiteSpace(apiKey) && IsKitPath(path))
      {
       var actual = IndependentFile(path,size,id,row);
       if (!String.IsNullOrEmpty(actual.Sha256)) { nextIds[path]=id; result.Add(actual); continue; }
-     }
-     if (vendor && softwareReference != null)
-     {
-      if (currentSoftware == null)
-      {
-       currentSoftware = new Dictionary<string,BundleRemoteFile>(StringComparer.OrdinalIgnoreCase);
-       try { foreach (var item in softwareReference()) currentSoftware[item.Path] = item; }
-       catch (WebException error) { token.ThrowIfCancellationRequested(); if (log != null) log("Не удалось сверить каталог прикладных программ с Яндекс Диском. " + error.Message); }
-       catch (IOException error) { if (log != null) log("Не удалось прочитать каталог прикладных программ с Яндекс Диска. " + error.Message); }
-      }
-      BundleRemoteFile current;
-      if (currentSoftware.TryGetValue(path, out current) && current.Size == size && !String.IsNullOrEmpty(current.Sha256))
-      {
-       reference = current;
-       matched = true;
-      }
      }
      if(!matched){if(log!=null)log("Google: файл не подтверждён каталогом SHA-256 и пропущен: "+path);continue;}
      nextIds[path]=id;result.Add(new BundleRemoteFile {Path=path,Size=size,Sha256=reference.Sha256});
@@ -174,6 +200,12 @@ namespace ServiceTool
    ids.Clear();
    foreach (var entry in nextIds) ids.Add(entry.Key, entry.Value);
    return result;
+  }
+  private static readonly string[] KitBranches = {"/_libraries/", "/_soft/", "/_barsmanager/", "/_wallpers/"};
+  private static bool IsKitPath(string path)
+  {
+   return BundleRemoteFile.IsSqlPath(path) ||
+    KitBranches.Any(branch => path.StartsWith(branch, StringComparison.OrdinalIgnoreCase));
   }
   static string ReadLimited(StreamReader reader,CancellationToken token){var builder=new StringBuilder();var buffer=new char[4096];int n;while((n=reader.Read(buffer,0,buffer.Length))>0){token.ThrowIfCancellationRequested();if(builder.Length+n>1024*1024)throw new IOException("Слишком большой ответ подтверждения Google");builder.Append(buffer,0,n);}return builder.ToString();}
   internal static Uri ConfirmationLink(string html)
@@ -217,25 +249,10 @@ namespace ServiceTool
    if(cloud!=BundleCloud.Google)YandexFiles=yandex.Scan(token,"/",path=>includeSoft||!BundleRemoteFile.IsBarsPackage(path));
    if(cloud!=BundleCloud.Yandex)
    {
-    var reference=(cloud==BundleCloud.Both?YandexFiles:expected??YandexFiles??Baseline()).ToList();
-    if(cloud==BundleCloud.Google && includeSoft && expected==null && !reference.Any(file=>BundleRemoteFile.IsBarsPackage(file.Path)))
-    {
-     try
-     {
-      var current=yandex.Scan(token,"/_soft",path=>!BundleRemoteFile.IsSqlPath(path));
-      reference=reference.Where(file=>!BundleRemoteFile.IsSoftContent(file.Path)).Concat(current).ToList();
-     }
-     catch(Exception error)
-     {
-      token.ThrowIfCancellationRequested();
-      if(!IsNetworkFailure(error))throw;
-      log("Не удалось обновить эталон SHA-256 для _soft с Яндекс Диска. "+error.Message);
-     }
-    }
     bool independent = expected == null && cloud == BundleCloud.Google;
-    GoogleFiles=google.Scan(reference,token,log,independent,false,independent
-     ? (Func<List<BundleRemoteFile>>)(() => yandex.Scan(token,"/_soft",path => path.Count(c => c == '/') == 2 && SoftwareCatalog.PackageId(Path.GetFileName(path)) != null))
-     : null);
+    var reference = (cloud == BundleCloud.Both ? YandexFiles :
+        expected ?? ReadGoogleReference(token, log, includeSoft)).ToList();
+    GoogleFiles = google.Scan(reference, token, log, independent);
     if(cloud==BundleCloud.Google)
     {
      var confirmed=new HashSet<string>(GoogleFiles.Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
@@ -247,12 +264,33 @@ namespace ServiceTool
    if(cloud==BundleCloud.Google)log("Для разделов комплекта со сверкой зеркал используется эталонный SHA-256. Архивы утилит Google читаются из его собственного каталога.");
    return cloud==BundleCloud.Google?GoogleFiles:YandexFiles;
   }
+  private List<BundleRemoteFile> ReadGoogleReference(CancellationToken token, Action<string> log, bool includeSoft)
+  {
+   return ReferenceOrBaseline(() =>
+   {
+    YandexFiles = yandex.Scan(token, "/", path => includeSoft || !BundleRemoteFile.IsBarsPackage(path));
+    return YandexFiles;
+   }, token, log);
+  }
+  internal static List<BundleRemoteFile> ReferenceOrBaseline(Func<List<BundleRemoteFile>> read, CancellationToken token, Action<string> log)
+  {
+   token.ThrowIfCancellationRequested();
+   try
+   {
+    return read();
+   }
+   catch (Exception error)
+   {
+    token.ThrowIfCancellationRequested();
+    if (!IsNetworkFailure(error)) throw;
+    if (log != null) log("Яндекс Диск недоступен. Для сверки Google используется встроенный каталог SHA-256.");
+    return Baseline();
+   }
+  }
   internal List<BundleRemoteFile> ScanGoogleSql(CancellationToken token,Action<string> log,bool includeSoft=false)
   {
-   List<BundleRemoteFile> reference;
-   try{reference=yandex.Scan(token,"/",path=>includeSoft||!BundleRemoteFile.IsBarsPackage(path));YandexFiles=reference;}
-   catch(Exception ex){token.ThrowIfCancellationRequested();if(!IsNetworkFailure(ex))throw;log("Яндекс недоступен. Google проверяется по встроенному каталогу SHA-256; новые наборы могут отсутствовать.");reference=Baseline();}
-   Scan(BundleCloud.Google,token,log,includeSoft:includeSoft);
+   var reference = ReadGoogleReference(token, log, includeSoft);
+   GoogleFiles=google.Scan(reference,token,log,independentTools:true);
    if(includeSoft)
     return reference.Where(file=>file.Group!="Утилиты"&&!BundleRemoteFile.IsSoftContent(file.Path))
         .Concat(GoogleFiles.Where(file=>file.Group=="Утилиты"||BundleRemoteFile.IsSoftContent(file.Path))).ToList();

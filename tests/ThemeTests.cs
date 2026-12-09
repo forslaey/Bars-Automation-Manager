@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -71,6 +72,9 @@ namespace ServiceTool
 
         private static async Task RunAllAsync()
         {
+            VerifySeaWave();
+            VerifyReleaseNotes();
+            VerifyPathSelection();
             using (MainForm form = NewForm(delegate { return SampleSnapshot(); }))
             {
                 Assert(form.Text == "Менеджер служб", "Service manager window uses the module name");
@@ -98,6 +102,251 @@ namespace ServiceTool
             await VerifySemanticStatusAsync("warning");
             await VerifySemanticStatusAsync("good");
             VerifyScaledFileSelectionLayout();
+        }
+
+        private static void VerifyPathSelection()
+        {
+            foreach (bool dark in new[] { false, true })
+            using (var picker = new BrandPathDialog("Проверка пути", fixtureRoot, null, null, null, true, false, false))
+            {
+                picker.SetTheme(dark, false);
+                picker.Show();
+                Application.DoEvents();
+                var path = (BrandTextBox)typeof(BrandPathDialog).GetField("path", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(picker);
+                path.Focus();
+                Application.DoEvents();
+                Assert(path.Text.Length > 0 && path.SelectionLength == 0, "Opening the actual path dialog does not select the address");
+                path.Select(0, 3);
+                Assert(path.SelectionLength == 3, "User selection of the path remains available");
+                picker.Close();
+            }
+        }
+
+        private static void SaveReleaseNotesPreview(Form window, bool dark, string size)
+        {
+            using (var bitmap = new Bitmap(window.Width, window.Height))
+            {
+                window.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+                bitmap.Save(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                    "release-notes-" + (dark ? "dark" : "light") + "-" + size + ".png"));
+            }
+        }
+
+        private static void VerifyReleaseNotes()
+        {
+            var installed = typeof(AboutDialog).Assembly.GetName().Version;
+            Assert(!String.IsNullOrWhiteSpace(ReleaseNotesWindow.InstalledNotes(installed)),
+                "The installed version has embedded notes");
+            Assert(ReleaseNotesWindow.InstalledNotes(new Version(1, 11, 7)).Length == 0,
+                "Version lookup does not match a prefix of another version");
+            foreach (bool dark in new[] { true, false })
+            foreach (int count in new[] { 1, 2, 3, 4 })
+            using (var font = new Font("Segoe UI", 10F))
+            {
+                string notes = "### Службы\n" + String.Join("\n", Enumerable.Range(1, count).Select(i =>
+                    "- **Изменение " + i + ".** " + String.Join(" ", Enumerable.Repeat("Содержимое заметки выпуска.", 8)))) +
+                    "\n### Интерфейс\n- **Окно.** Текст интерфейса.\n### Прочее\nОбщая запись сохранена.";
+                using (var dialog = ManagerUpdates.CreateReleaseNotes(font, ThemePalette.Create(dark), installed, notes))
+                {
+                    dialog.Show();
+                    Application.DoEvents();
+                    var viewport = (ReleaseNotesWindow.ReleaseViewport)dialog.Controls.Find("ReleaseViewport", true).Single();
+                    var cards = viewport.ActivePage.Controls.OfType<Card>().ToArray();
+                    Assert(cards.Length == count, "Services tab shows the expected number of cards");
+                    Assert(dialog.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<TableLayoutPanel>()
+                        .First().Controls.OfType<PictureBox>().Single().Image != null, "Ferris is embedded in both themes");
+                    if (count >= 2)
+                        Assert(cards[0].Top == cards[1].Top && cards[0].Right < cards[1].Left &&
+                            Math.Abs(cards[0].Width - cards[1].Width) <= 1, "Two cards form an equal-width row");
+                    if (count >= 2)
+                    {
+                        var normalSize = dialog.ClientSize;
+                        dialog.ClientSize = new Size(viewport.DeviceDpi * 460 / 96, normalSize.Height);
+                        Application.DoEvents();
+                        Assert(cards.All(card => card.Left == 0 && card.Width == viewport.ActivePage.ClientSize.Width) &&
+                            cards.Skip(1).Select((card, index) => card.Top > cards[index].Bottom).All(value => value),
+                            "Narrow release notes stack all cards at full width");
+                        if (count == 2) SaveReleaseNotesPreview(dialog, dark, "narrow");
+                        dialog.ClientSize = normalSize;
+                        Application.DoEvents();
+                        Assert(cards[0].Top == cards[1].Top, "Widening restores the two-column view");
+                        if (count == 2) SaveReleaseNotesPreview(dialog, dark, "wide");
+                    }
+                    if ((count & 1) == 1)
+                        Assert(cards[count - 1].Left == 0 && Math.Abs(viewport.ActivePage.ClientSize.Width - cards[count - 1].Width) <= 2,
+                            "The last unpaired card spans the viewport");
+                    if (count == 4)
+                        Assert(cards[2].Top == cards[3].Top && cards[2].Top > cards[0].Top &&
+                            cards[2].Left == cards[0].Left && viewport.Maximum > 0, "Four cards wrap and can scroll");
+                    Assert(cards[0].Controls[0].Text == "Изменение 1:" &&
+                        cards.Last().Controls.OfType<Label>().Any(label => label.Text.Contains("Содержимое")), "Markdown text is preserved");
+                    var scroll = (JournalScrollBar)dialog.Controls.Find("ReleaseScrollBar", true).Single();
+                    Assert(scroll.TrackOnCanvas && scroll.Visible == (viewport.Maximum > 0),
+                        "Release notes use the shared canvas scrollbar only when necessary");
+                    if (count == 4)
+                    {
+                        var handlers = (List<TouchScrollSupport>)viewport.GetType().GetField("touchHandlers",
+                            BindingFlags.Instance | BindingFlags.NonPublic).GetValue(viewport);
+                        var touch = handlers[0];
+                        touch.Pan(new Point(0, 95), true, false);
+                        touch.Pan(new Point(0, 45), false, true);
+                        Assert(viewport.Position == Math.Min(50, viewport.Maximum), "Native touch pan moves the cards in pixel steps");
+                        viewport.ScrollTo(0);
+                        viewport.ScrollWheel(-120);
+                        Assert(SystemInformation.MouseWheelScrollLines == 0 || viewport.Position > 0, "Mouse wheel scrolls the cards");
+                    }
+                    var interfaceTab = (BrandButton)dialog.Controls.Find("ReleaseTopic2", true).Single();
+                    interfaceTab.PerformClick();
+                    Application.DoEvents();
+                    var one = viewport.ActivePage.Controls.OfType<Card>().Single();
+                    Assert(one.Controls[0].Text == "Окно:" && viewport.Position == 0,
+                        "Changing topic clears the previous scroll offset and shows the correct card");
+                    var general = (BrandButton)dialog.Controls.Find("ReleaseTopic3", true).Single();
+                    general.PerformClick();
+                    Assert(viewport.ActivePage.Controls.OfType<Card>().Single().Controls.OfType<Label>().Any(label => label.Text == "Общая запись сохранена."),
+                        "Unknown headings and unbulleted changes are available under General");
+                    var services = (BrandButton)dialog.Controls.Find("ReleaseTopic0", true).Single();
+                    services.PerformClick();
+                    Assert(ReferenceEquals(cards[0], viewport.ActivePage.Controls[0]) && viewport.Position == 0,
+                        "Returning to a section reuses card controls and starts at the top");
+                    var closeButton = (BrandButton)dialog.CancelButton;
+                    Assert(closeButton.Height >= ModuleNavigation.FooterButtonHeight && closeButton.Parent.Height > closeButton.Height,
+                        "The standard button has breathing room in the footer");
+                    Color fill, ink, edge;
+                    Color? gradientEnd;
+                    ((BrandButton)dialog.CancelButton).ResolveColors(out fill, out ink, out edge, out gradientEnd);
+                    Assert(fill == Color.FromArgb(211, 69, 22) && ink == Color.White && gradientEnd == Color.FromArgb(184, 34, 0),
+                        "Close uses the real Rust Orange palette");
+                    dialog.Close();
+                }
+            }
+            using (var owner = new AboutDialog(ThemePalette.Create(true), null))
+            using (var timer = new Timer { Interval = 40 })
+            {
+                owner.Show();
+                Application.DoEvents();
+                bool opened = false;
+                timer.Tick += delegate
+                {
+                    var notes = Application.OpenForms.OfType<ReleaseNotesWindow>().FirstOrDefault();
+                    if (notes == null) return;
+                    opened = notes.Text == "Список изменений" && notes.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<TableLayoutPanel>().First().Controls.OfType<Label>().Any(label => label.Text == "Версия менеджера: " + installed.ToString(3));
+                    timer.Stop();
+                    notes.Close();
+                };
+                timer.Start();
+                var layout = owner.Controls.OfType<TableLayoutPanel>().Single();
+                layout.Controls.OfType<LauncherTitleButton>().Single().PerformClick();
+                timer.Stop();
+                Assert(opened, "Clicking the version in About opens installed release notes");
+                owner.Close();
+            }
+        }
+
+        private static void VerifySeaWave()
+        {
+            string previews = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "previews");
+            Directory.CreateDirectory(previews);
+            foreach (bool dark in new[] { false, true })
+            {
+                var colors = ThemePalette.Create(dark);
+                foreach (Color background in new[] { colors.Canvas, colors.Surface, colors.SurfaceAlt, colors.Selection })
+                {
+                    double first = Luminance(colors.SeaWave), second = Luminance(background);
+                    Assert((Math.Max(first, second) + .05) / (Math.Min(first, second) + .05) >= 3,
+                        "Interaction accent contrasts with the themed surface");
+                }
+                foreach (int dpi in new[] { 96, 120, 144, 192 })
+                {
+                    using (var frame = new Bitmap(100, 40))
+                    {
+                        frame.SetResolution(dpi, dpi);
+                        using (var graphics = Graphics.FromImage(frame))
+                        {
+                            graphics.Clear(colors.SurfaceAlt);
+                            ThemePalette.DrawInputFrame(graphics, frame.Size, colors.SeaWave);
+                        }
+                        int edge = colors.SeaWave.ToArgb();
+                        Assert(frame.GetPixel(50, 0).ToArgb() == edge && frame.GetPixel(50, 39).ToArgb() == edge &&
+                            frame.GetPixel(0, 20).ToArgb() == edge && frame.GetPixel(99, 20).ToArgb() == edge &&
+                            frame.GetPixel(50, 1).ToArgb() != edge && frame.GetPixel(50, 38).ToArgb() != edge &&
+                            frame.GetPixel(1, 20).ToArgb() != edge && frame.GetPixel(98, 20).ToArgb() != edge,
+                            "Field outline stays one physical pixel at each DPI");
+                    }
+                }
+                using (var form = new Form { Width = 430, Height = 290, BackColor = colors.Canvas, ShowInTaskbar = false })
+                using (var card = new Card { Bounds = new Rectangle(12, 12, 360, 80), BackColor = colors.Surface, BorderColor = colors.Border })
+                using (var action = new BrandButton { Text = "Открыть", Palette = colors, Bounds = new Rectangle(100, 12, 160, 38) })
+                using (var editor = new BrandTextBox { Palette = colors, BackColor = colors.SurfaceAlt, ForeColor = colors.Text })
+                using (var field = new PathFieldFrame(editor) { Bounds = new Rectangle(12, 100, 170, 32) })
+                using (var source = new BrandComboBox { Palette = colors, DropDownStyle = ComboBoxStyle.DropDownList, Bounds = new Rectangle(195, 101, 175, 30) })
+                using (var grid = new ServiceGrid
+                {
+                    Bounds = new Rectangle(12, 142, 360, 85), RowHeadersVisible = false, MultiSelect = false,
+                    SelectionMode = DataGridViewSelectionMode.FullRowSelect, ColumnHeadersVisible = false,
+                    AllowUserToAddRows = false, BackgroundColor = colors.Surface
+                })
+                {
+                    card.Controls.Add(action);
+                    source.Items.Add("Локальная папка");
+                    source.SelectedIndex = 0;
+                    grid.DefaultCellStyle.BackColor = colors.Surface;
+                    grid.DefaultCellStyle.SelectionBackColor = colors.RowSelection;
+                    grid.DefaultCellStyle.ForeColor = colors.Text;
+                    grid.DefaultCellStyle.SelectionForeColor = colors.Text;
+                    grid.Columns.Add(new DataGridViewTextBoxColumn { AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill });
+                    grid.Rows.Add("Первая строка");
+                    grid.Rows.Add("Вторая строка");
+                    form.Controls.AddRange(new Control[] { card, field, source, grid });
+                    form.Show();
+                    card.SetAccent(true);
+                    Application.DoEvents();
+                    Assert(PaintContains(card, colors.SeaWave, 0, 5) &&
+                        PaintContains(card, colors.SeaWave, card.Height - 5, card.Height) &&
+                        PaintContains(card, colors.SeaWave, card.Height / 2, card.Height / 2 + 1),
+                        "The launcher card paints its border at the top, sides and bottom");
+                    form.ActiveControl = editor;
+                    Application.DoEvents();
+                    Assert(PaintContains(field, colors.SeaWave, 0, 3), "The framed input paints a focus accent");
+                    using (var preview = new Bitmap(form.Width, form.Height))
+                    {
+                        form.DrawToBitmap(preview, new Rectangle(Point.Empty, preview.Size));
+                        preview.Save(Path.Combine(previews, "sea-wave-controls-" + dark + ".png"));
+                    }
+                    card.SetAccent(false);
+                    Assert(!PaintContains(card, colors.SeaWave, 0, card.Height),
+                        "The inactive launcher card clears its accent border");
+                    Assert(PaintContains(source, colors.SeaWave, 0, 1),
+                        "The closed, unfocused source list already shows the brand border");
+                    form.ActiveControl = source;
+                    Application.DoEvents();
+                    Assert(PaintContains(source, colors.SeaWave, 0, 3), "The closed source list paints a focus accent");
+                    for (int step = 0; step < 8; step++)
+                    {
+                        int current = step % 2;
+                        grid.CurrentCell = grid.Rows[current].Cells[0];
+                        var selected = grid.GetRowDisplayRectangle(current, true);
+                        var prior = grid.GetRowDisplayRectangle(1 - current, true);
+                        Assert(PaintContains(grid, colors.SeaWave, selected.Top, selected.Bottom) &&
+                            PaintContains(grid, colors.RowSelection, selected.Top, selected.Bottom),
+                            "A rapid selection paints its marker and shared background on the next paint");
+                        Assert(!PaintContains(grid, colors.SeaWave, prior.Top, prior.Bottom),
+                            "The previous row clears its marker without waiting for animation");
+                    }
+                }
+            }
+        }
+
+        private static bool PaintContains(Control control, Color color, int top, int bottom)
+        {
+            using (var image = new Bitmap(control.Width, control.Height))
+            {
+                control.DrawToBitmap(image, control.ClientRectangle);
+                for (int y = top; y < Math.Min(bottom, image.Height); y++)
+                    for (int x = 0; x < image.Width; x++)
+                        if (image.GetPixel(x, y).ToArgb() == color.ToArgb()) return true;
+            }
+            return false;
         }
 
         private static MainForm NewForm(Func<ServiceSnapshot> reader)
@@ -264,10 +513,13 @@ namespace ServiceTool
 
         private static void VerifyFileSelectionCopy(MainForm form)
         {
-            Assert(Field<Button>(form, "chooseButton").Text == "Выбрать службу...", "File picker uses the requested service caption");
+            Assert(Field<Button>(form, "chooseButton").Text == "Выбрать службу…", "File picker uses the requested service caption");
             FlushLabel fileTitle = Field<FlushLabel>(form, "fileTitle");
             Assert(fileTitle.Text == "Перетащи сюда .exe-файл службы BARS или выбери файл кнопкой.", "File drop zone uses the requested combined wording");
-            Assert(fileTitle.SingleLine && ((TableLayoutPanel)fileTitle.Parent).GetRow(fileTitle) == 2, "Combined instruction is single-line between equal vertical gaps");
+            var monitor = AllControls(form).OfType<BrandButton>().Single(button => button.Text == "Мониторинг служб");
+            Assert(fileTitle.SingleLine && fileTitle.Parent == monitor.Parent &&
+                ((TableLayoutPanel)fileTitle.Parent).GetRow(fileTitle) == ((TableLayoutPanel)monitor.Parent).GetRow(monitor),
+                "Combined instruction stays on one line in the same row as Monitoring");
             int helpCount = 0;
             foreach (Control control in AllControls(form))
             {
@@ -313,7 +565,7 @@ namespace ServiceTool
             VerifyFitsAncestors(refresh, "Autorefresh toggle at " + scale);
 
             Control[] registration = { Field<Button>(form, "installButton"), Field<Button>(form, "removeButton"), Field<Button>(form, "installProfileButton"),
-                Field<Button>(form, "refreshButton"), Field<Button>(form, "servicesButton") };
+                Field<Button>(form, "refreshButton"), AllControls(form).OfType<BrandButton>().Single(button => button.Text == "Диагностика") };
             float center = registration[0].Top + registration[0].Height / 2F;
             foreach (Control control in registration)
             {
@@ -321,7 +573,7 @@ namespace ServiceTool
                 Assert(Math.Abs(control.Margin.Top - control.Margin.Bottom) <= 1, "Registration actions have symmetric vertical margins at " + scale);
             }
             Control[] management = { Field<Button>(form, "startButton"), Field<Button>(form, "stopButton"), Field<Button>(form, "collectLogsButton"),
-                Field<ComboBox>(form, "startupCombo") };
+                AllControls(form).OfType<BrandButton>().Single(button => button.Text == "Открыть службы"), Field<ComboBox>(form, "startupCombo") };
             center = management[0].PointToScreen(Point.Empty).Y + management[0].Height / 2F;
             foreach (Control control in management)
                 Assert(Math.Abs(control.PointToScreen(Point.Empty).Y + control.Height / 2F - center) <= 1F, "Management controls share a vertical center at " + scale);
@@ -465,7 +717,9 @@ namespace ServiceTool
             Contrast(p.Muted, p.Canvas, "Secondary text on canvas");
             Contrast(p.Muted, p.Surface, "Secondary text on card");
             Contrast(p.Text, p.SurfaceAlt, "Header and input text");
-            Contrast(p.SelectionText, p.Selection, "Selected service text");
+            Contrast(p.Text, p.RowSelection, "Selected table text");
+            Contrast(p.Muted, p.RowSelection, "Selected muted table text");
+            Contrast(p.Danger, p.RowSelection, "Selected error table text");
             Contrast(p.AccentText, p.Accent, "Primary and selected-theme button text");
             Contrast(p.DisabledText, p.DisabledSurface, "Disabled action text");
             Contrast(p.Danger, p.Surface, "Destructive action and error text");
@@ -485,8 +739,14 @@ namespace ServiceTool
                 if (button != null)
                 {
                     Assert(Object.ReferenceEquals(button.Palette, p), "Owner-drawn button receives current palette");
-                    Color fill = !button.Enabled ? p.DisabledSurface : ((button.Primary || button.Selected) ? p.Accent : p.Surface);
-                    Color text = !button.Enabled ? p.DisabledText : ((button.Primary || button.Selected) ? p.AccentText : (button.Destructive ? p.Danger : p.Text));
+                    Assert(button.Font.Name == "Segoe UI" && button.Font.Bold && Math.Abs(button.Font.SizeInPoints - 10F) < .1F,
+                        "Service Manager uses the shared button font");
+                    Color fill, text, edge;
+                    Color? end;
+                    button.ResolveColors(out fill, out text, out edge, out end);
+                    Assert(!button.LauncherAccent && (!button.Enabled || !button.Primary || fill == BrandButton.SecondaryFill),
+                        "Module actions never get the bright launcher fill");
+                    if (end.HasValue) Contrast(text, end.Value, "Button gradient end: " + button.Text);
                     Contrast(text, fill, "Button: " + button.Text);
                 }
             }

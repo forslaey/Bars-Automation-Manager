@@ -152,9 +152,10 @@ namespace ServiceTool
             try
             {
                 long totalBytes = 0;
-                using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var native = RustLogWriter.OpenIfAvailable(staging))
+                using (var output = native == null ? new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None) : null)
                 {
-                    using (var archive = new ZipArchive(output, ZipArchiveMode.Create, true, Encoding.UTF8))
+                    using (var archive = output == null ? null : new ZipArchive(output, ZipArchiveMode.Create, true, Encoding.UTF8))
                     {
                         foreach (string file in files)
                         {
@@ -168,12 +169,21 @@ namespace ServiceTool
                                     FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.SequentialScan))
                                 {
                                     long length = input.Length;
-                                    ZipArchiveEntry entry = archive.CreateEntry(relative.Replace('\\', '/'), CompressionLevel.Optimal);
                                     DateTime modified = File.GetLastWriteTime(file);
-                                    if (modified.Year >= 1980 && modified.Year <= 2107)
-                                        entry.LastWriteTime = new DateTimeOffset(modified);
-                                    using (Stream compressed = entry.Open())
-                                        CopySnapshot(input, compressed, length, cancellationToken);
+                                    string name = relative.Replace('\\', '/');
+                                    if (native != null)
+                                    {
+                                        native.BeginEntry(name, length, modified);
+                                        CopySnapshot(input, native, length, cancellationToken);
+                                    }
+                                    else
+                                    {
+                                        ZipArchiveEntry entry = archive.CreateEntry(name, CompressionLevel.Optimal);
+                                        if (modified.Year >= 1980 && modified.Year <= 2107)
+                                            entry.LastWriteTime = new DateTimeOffset(modified);
+                                        using (Stream compressed = entry.Open())
+                                            CopySnapshot(input, compressed, length, cancellationToken);
+                                    }
                                     totalBytes = checked(totalBytes + length);
                                 }
                             }
@@ -185,7 +195,8 @@ namespace ServiceTool
                             }
                         }
                     }
-                    output.Flush(true);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (native != null) native.Finish(); else output.Flush(true);
                 }
                 cancellationToken.ThrowIfCancellationRequested();
                 // The existing archive stays untouched until every log and the ZIP directory are written.

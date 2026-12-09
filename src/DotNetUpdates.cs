@@ -6,6 +6,8 @@ using System.Text;
 using System.Security.Cryptography;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 namespace ServiceTool
 {
@@ -17,7 +19,20 @@ namespace ServiceTool
  }
  internal static class DotNetUpdates
  {
-  internal static bool Supported(LibraryPackage p){Version v;return p.Kind==LibraryKind.DotNet&&(!p.Preview||p.Version.StartsWith("11.0.0-rc.",StringComparison.OrdinalIgnoreCase))&&Version.TryParse(p.Version.Split('-')[0],out v)&&(p.Architecture=="x86"||p.Architecture=="x64")&&(p.RuntimeFamily=="Microsoft.NETCore.App"||p.RuntimeFamily=="Microsoft.AspNetCore.App");}
+  private static readonly Regex Prerelease = new Regex(@"^\d+\.\d+\.\d+-(rc|preview)\.(?:\d+\.)*\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+  internal static bool Supported(LibraryPackage p)
+  {
+   Version version;
+   return p.Kind == LibraryKind.DotNet && !String.IsNullOrEmpty(p.Version) &&
+      Version.TryParse(p.Version.Split('-')[0], out version) && (!p.Preview || Prerelease.IsMatch(p.Version)) &&
+      (p.Architecture == "x86" || p.Architecture == "x64") &&
+      (p.RuntimeFamily == "Microsoft.NETCore.App" || p.RuntimeFamily == "Microsoft.AspNetCore.App");
+  }
+  internal static string MissingVersion(LibraryPackage p)
+  {
+   var channel = new Version(p.Version.Split('-')[0]);
+   return channel.Major + "." + channel.Minor + ".0" + (p.Preview ? "-preview.0" : "");
+  }
   static Dictionary<string,object> Obj(object x){return (Dictionary<string,object>)x;}
   internal static List<DotNetUpdate> Parse(string json,IEnumerable<LibraryPackage> packages)
   {
@@ -26,7 +41,7 @@ namespace ServiceTool
     Version local=new Version(p.Version.Split('-')[0]);string channel=local.Major+"."+local.Minor;if(Convert.ToString(root["channel-version"])!=channel)continue;
     foreach(var release in ((object[])root["releases"])){
      var r=Obj(release);object component;if(!r.TryGetValue(p.RuntimeFamily=="Microsoft.NETCore.App"?"runtime":"aspnetcore-runtime",out component))continue;
-     var c=Obj(component);string version=Convert.ToString(c["version"]);Version number;if(!Version.TryParse(version.Split('-')[0],out number)||(p.Preview?!version.Contains("-rc."):version.Contains("-"))||number.Major!=local.Major||number.Minor!=local.Minor)continue;
+     var c=Obj(component);string version=Convert.ToString(c["version"]);Version number;if(!Version.TryParse(version.Split('-')[0],out number)||(p.Preview?!Prerelease.IsMatch(version):version.Contains("-"))||number.Major!=local.Major||number.Minor!=local.Minor)continue;
      foreach(var item in (object[])c["files"]){var f=Obj(item);string rid="win-"+p.Architecture;string name=Convert.ToString(f["name"]);
       if(Convert.ToString(f["rid"])!=rid||!name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)||name.IndexOf("hosting",StringComparison.OrdinalIgnoreCase)>=0)continue;
       string prefix=p.RuntimeFamily=="Microsoft.NETCore.App"?"dotnet-runtime-":"aspnetcore-runtime-";if(!name.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))continue;
@@ -40,29 +55,76 @@ namespace ServiceTool
   }
   static string Support(Dictionary<string,object> root){Func<string,string> get=k=>root.ContainsKey(k)?Convert.ToString(root[k]):"Нет сведений";string type=get("release-type");string phase=get("support-phase");return "Тип выпуска: "+(type=="lts"?"Долгосрочная поддержка (LTS)":type=="sts"?"Стандартная поддержка (STS)":type)+"\r\nПоследняя дата выпуска: "+get("latest-release-date")+"\r\nЭтап поддержки: "+(phase=="active"?"Активный":phase=="maintenance"?"Обслуживание":phase=="eol"?"Поддержка завершена":phase=="go-live"?"Go-live":phase)+"\r\nОкончание поддержки: "+get("eol-date");}
   internal static void ValidateUrl(string value){Uri u;if(!Uri.TryCreate(value,UriKind.Absolute,out u)||u.Scheme!="https"||u.Port!=443||u.UserInfo.Length!=0||!(u.Host=="builds.dotnet.microsoft.com"||u.Host=="download.visualstudio.microsoft.com"||u.Host=="dotnetcli.azureedge.net"))throw new InvalidDataException("Неожиданный адрес загрузки Microsoft");}
-  static void Receive(string url,Stream output,int limit,CancellationToken cancel,Action<long> progress,Action<TransferProgress> transfer=null)
+  private const int MetadataConcurrency = 3;
+
+  static string ReceiveMetadata(string url, int slot, CancellationToken cancel)
   {
-   ValidateUrl(url);ServicePointManager.SecurityProtocol|=SecurityProtocolType.Tls12;
-   var request=(HttpWebRequest)WebRequest.Create(url);request.Timeout=20000;request.ReadWriteTimeout=20000;
-   using(cancel.Register(()=>request.Abort()))using(var response=(HttpWebResponse)request.GetResponse()){
+   ValidateUrl(url);
+   var request = (HttpWebRequest)WebRequest.Create(url);
+   request.Timeout = request.ReadWriteTimeout = 20000;
+   // Keep the metadata connections separate from installer downloads and the default connection group.
+   request.ConnectionGroupName = "Bars.DotNet.Metadata." + slot;
+   using (cancel.Register(() => request.Abort()))
+   using (var response = (HttpWebResponse)request.GetResponse())
+   using (var output = new MemoryStream())
+   {
     ValidateUrl(response.ResponseUri.AbsoluteUri);
-    using(var stream=response.GetResponseStream())
-     DownloadTransfer.Copy(stream,output,response.ContentLength,limit,cancel.ThrowIfCancellationRequested,p=>{if(progress!=null)progress(p.Bytes);if(transfer!=null)transfer(p);},Path.GetFileName(new Uri(url).AbsolutePath));
+    using (var input = response.GetResponseStream())
+     DownloadTransfer.Copy(input, output, response.ContentLength, 32 * 1024 * 1024,
+         cancel.ThrowIfCancellationRequested, null, Path.GetFileName(new Uri(url).AbsolutePath));
+    return RustArchiveProjection.MetadataText(output.GetBuffer(), (int)output.Length);
    }
   }
-  static string ReceiveMetadata(string url,CancellationToken cancel)
-  {
-   using(var output=new MemoryStream()){
-    Receive(url,output,32*1024*1024,cancel,null);
-    return Encoding.UTF8.GetString(output.GetBuffer(),0,(int)output.Length);
-   }
-  }
+
   internal static List<DotNetUpdate> Check(IEnumerable<LibraryPackage> packages,CancellationToken cancel,Action completed=null)
   {
-   var all=packages.Where(Supported).ToList();var result=new List<DotNetUpdate>();
-   foreach(var channel in all.GroupBy(p=>{var v=new Version(p.Version.Split('-')[0]);return v.Major+"."+v.Minor;})){
-    cancel.ThrowIfCancellationRequested();if(channel.All(p=>p.Version=="6.0.36"||p.Version=="7.0.20")){foreach(var p in channel)result.Add(new DotNetUpdate {Local=p,Version=p.Version});if(completed!=null)completed();continue;}string json=ReceiveMetadata("https://builds.dotnet.microsoft.com/dotnet/release-metadata/"+channel.Key+"/releases.json",cancel);result.AddRange(Parse(json,channel));if(completed!=null)completed();
-   }return result;
+   ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+   return CheckChannels(packages, cancel, completed, ReceiveMetadata);
+  }
+
+  internal static List<DotNetUpdate> CheckChannels(IEnumerable<LibraryPackage> packages, CancellationToken cancel,
+      Action completed, Func<string, int, CancellationToken, string> receive)
+  {
+   cancel.ThrowIfCancellationRequested();
+   var channels = packages.Where(Supported).GroupBy(p =>
+   {
+    var version = new Version(p.Version.Split('-')[0]);
+    return version.Major + "." + version.Minor;
+   }).ToArray();
+   var results = new List<DotNetUpdate>[channels.Length];
+   int nextChannel = -1;
+   var progressGate = new object();
+   using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+   {
+    var workers = Enumerable.Range(0, Math.Min(MetadataConcurrency, channels.Length)).Select(slot => Task.Run(() =>
+    {
+     try
+     {
+      int index;
+      while ((index = Interlocked.Increment(ref nextChannel)) < channels.Length)
+      {
+       stop.Token.ThrowIfCancellationRequested();
+       var channel = channels[index];
+       string url = "https://builds.dotnet.microsoft.com/dotnet/release-metadata/" + channel.Key + "/releases.json";
+       results[index] = Parse(receive(url, slot, stop.Token), channel);
+       lock (progressGate)
+       {
+        stop.Token.ThrowIfCancellationRequested();
+        if (completed != null) completed();
+       }
+      }
+     }
+     catch
+     {
+      if (stop.IsCancellationRequested) throw new OperationCanceledException(stop.Token);
+      stop.Cancel();
+      throw;
+     }
+    }, stop.Token)).ToArray();
+    Task.WhenAll(workers).GetAwaiter().GetResult();
+   }
+   cancel.ThrowIfCancellationRequested();
+   return results.SelectMany(channel => channel).ToList();
   }
   internal static bool Download(DotNetUpdate update,string root,CancellationToken cancel,Action<long> progress,Action<TransferProgress> transfer=null,bool preservePreviousInstaller=false,Action<CancellationToken> waitForLibraryPlan=null)
   {

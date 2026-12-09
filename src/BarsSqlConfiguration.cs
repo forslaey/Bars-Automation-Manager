@@ -62,6 +62,12 @@ namespace ServiceTool
             return Regex.Match(name ?? "", @"^(Bars\.[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*?)(?:[_ -]v?(\d+(?:\.\d+){1,4}))?\.exe$", RegexOptions.IgnoreCase);
         }
 
+        internal static bool SupportsPackage(string packageName)
+        {
+            var match = MatchPackage(packageName);
+            return match.Success && !Unsupported.Contains(match.Groups[1].Value);
+        }
+
         internal static bool OfferAfterInstall(string packageName)
         {
             return Profiles.ContainsKey(MatchPackage(packageName).Groups[1].Value);
@@ -471,7 +477,6 @@ namespace ServiceTool
             {
                 await connection.OpenAsync(token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                BarsSqlDiscovery.RememberServer(probe.DataSource);
                 if (!listDatabases) return new string[0];
                 using (var command = new SqlCommand("SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 ORDER BY name", connection) { CommandTimeout = 6 })
                 using (var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false))
@@ -481,6 +486,14 @@ namespace ServiceTool
                     return names.ToArray();
                 }
             }
+        }
+
+        internal static async Task<string[]> ConnectAndRemember(SqlConnectionStringBuilder settings, bool listDatabases, CancellationToken token)
+        {
+            var result = await Connect(settings, listDatabases, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            BarsSqlDiscovery.RememberServer(settings.DataSource);
+            return result;
         }
     }
 }

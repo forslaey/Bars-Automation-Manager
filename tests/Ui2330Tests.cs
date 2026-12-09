@@ -32,7 +32,8 @@ namespace ServiceTool
                     Show(f,dark,scale);var title=All(f).OfType<Label>().Single(l=>l.Text==names[i]);
 
                     Check(title is FlushLabel,"Module title uses flush rendering: "+f.GetType().Name);
-                    Check(title.Parent.ClientRectangle.Contains(title.Bounds),"Title fits its own module header: "+f.GetType().Name);
+                    Check(title.Parent.ClientRectangle.Contains(title.Bounds),"Title fits its own module header: "+f.GetType().Name+
+                        " scale="+scale+" title="+title.Bounds+" header="+title.Parent.ClientRectangle);
                     if(f is MainForm)
                     {
                         var hint=Field<FlushLabel>(f,"fileTitle");var frame=Field<PathFieldFrame>(f,"pathField");

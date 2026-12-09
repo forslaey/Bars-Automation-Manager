@@ -56,6 +56,7 @@ namespace ServiceTool
             public bool draft { get; set; }
             public bool prerelease { get; set; }
             public Asset[] assets { get; set; }
+            public string body { get; set; }
         }
         private sealed class Asset
         {
@@ -63,6 +64,7 @@ namespace ServiceTool
             public string browser_download_url { get; set; }
             public long size { get; set; }
             public string digest { get; set; }
+            internal string Notes;
         }
         private sealed class Client : WebClient
         {
@@ -79,6 +81,73 @@ namespace ServiceTool
                 if (http != null) http.ReadWriteTimeout = 15000;
                 return request;
             }
+        }
+
+        internal const string ManualRequestEvent = Program.ManagerInstanceName + ".CheckUpdates";
+        private static string LauncherRecord { get { return Path.Combine(ApplicationStorage.DirectoryPath, "update-launcher.txt"); } }
+
+        internal static void RememberLauncher()
+        {
+            string directory = Environment.GetEnvironmentVariable("BARS_MANAGER_LAUNCH_DIRECTORY");
+            if (String.IsNullOrEmpty(directory)) return;
+            try
+            {
+                using (var parent = Process.GetProcessById(ParentId()))
+                {
+                    string path = parent.MainModule.FileName;
+                    if (!String.Equals(Path.GetDirectoryName(path), directory.TrimEnd(Path.DirectorySeparatorChar),
+                        StringComparison.OrdinalIgnoreCase) || !Path.GetFileName(path).StartsWith(ReleaseFilePrefix, StringComparison.OrdinalIgnoreCase)) return;
+                    Directory.CreateDirectory(ApplicationStorage.DirectoryPath);
+                    if (!File.Exists(LauncherRecord) || !String.Equals(File.ReadAllText(LauncherRecord), path, StringComparison.OrdinalIgnoreCase))
+                        File.WriteAllText(LauncherRecord, path);
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        }
+
+        internal static void RequestFromTray()
+        {
+            try
+            {
+                using (var request = EventWaitHandle.OpenExisting(ManualRequestEvent)) request.Set();
+                return;
+            }
+            catch (WaitHandleCannotBeOpenedException) { }
+
+            string remembered = File.Exists(LauncherRecord) ? File.ReadAllText(LauncherRecord).Trim() : null;
+            if (!String.IsNullOrEmpty(remembered) && Path.IsPathRooted(remembered))
+            {
+                string directory = Path.GetDirectoryName(remembered);
+                if (Directory.Exists(directory))
+                {
+                    foreach (string path in Directory.EnumerateFiles(directory, ReleaseFilePrefix + "*.exe")
+                        .OrderByDescending(candidate => String.Equals(candidate, remembered, StringComparison.OrdinalIgnoreCase))
+                        .ThenByDescending(candidate => LauncherVersion(candidate)))
+                    {
+                        var version = LauncherVersion(path);
+                        if (version == null) continue;
+                        try { Verify(path, version); }
+                        catch (IOException) { continue; }
+                        catch (System.Security.Cryptography.CryptographicException) { continue; }
+                        Process.Start(new ProcessStartInfo(path, "--check-manager-updates") { UseShellExecute = true });
+                        return;
+                    }
+                }
+            }
+            throw new IOException("Открой основной «Менеджер автоматизации Барс» из его подписанного EXE и повтори проверку.");
+        }
+
+        private static Version LauncherVersion(string path)
+        {
+            string name = Path.GetFileNameWithoutExtension(path);
+            Version version;
+            return name.StartsWith(ReleaseFilePrefix, StringComparison.OrdinalIgnoreCase) &&
+                Version.TryParse(name.Substring(ReleaseFilePrefix.Length), out version) ?
+                new Version(version.Major, version.Minor, Math.Max(0, version.Build), Math.Max(0, version.Revision)) : null;
         }
 
         internal static async void Check(Form owner, bool manual)
@@ -119,6 +188,7 @@ namespace ServiceTool
                 string url = RepositoryUrl + "/releases/download/" + release.tag_name + "/" + name;
                 var asset = (release.assets ?? new Asset[0]).SingleOrDefault(item => item.name == name &&
                     item.browser_download_url == url && item.size > 0 && item.size <= 100 * 1024 * 1024);
+                if (asset != null) asset.Notes = release.body;
                 if (manual) await Offer(owner, version, asset);
                 else if (asset != null && notified != version)
                 {
@@ -155,33 +225,63 @@ namespace ServiceTool
 
         private static bool ShowToast(Form owner, Version version, Asset asset)
         {
-            if (VisibleOwnerArea(owner).Width < 180 || VisibleOwnerArea(owner).Height < 100) return false;
+            if (!HasRoomForToast(owner, VisibleOwnerArea(owner))) return false;
             if (toast != null) toast.Close();
             var colors = ThemePalette.Create(owner.BackColor.GetBrightness() < .5F);
-            var window = new UpdateToast(colors.Border) { BackColor = colors.Canvas, ForeColor = colors.Text,
+            var window = new UpdateToast(colors) { BackColor = colors.Canvas, ForeColor = colors.Text,
                 FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
                 AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi,
-                ClientSize = new Size(320, 96), Font = owner.Font };
+                ClientSize = new Size(426, 142), Font = owner.Font };
             toast = window;
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(10), ColumnCount = 2, RowCount = 2 };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            var label = new Label { Text = "Доступна версия " + version.ToString(3), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
-            layout.Controls.Add(label, 0, 0);
-            layout.SetColumnSpan(label, 2);
-            var download = new BrandButton { Text = "Скачать…", Palette = colors, Primary = true, Dock = DockStyle.Fill };
-            var later = new BrandButton { Text = "Позже", Palette = colors, Dock = DockStyle.Fill };
-            layout.Controls.Add(download, 0, 1);
-            layout.Controls.Add(later, 1, 1);
-            window.Controls.Add(layout);
+            var captionColor = ColorTranslator.FromHtml(colors.Dark ? "#ACE9D8" : "#892A3C");
+            var teal = ColorTranslator.FromHtml(colors.Dark ? "#60D7C2" : "#008C80");
+            var caption = new Label { BackColor = Color.Transparent, ForeColor = captionColor,
+                Text = "Доступно обновление", AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+            var title = new Label { BackColor = Color.Transparent, ForeColor = colors.Text, AutoEllipsis = true,
+                Text = "Менеджер автоматизации " + version.ToString(3), TextAlign = ContentAlignment.MiddleLeft };
+            var notes = new LinkLabel { BackColor = Color.Transparent, Text = "Что нового",
+                LinkColor = teal, ActiveLinkColor = captionColor, VisitedLinkColor = teal, TextAlign = ContentAlignment.MiddleCenter,
+                LinkBehavior = LinkBehavior.HoverUnderline };
+            var close = new Label { BackColor = Color.Transparent, Text = "×", AccessibleName = "Закрыть",
+                ForeColor = colors.Muted, TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand };
+            var download = new BrandButton { Text = "Скачать", Palette = colors, Primary = true };
+            var later = new BrandButton { Text = "Позже", Palette = colors, Primary = true };
+            var captionFont = new Font("Segoe UI", 9F, FontStyle.Bold);
+            var titleFont = new Font("Segoe UI Semibold", 10.5F, FontStyle.Regular);
+            var compactTitleFont = new Font("Segoe UI Semibold", 8.5F, FontStyle.Regular);
+            caption.Font = captionFont;
+            title.Font = titleFont;
+            window.Controls.AddRange(new Control[] { caption, title, notes, close, download, later });
+            window.Layout += delegate
+            {
+                float scale = window.DeviceDpi / 96F;
+                int width = window.ClientSize.Width, height = window.ClientSize.Height;
+                int column = UpdateToast.IconColumnWidth(width, scale);
+                int contentX = column + (int)Math.Round(16 * scale), right = width - (int)Math.Round(16 * scale);
+                int buttonHeight = Math.Min((int)Math.Round(36 * scale), Math.Max(24, height / 3));
+                int buttonY = height - (int)Math.Round(16 * scale) - buttonHeight;
+                int gap = ModuleNavigation.ScaleGap(scale);
+                int split = Math.Max(0, (right - contentX - gap) / 2);
+                caption.SetBounds(contentX, Math.Min((int)Math.Round(14 * scale), height / 10),
+                    Math.Max(0, right - contentX - (int)Math.Round(18 * scale)), (int)Math.Round(20 * scale));
+                int titleY = Math.Min((int)Math.Round(43 * scale), (int)Math.Round(height * .32));
+                int titleWidth = Math.Max(0, right - contentX);
+                title.Font = TextRenderer.MeasureText(title.Text, titleFont).Width <= titleWidth ? titleFont : compactTitleFont;
+                title.SetBounds(contentX, titleY, titleWidth, Math.Max(0, buttonY - titleY - 5));
+                download.SetBounds(contentX, buttonY, split, buttonHeight);
+                later.SetBounds(contentX + split + gap, buttonY, Math.Max(0, right - contentX - split - gap), buttonHeight);
+                notes.SetBounds(0, buttonY + buttonHeight - (int)Math.Round(18 * scale), column, (int)Math.Round(18 * scale));
+                close.SetBounds(width - (int)Math.Round(30 * scale), (int)Math.Round(8 * scale), (int)Math.Round(22 * scale), (int)Math.Round(22 * scale));
+            };
+            close.Click += delegate { window.Close(); };
+            notes.LinkClicked += delegate { if (owner.Visible && !owner.IsDisposed) ShowReleaseNotes(window, colors, version, asset.Notes); };
+            window.Disposed += delegate { captionFont.Dispose(); titleFont.Dispose(); compactTitleFont.Dispose(); };
             Size preferred = window.ClientSize;
             Action position = () =>
             {
                 if (owner.IsDisposed || owner.WindowState == FormWindowState.Minimized) return;
                 var area = VisibleOwnerArea(owner);
-                if (area.Width < 180 || area.Height < 100) { window.Close(); return; }
+                if (!HasRoomForToast(owner, area)) { window.Close(); return; }
                 window.Size = new Size(Math.Min(preferred.Width, area.Width - 24), Math.Min(preferred.Height, area.Height - 24));
                 window.Location = new Point(area.Right - window.Width - 12, area.Bottom - window.Height - 12);
             };
@@ -219,8 +319,15 @@ namespace ServiceTool
             window.Show(owner);
             preferred = window.ClientSize;
             position();
+            window.PerformLayout();
             if (!window.IsDisposed) timer.Start();
             return !window.IsDisposed;
+        }
+
+        private static bool HasRoomForToast(Form owner, Rectangle area)
+        {
+            float scale = owner.DeviceDpi / 96F;
+            return area.Width >= (int)Math.Ceiling(355 * scale) && area.Height >= (int)Math.Ceiling(150 * scale);
         }
 
         private static Rectangle VisibleOwnerArea(Form owner)
@@ -228,10 +335,45 @@ namespace ServiceTool
             return Rectangle.Intersect(owner.RectangleToScreen(owner.ClientRectangle), Screen.FromControl(owner).WorkingArea);
         }
 
-        private sealed class UpdateToast : Form
+        private static void ShowReleaseNotes(Form owner, ThemePalette colors, Version version, string notes)
         {
-            private readonly Color border;
-            internal UpdateToast(Color borderColor) { border = borderColor; }
+            using (var dialog = CreateReleaseNotes(owner.Font, colors, version, notes))
+                ScopedDialogs.Show(owner, dialog);
+        }
+
+        internal static void ShowInstalledReleaseNotes(Form owner, ThemePalette colors, Version version)
+        {
+            ShowReleaseNotes(owner, colors, version, ReleaseNotesWindow.InstalledNotes(version));
+        }
+
+        internal static Form CreateReleaseNotes(Font font, ThemePalette colors, Version version, string notes)
+        {
+            return new ReleaseNotesWindow(font, colors, version, notes);
+        }
+
+        private sealed class UpdateToast : BrandWindow
+        {
+            private readonly ThemePalette colors;
+
+            internal UpdateToast(ThemePalette palette)
+            {
+                colors = palette;
+                DoubleBuffered = true;
+                ResizeRedraw = true;
+            }
+
+            internal static int IconColumnWidth(int width, float scale)
+            {
+                return Math.Min((int)Math.Round(96 * scale), width / 4);
+            }
+
+            protected override void OnPaintBackground(PaintEventArgs e)
+            {
+                if (ClientSize.Width < 2 || ClientSize.Height < 2) { base.OnPaintBackground(e); return; }
+                var start = ColorTranslator.FromHtml(colors.Dark ? "#13423B" : "#F9E1E5");
+                using (var fill = new LinearGradientBrush(ClientRectangle, start, colors.Surface, 14F))
+                    e.Graphics.FillRectangle(fill, e.ClipRectangle);
+            }
             protected override bool ShowWithoutActivation { get { return true; } }
 
             private static GraphicsPath Outline(Rectangle rectangle)
@@ -262,7 +404,31 @@ namespace ServiceTool
                 var bounds = Rectangle.Inflate(ClientRectangle, -1, -1);
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 using (var path = Outline(bounds))
-                using (var pen = new Pen(border)) e.Graphics.DrawPath(pen, path);
+                using (var pen = new Pen(colors.Border)) e.Graphics.DrawPath(pen, path);
+                float scale = DeviceDpi / 96F;
+                int column = IconColumnWidth(Width, scale);
+                using (var pen = new Pen(colors.Border))
+                    e.Graphics.DrawLine(pen, column, 15 * scale, column, Height - 16 * scale);
+
+                float iconScale = Math.Min(scale, Math.Min(column, Height) / 66F);
+                if (iconScale <= 0) return;
+                var state = e.Graphics.Save();
+                e.Graphics.TranslateTransform(column / 2F, Height / 2F);
+                e.Graphics.ScaleTransform(iconScale, iconScale);
+                var ink = ColorTranslator.FromHtml(colors.Dark ? "#60D7C2" : "#008C80");
+                using (var pen = new Pen(ink, 3.2F) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                using (var tray = new GraphicsPath())
+                {
+                    e.Graphics.DrawLine(pen, 0, -17, 0, 5);
+                    e.Graphics.DrawLines(pen, new[] { new Point(-8, -3), new Point(0, 5), new Point(8, -3) });
+                    tray.AddLine(-17, 6, -17, 12);
+                    tray.AddBezier(-17, 12, -17, 15, -16, 16, -13, 16);
+                    tray.AddLine(-13, 16, 13, 16);
+                    tray.AddBezier(13, 16, 16, 16, 17, 15, 17, 12);
+                    tray.AddLine(17, 12, 17, 6);
+                    e.Graphics.DrawPath(pen, tray);
+                }
+                e.Graphics.Restore(state);
             }
         }
 
@@ -294,7 +460,7 @@ namespace ServiceTool
                 Directory.CreateDirectory(directory);
                 string payload = Path.Combine(directory, "update.exe");
                 using (var tokenSource = new System.Threading.CancellationTokenSource())
-                using (var progress = new UpdateProgressWindow { Text = title, ClientSize = new Size(510, 182),
+                using (var progress = new UpdateProgressWindow { Text = title, ClientSize = new Size(510, 193),
                     StartPosition = FormStartPosition.Manual, FormBorderStyle = FormBorderStyle.FixedDialog,
                     MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false,
                     AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi })
@@ -314,6 +480,7 @@ namespace ServiceTool
                     {
                     bar.Report(new TransferProgress {Stage="Соединяемся…",File=asset.name,Total=asset.size});
                     var stop = new BrandButton { Text = "Отменить", Palette = colors };
+                    bar.PauseLowerButton = stop;
                     stop.Click += delegate { tokenSource.Cancel(); };
                     var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
                     footer.Controls.Add(stop);
@@ -408,13 +575,16 @@ namespace ServiceTool
             return info[5].ToInt32();
         }
 
+        internal static void VerifyMonitorPayload() { Verify(Application.ExecutablePath, Current); }
+
         private static void Verify(string path, Version expected)
         {
             using (var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(path)))
             {
                 if (!String.Equals(cert.Thumbprint, Certificate, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Файл подписан другим сертификатом.");
-                SoftwareTrust.Signature(path, cert.GetNameInfo(X509NameType.SimpleName, false));
+                using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    SoftwareTrust.PinnedSignature(path, input, "1190BD71F46B6E895830C1F55F6385D839A71A146AAA8AFEC4BD0E7AAD21E35B");
             }
             var metadata = FileVersionInfo.GetVersionInfo(path);
             if (metadata.ProductName != "Менеджер автоматизации Барс" || new Version(metadata.FileMajorPart,

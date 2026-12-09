@@ -37,7 +37,7 @@ namespace ServiceTool
                 .AppendLine("Действие: " + ActionName(operation))
                 .AppendLine("Папка библиотек: " + libraryRoot)
                 .AppendLine("Выбранные компоненты:");
-            foreach (string component in components) content.AppendLine("  • " + component);
+            foreach (string component in components) content.AppendLine("  " + component);
             content.AppendLine(); Save();
         }
         internal void Append(string message)

@@ -33,22 +33,21 @@ namespace ServiceTool
       var lane=Children(form).OfType<LibraryGridScrollBar>().Single();
       int total=grid.ColumnHeadersHeight;foreach(DataGridViewRow row in grid.Rows)total+=row.Height;
       if(total<=grid.ClientSize.Height)Check(!lane.Visible&&grid.Right==grid.Parent.ClientSize.Width,"No empty right scrollbar lane");
-      var source=Children(form).OfType<Button>().Single(b=>b.Text=="Выбрать папку...");
+      var source=Children(form).OfType<Button>().Single(b=>b.Text=="Выбрать папку");
       int gap=grid.PointToScreen(Point.Empty).Y-source.PointToScreen(new Point(0,source.Height)).Y;
       Check(gap>=10,"Folder group separated from table: "+gap);
       if(dark)using(var bmp=new Bitmap(form.Width,form.Height)){form.DrawToBitmap(bmp,new Rectangle(Point.Empty,form.Size));bmp.Save(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"programs-initial.png"));}
      }
     }
     using(var context=new ManagerApplicationContext(()=>new ManagerHub())) {
-     var hub=(ManagerHub)context.CurrentWindow; hub.WindowState=FormWindowState.Maximized;Pump();
+     var hub=(ManagerHub)context.CurrentWindow; var hubBounds=hub.Bounds;
      hub.OpenModule(()=>new SoftwareManagerForm(true));Pump();var software=(SoftwareManagerForm)context.CurrentWindow;
-     software.WindowState=FormWindowState.Maximized;Pump();
      var grid=Children(software).OfType<ServiceGrid>().Single();grid.Rows[0].Cells[0].Value=false;grid.CurrentCell=grid.Rows[2].Cells[1];
      var journal=(JournalTextBox)typeof(SoftwareManagerForm).GetField("journal",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(software);journal.AppendText("SESSION-MARKER");
-     Back(software);Check(((Form)context.CurrentWindow).WindowState==FormWindowState.Maximized,"Launcher maximized session retained");
+     Back(software);Check(hub.WindowState==FormWindowState.Normal && hub.Bounds==hubBounds,"Launcher normal geometry retained");
      ((ManagerHub)context.CurrentWindow).OpenModule(()=>new SoftwareManagerForm(true));Pump();
      Check(Object.ReferenceEquals(context.CurrentWindow,software),"Module identity retained");
-     Check(software.WindowState==FormWindowState.Maximized,"Module maximized session retained");
+     Check(software.WindowState==FormWindowState.Normal,"Module remains in normal state");
      Check(grid.CurrentCell.RowIndex==2&&journal.Text.Contains("SESSION-MARKER"),"Selection and journal retained");
      software.WindowState=FormWindowState.Normal;Pump();Size size=software.Size;Point location=software.Location;
      Back(software);((ManagerHub)context.CurrentWindow).OpenModule(()=>new ToolsDeploymentForm(true));Pump();Back(context.CurrentWindow);

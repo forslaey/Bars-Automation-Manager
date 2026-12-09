@@ -126,8 +126,8 @@ namespace ServiceTool
                                 "The service catalog contains only its verified installer profiles");
                             Check(FindButton(installerWindow, "Настроить удалённый доступ") == null &&
                                 !FindControl<BrandCheckBox>(installerWindow).Visible, "Remote access options are hidden");
-                            Check(FindButton(installerWindow, "Показать журнал").Visible &&
-                                FindButton(installerWindow, "Выбрать папку...").Visible, "Normal installer and journal controls are present");
+                            Check(FindButton(installerWindow, "Журнал").Visible &&
+                                FindButton(installerWindow, "Выбрать папку").Visible, "Normal installer and journal controls are present");
                             var network = FindButton(installerWindow, "Проверить в сети");
                             Check(network.Visible && FindButton(installerWindow, "В меню").Visible &&
                                 FindButton(installerWindow, "Приложения по умолчанию")==null, "Service installer has network check and menu without Default Apps");
@@ -193,33 +193,35 @@ namespace ServiceTool
                     window.Show(owner);
                     Rectangle area = Screen.FromControl(owner).WorkingArea;
                     Check(window.Bounds == WindowPlacement.CenterBounds(window.Bounds, area), "Initial window centers on the owner's working area");
-                    var panel = (TableLayoutPanel)window.Controls[0];
+                    var panel = ContentLayout(window);
                     var entry = window.Controls.Find("ServiceToolsPassword", true).OfType<BrandTextBox>().Single();
                     Check(entry.BackColor == ThemePalette.Create(dark).SurfaceAlt, "Password background uses the theme");
                     Check(panel.GetControlFromPosition(0, 1).Top - panel.GetControlFromPosition(0, 0).Bottom >= 8,
                         "Password frame has space under caption");
-                    var heading = panel.GetControlFromPosition(0, 0) as TableLayoutPanel;
-                    var diamond = (PictureBox)heading.Controls["CashDeskDiamond"];
-                    Check(diamond != null && !diamond.Visible, "Shared password dialog does not display the CashDesk icon");
+                    var frame = window.Controls.OfType<Card>().Single();
+                    Check(frame.BorderColor == ThemePalette.Create(dark).SeaWave && frame.BorderWidth == 2F,
+                        "The sign-in and CashDesk views share a continuous turquoise frame");
                     int originalWidth = window.ClientSize.Width;
                     SavePreview(window, dark, "password");
                     Unlock(window);
                     CheckServiceButtonColors(window, dark);
                     Check(window.ClientSize.Width == originalWidth, "CashDesk uses the same width as the password dialog");
-                    Check(!heading.Controls.OfType<Label>().Any(label => label.Visible), "CashDesk heading has no program-selection label");
-                    Check(diamond.Visible && diamond.Image != null && diamond.Right == heading.ClientSize.Width &&
-                        diamond.Left >= heading.GetControlFromPosition(0, 0).Right, "Diamond is aligned to the top right of the caption");
+                    var intro = (TableLayoutPanel)panel.GetControlFromPosition(0, 0);
+                    Check(intro.GetControlFromPosition(0, 0).Text == "Установка установочной установки..." &&
+                        intro.GetControlFromPosition(0, 1).Text == "Лучше бы тебе уйти ОТ СУУУУУДА!!!",
+                        "The CashDesk view shows a short title and instruction above the action");
                     var launchButton = (BrandButton)FindButton(window, "НИ НААААДА");
                     var closeButton = (BrandButton)FindButton(window, "Закрыть");
                     Check(launchButton.Right == closeButton.Parent.Right && closeButton.Right == closeButton.Parent.ClientSize.Width,
                         "Main action and footer share one right edge");
-                    int gapAbove = launchButton.Top - heading.Bottom;
-                    int gapBelow = closeButton.Parent.Top - launchButton.Bottom;
-                    int expectedGap = (int)Math.Round(ServiceToolsWindow.ProgramGap * window.DeviceDpi / 96F);
-                    Check(Math.Abs(gapAbove - expectedGap) <= 1 && Math.Abs(gapBelow - expectedGap) <= 1,
-                        "The icon and footer both use the same larger DPI-scaled gap");
+                    Check(launchButton.Top > intro.Bottom && closeButton.Parent.Top > launchButton.Bottom,
+                        "The button occupies the input row and stays clear of the footer");
+                    int upperGap = closeButton.Parent.Top - launchButton.Bottom;
+                    int lowerGap = frame.Padding.Bottom + panel.Padding.Bottom;
+                    Check(Math.Abs(upperGap + (int)Math.Round(2F * window.DeviceDpi / 96F) - lowerGap) <= 1,
+                        "The area above Close matches the lower frame inset after accounting for the button strokes");
                     using (var graphics = launchButton.CreateGraphics())
-                        Check(launchButton.MeasureCaptionHeight(graphics) <= launchButton.Height, "Red caption fits in the action button");
+                        Check(launchButton.MeasureCaptionHeight(graphics) <= launchButton.Height, "CashDesk caption fits in the action button");
                     Check(window.Bounds == WindowPlacement.CenterBounds(window.Bounds, area), "Unlock retains centered window bounds");
                     Check(panel.GetControlFromPosition(0, 1).Top - panel.GetControlFromPosition(0, 0).Bottom >= 8,
                         "Program button has space under caption");
@@ -236,7 +238,7 @@ namespace ServiceTool
                         Check(program.Focused && !close.Focused, "Starting the launcher does not move focus to Close");
                     }
                     finally { release.Set(); }
-                    WaitFor(() => panel.GetControlFromPosition(0, 2).Text == "ЗРРЯЯЯЯ...");
+                    WaitFor(() => panel.GetControlFromPosition(0, 2).Text == "ЗРРЯЯЯЯ…");
                     Check(!close.Focused, "Completing the launch does not focus Close");
                     Check(owner.Enabled && window.Visible, "Launching keeps both windows usable");
                     Check(window.ClientRectangle.Contains(window.Controls[0].Bounds), "Panel stays in window");
@@ -295,7 +297,7 @@ namespace ServiceTool
                 CheckServiceButtonColors(window, dark);
                 FindButton(window, "НИ НААААДА").PerformClick();
                 WaitFor(() => FindButton(window, "Скачать") != null && FindButton(window, "Скачать").Visible);
-                var panel = (TableLayoutPanel)window.Controls[0];
+                var panel = ContentLayout(window);
                 var message = (Label)panel.GetControlFromPosition(0, 2);
                 Check(message.Text == ServiceToolsWindow.MissingFileMessage && !message.AutoEllipsis, "Exact complete recovery message without ellipsis");
                 Size textSize = TextRenderer.MeasureText(message.Text, message.Font, new Size(message.ClientSize.Width, Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
@@ -337,7 +339,7 @@ namespace ServiceTool
                 FindButton(window, "НИ НААААДА").PerformClick();
                 WaitFor(() => FindButton(window, "Скачать") != null && FindButton(window, "Скачать").Visible);
                 var download = FindButton(window, "Скачать"); download.PerformClick();
-                var panel = (TableLayoutPanel)window.Controls[0]; var message = (Label)panel.GetControlFromPosition(0, 2);
+                var panel = ContentLayout(window); var message = (Label)panel.GetControlFromPosition(0, 2);
                 WaitFor(() => message.Text.StartsWith("Не удалось скачать файл с Яндекс Диска:"));
                 Check(download.Visible && download.Enabled && FindButton(window, "НИ НААААДА").Enabled, "Failed recovery can be retried");
                 Size textSize = TextRenderer.MeasureText(message.Text, message.Font, new Size(message.ClientSize.Width, Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
@@ -362,6 +364,11 @@ namespace ServiceTool
             Check(!message.AutoEllipsis && measured.Height <= message.ClientSize.Height, "Complete message remains readable after resize: required=" + measured + ", actual=" + message.ClientSize);
         }
 
+        private static TableLayoutPanel ContentLayout(ServiceToolsWindow window)
+        {
+            return window.Controls.OfType<Card>().Single().Controls.OfType<TableLayoutPanel>().Single();
+        }
+
         private static bool Near(Color actual, Color expected)
         {
             return Math.Abs(actual.R - expected.R) <= 18 && Math.Abs(actual.G - expected.G) <= 18 && Math.Abs(actual.B - expected.B) <= 18;
@@ -371,17 +378,15 @@ namespace ServiceTool
         {
             var program = (BrandButton)FindButton(window, "НИ НААААДА");
             var close = (BrandButton)FindButton(window, "Закрыть");
-            Color teal = Color.FromArgb(0x43, 0xD6, 0xDE), deepTeal = Color.FromArgb(0x04, 0x74, 0x85);
-            Color red = Color.FromArgb(0xCE, 0x1D, 0x23);
-            Check(program.FillOverride == teal && program.GradientEndOverride == deepTeal &&
-                !program.LeadingAccentColor.HasValue && program.TextOverride == red,
-                "Winac button uses highlights and shadows sampled from the icon");
-            var palette = ThemePalette.Create(dark);
-            Color closeFill = dark ? palette.Surface : palette.Accent;
+            var palette = ThemePalette.Create(true);
+            Check(program.FillOverride == palette.SurfaceAlt && program.BorderOverride == palette.SeaWave &&
+                !program.GradientEndOverride.HasValue && program.TextOverride == palette.Text,
+                "The CashDesk action keeps its dark input style in both themes");
+            var closeFill = Color.FromArgb(198, 51, 11);
             var download = (BrandButton)FindButton(window, "Скачать");
             foreach (var footer in new[] { close, download }.Where(b => b != null))
                 Check(!footer.FillOverride.HasValue && !footer.TextOverride.HasValue && !footer.BorderOverride.HasValue,
-                    "Footer uses the standard palette without color overrides");
+                    "The footer takes its colors from the shared button roles");
             Check(!close.Primary && (download == null || download.Primary) && close.HideFocusOutline && program.HideFocusOutline,
                 "Footer uses standard secondary and primary button styles");
             foreach (var button in new[] { program, close })
@@ -389,24 +394,8 @@ namespace ServiceTool
             {
                 button.DrawToBitmap(bitmap, new Rectangle(Point.Empty, button.Size));
                 Color sample = bitmap.GetPixel(Math.Max(2, button.Width - 18), button.Height / 2);
-                if (button == close) Check(Near(sample, closeFill), "Rendered Close fill matches its theme");
-                else
-                {
-                    int x = Math.Max(2, button.Width - 18);
-                    Check(Near(bitmap.GetPixel(x, 3), teal) && Near(bitmap.GetPixel(x, bitmap.Height - 4), deepTeal),
-                        "Visible gradient uses the bright and dark turquoise samples");
-                }
-                if (button == program)
-                {
-                    bool redCaption = false;
-                    for (int x = bitmap.Width / 4; x < bitmap.Width * 3 / 4; x++)
-                    for (int y = 2; y < bitmap.Height - 2; y++)
-                    {
-                        Color pixel = bitmap.GetPixel(x, y);
-                        if (Near(pixel, red)) redCaption = true;
-                    }
-                    Check(redCaption, "The centered button text is painted red");
-                }
+                Check(Near(sample, button == close ? closeFill : palette.SurfaceAlt),
+                    "The rendered fill matches the corresponding themed surface");
             }
         }
 

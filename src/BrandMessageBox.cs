@@ -8,14 +8,15 @@ namespace ServiceTool
     internal static class BrandMessageBox
     {
         internal static DialogResult ConfirmStop(Control owner,string text)
-        {using(var dialog=new BrandMessageDialog(text,"Скачать комплект",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2,ThemePalette.Create(owner.BackColor.GetBrightness()<.5F),true))return ScopedDialogs.Show(owner.FindForm(), dialog);}
+        {NotificationSounds.Request(NotificationSound.Attention);using(var dialog=new BrandMessageDialog(text,"Скачать комплект",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2,OwnerPalette(owner),true))return ScopedDialogs.Show(owner.FindForm(), dialog);}
         internal static DialogResult Show(string text,string caption="Менеджер автоматизации Барс",MessageBoxButtons buttons=MessageBoxButtons.OK,MessageBoxIcon icon=MessageBoxIcon.None,MessageBoxDefaultButton defaultButton=MessageBoxDefaultButton.Button1)
         {return Show(Form.ActiveForm,text,caption,buttons,icon,defaultButton);}
         internal static DialogResult Show(IWin32Window owner,string text,string caption="Менеджер автоматизации Барс",MessageBoxButtons buttons=MessageBoxButtons.OK,MessageBoxIcon icon=MessageBoxIcon.None,MessageBoxDefaultButton defaultButton=MessageBoxDefaultButton.Button1)
         {
+            if (icon == MessageBoxIcon.Error) NotificationSounds.Request(NotificationSound.Error);
+            else if (icon == MessageBoxIcon.Warning || icon == MessageBoxIcon.Question) NotificationSounds.Request(NotificationSound.Attention);
             var control=owner as Control;
-            bool dark=control==null?ThemePreference.LoadDark():control.BackColor.GetBrightness()<0.5F;
-            using(var dialog=new BrandMessageDialog(text,caption,buttons,icon,defaultButton,ThemePalette.Create(dark)))
+            using(var dialog=new BrandMessageDialog(text,caption,buttons,icon,defaultButton,OwnerPalette(control)))
             {
                 if (owner == null)
                 {
@@ -24,6 +25,11 @@ namespace ServiceTool
                 }
                 return control == null ? dialog.ShowDialog(owner) : ScopedDialogs.Show(control.FindForm(), dialog);
             }
+        }
+
+        private static ThemePalette OwnerPalette(Control owner)
+        {
+            return ThemePalette.Create(owner == null ? ThemePreference.LoadDark() : owner.BackColor.GetBrightness() < .5F);
         }
     }
     internal sealed class BrandMessageDialog : BrandWindow
@@ -35,8 +41,13 @@ namespace ServiceTool
         }
         private static bool RenameButton(Control control,DialogResult result,string text)
         {
-            var button=control as Button;
-            if(button!=null&&button.DialogResult==result){button.Text=text;return true;}
+            var button = control as BrandButton;
+            if (button != null && button.DialogResult == result)
+            {
+                button.Text = text;
+                button.Destructive = result == DialogResult.No && text == "Нет";
+                return true;
+            }
             foreach(Control child in control.Controls)
                 if(RenameButton(child,result,text))return true;
             return false;

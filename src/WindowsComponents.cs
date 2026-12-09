@@ -161,11 +161,13 @@ namespace ServiceTool
             return action == "features-query" || action == "software-query" ||
                 action == "initial-settings" && data != null && data.StartsWith("query:", StringComparison.Ordinal);
         }
-        internal static bool Known(string action) { return action == "initial-settings" || action == "wallpaper-apply" || action == "features-query" || action == "features-enable" || action == "features-disable" || action == "tools-deploy" || action == "tools-deploy-selected" || action == "tools-remove" || action == "system-restart" || action == "software-install" || action == "software-query" || action == "software-remove" || action == "software-access"; }
+        internal static bool Known(string action) { return action == TenantHostsSettings.Action || action == SqlBackupSchedule.Action || action == "initial-settings" || action == "wallpaper-apply" || action == "features-query" || action == "features-enable" || action == "features-disable" || action == "tools-deploy" || action == "tools-deploy-selected" || action == "tools-remove" || action == "system-restart" || action == "software-install" || action == "software-query" || action == "software-remove" || action == "software-access" || action == "anydesk-reset-profile"; }
         internal static LibraryInstallResult Execute(string action, string data, string path, Action<string> progress)
         {
             if (!Known(action)) throw new InvalidDataException("Неизвестное действие менеджера");
             LibraryCancellation.Check();
+            if (action == TenantHostsSettings.Action) return TenantHostsSettings.Run(data, path, progress);
+            if (action == SqlBackupSchedule.Action) return SqlBackupSchedule.RegisterElevated(data, path);
             if (IsReadOnly(action, data))
             {
                 if (action == "initial-settings") return InitialSystemSettings.Run(data, progress);
@@ -180,8 +182,9 @@ namespace ServiceTool
                 {
                     if (action == "initial-settings") return InitialSystemSettings.Run(data,progress);
                     if (action == "wallpaper-apply") return WallpaperProfiles.ApplyPreparedImage(path, data);
-                    if (action == "software-remove") return SoftwareMaintenance.Remove(data,progress);
+                    if (action == "software-remove") return SoftwareMaintenance.Remove(data,progress,path);
                     if (action == "software-access") return SoftwareMaintenance.ConfigureAccess(data,progress);
+                    if (action == "anydesk-reset-profile" && path == "") return AnyDeskProfileReset.Run(data, progress);
                     if (action == "software-install") return SoftwareInstaller.Install(data,path,progress);
                     if (action == "features-enable") return WindowsComponents.Run(WindowsComponents.EnableScript(data, path), progress);
                     if (action == "features-disable") return WindowsComponents.Run(WindowsComponents.DisableScript(data), progress);

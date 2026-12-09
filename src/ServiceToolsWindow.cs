@@ -210,16 +210,13 @@ namespace ServiceTool
     internal sealed class ServiceToolsWindow : BrandWindow
     {
         private const int ControlGap = 10;
-        internal const int ProgramGap = 20;
         private readonly BrandTextBox password;
-        private readonly Font programFont;
-        private readonly Image programIcon;
-        private readonly PictureBox diamond;
         internal const string MissingFileMessage = "Секретный файл не найден или повреждён";
         private readonly BrandButton signIn, close, download;
         private BrandButton program;
         private readonly Label caption, status;
         private readonly TableLayoutPanel layout;
+        private readonly Card frame;
         private readonly ThemePalette colors;
         private readonly Func<string, bool> verifyPassword;
         private readonly Func<string, bool> verifyInstallerPassword;
@@ -246,10 +243,10 @@ namespace ServiceTool
             this.downloadProgram = downloadProgram;
             Text = "Служебные программы";
             Font = new Font("Segoe UI", 10F);
-            programFont = new Font(Font.FontFamily, 14F, FontStyle.Bold);
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(480, 212);
+            ClientSize = new Size(552, 212);
+            Padding = new Padding(8);
             BackColor = colors.Canvas;
             ForeColor = colors.Text;
             Icon = BrandAssets.LoadIcon();
@@ -258,23 +255,15 @@ namespace ServiceTool
             StartPosition = FormStartPosition.Manual;
             NativeWindowTheme.Bind(this, () => colors.Dark);
 
-            layout = new BufferedLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20, 16, 20, 16), ColumnCount = 1, RowCount = 5, AutoScroll = true };
+            frame = Card.CreateDialogFrame(colors);
+            layout = new BufferedLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(8, 6, 8, 8), ColumnCount = 1, RowCount = 5, AutoScroll = true };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
-            caption = new FlushLabel { Text = "Введи пароль", Dock = DockStyle.Fill, Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft };
-            programIcon = BrandAssets.LoadLogoResource("BARS.WinacDiamond.png");
-            var heading = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-            heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 42));
-            heading.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            heading.Controls.Add(caption, 0, 0);
-            diamond = new PictureBox { Name = "CashDeskDiamond", Image = programIcon, Dock = DockStyle.Fill,
-                SizeMode = PictureBoxSizeMode.Zoom, Margin = Padding.Empty, Visible = false };
-            heading.Controls.Add(diamond, 1, 0);
+            caption = new InputCaptionLabel { Text = "Введи пароль:", Dock = DockStyle.Fill, Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft };
             password = new BrandTextBox { Name = "ServiceToolsPassword", Palette = colors, BackColor = colors.SurfaceAlt,
                 ForeColor = colors.Text, UseSystemPasswordChar = true, AccessibleName = "Пароль", MaxLength = 256 };
             var input = new PathFieldFrame(password) { Dock = DockStyle.Fill, Margin = new Padding(0, ControlGap, 0, 0) };
@@ -283,7 +272,7 @@ namespace ServiceTool
             status.TextChanged += delegate { FitContent(); };
             buttons = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty, TabIndex = 2 };
             buttons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            buttons.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 10));
+            buttons.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
             buttons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             signIn = Button("Войти", true);
             close = Button("Отмена", false);
@@ -291,19 +280,20 @@ namespace ServiceTool
             download.Visible = false;
             download.Click += delegate { DownloadFile(); };
             progress = new DownloadProgressView { Dock = DockStyle.Fill, Palette = colors, InlineDetails = true, AutoFitParentRow = false,
-                Margin = new Padding(0, 0, 0, 8), Visible = false };
+                Margin = Padding.Empty, PauseLowerButton = close, Visible = false };
             signIn.Enabled = false;
             password.TextChanged += delegate { signIn.Enabled = !checking && password.TextLength != 0; };
             signIn.Click += delegate { SignIn(); };
             close.Click += delegate { Close(); };
             buttons.Controls.Add(signIn, 0, 0);
             buttons.Controls.Add(close, 2, 0);
-            layout.Controls.Add(heading, 0, 0);
+            layout.Controls.Add(caption, 0, 0);
             layout.Controls.Add(input, 0, 1);
             layout.Controls.Add(status, 0, 2);
             layout.Controls.Add(progress, 0, 3);
             layout.Controls.Add(buttons, 0, 4);
-            Controls.Add(layout);
+            frame.Controls.Add(layout);
+            Controls.Add(frame);
             AcceptButton = signIn;
             CancelButton = close;
             Shown += delegate { password.Focus(); };
@@ -356,23 +346,26 @@ namespace ServiceTool
         {
             checking = false;
             unlocked = true;
-            caption.Visible = false;
-            diamond.Visible = true;
             status.Text = String.Empty;
+            caption.Dispose();
+            var intro = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
+            intro.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            intro.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+            intro.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+            intro.Controls.Add(CashDeskLabel("Установка установочной установки...", colors.SeaWave), 0, 0);
+            intro.Controls.Add(CashDeskLabel("Лучше бы тебе уйти ОТ СУУУУУДА!!!", colors.Text), 0, 1);
+            layout.Controls.Add(intro, 0, 0);
+
             var input = layout.GetControlFromPosition(0, 1);
             Padding margin = input.Margin;
-            int gap = (int)Math.Round(ProgramGap * DeviceDpi / 96F);
-            layout.RowStyles[1].Height += gap - margin.Top;
-            margin.Top = gap;
             input.Dispose();
+            layout.RowStyles[0].Height = ScaleDialogSize(61);
+            layout.RowStyles[1].Height = ScaleDialogSize(43);
             var launch = Button("НИ НААААДА", false);
-            launch.Font = programFont;
-            // Samples from the bright and dark faces of winac-diamond-teal-red.png.
-            launch.FillOverride = Color.FromArgb(0x43, 0xD6, 0xDE);
-            launch.GradientEndOverride = Color.FromArgb(0x04, 0x74, 0x85);
-            launch.KeepCustomColorsWhenDisabled = true;
-            launch.TextOverride = Color.FromArgb(0xCE, 0x1D, 0x23);
-            launch.BorderOverride = launch.FillOverride;
+            var actionColors = ThemePalette.Create(true);
+            launch.FillOverride = actionColors.SurfaceAlt;
+            launch.BorderOverride = actionColors.SeaWave;
+            launch.TextOverride = actionColors.Text;
             program = launch;
             launch.Margin = margin;
             launch.TabIndex = 0;
@@ -384,6 +377,18 @@ namespace ServiceTool
             buttons.Controls.Add(download, 0, 0);
             ActiveControl = null;
             FitContent();
+        }
+
+        private int ScaleDialogSize(int size)
+        {
+            return (int)Math.Round(size * DeviceDpi / 96F);
+        }
+
+        private static Label CashDeskLabel(string text, Color color)
+        {
+            return new FlushLabel { Text = text, ForeColor = color, Dock = DockStyle.Fill,
+                Margin = Padding.Empty, InkLeft = graphics => 0, TextAlign = ContentAlignment.MiddleLeft,
+                UseMnemonic = false, WrapLines = true };
         }
 
         private void FinishCheck(string message)
@@ -416,7 +421,7 @@ namespace ServiceTool
                 {
                     launching = false;
                     status.ForeColor = error == null ? colors.Good : colors.Danger;
-                    status.Text = error ?? "ЗРРЯЯЯЯ...";
+                    status.Text = error ?? "ЗРРЯЯЯЯ…";
                     download.Visible = recoverable && downloadProgram != null;
                     FitContent();
                 });
@@ -431,20 +436,22 @@ namespace ServiceTool
             {
                 float scale = DeviceDpi / 96F;
                 Rectangle area = Screen.FromControl(Owner ?? this).WorkingArea;
-                Size frame = Size - ClientSize;
-                int desiredWidth = ContentWidthFor(area.Width, frame.Width, scale);
-                int availableHeight = Math.Max(1, area.Height - frame.Height - (int)Math.Round(16 * scale));
-                int contentWidth = Math.Max(1, desiredWidth - layout.Padding.Horizontal - status.Margin.Horizontal);
+                Size chrome = Size - ClientSize;
+                int outerWidth = Padding.Horizontal + frame.Padding.Horizontal;
+                int outerHeight = Padding.Vertical + frame.Padding.Vertical;
+                int desiredWidth = ContentWidthFor(area.Width, chrome.Width, scale);
+                int availableHeight = Math.Max(1, area.Height - chrome.Height - (int)Math.Round(16 * scale));
+                int contentWidth = Math.Max(1, desiredWidth - outerWidth - layout.Padding.Horizontal - status.Margin.Horizontal);
                 int statusHeight = MeasureStatusHeight(contentWidth, scale);
-                layout.RowStyles[3].Height = progress.Visible ? (float)Math.Round(74 * scale) : 0;
+                layout.RowStyles[3].Height = progress.Visible ? (float)Math.Round(88 * scale) : 0;
                 int fixedHeight = layout.Padding.Vertical + (int)Math.Ceiling(layout.RowStyles[0].Height + layout.RowStyles[1].Height +
                     layout.RowStyles[3].Height + layout.RowStyles[4].Height);
-                if (fixedHeight + statusHeight > availableHeight)
+                if (outerHeight + fixedHeight + statusHeight > availableHeight)
                     statusHeight = MeasureStatusHeight(Math.Max(1, contentWidth - SystemInformation.VerticalScrollBarWidth), scale);
                 layout.RowStyles[2].Height = statusHeight;
                 int desiredHeight = fixedHeight + statusHeight;
                 layout.AutoScrollMinSize = desiredHeight > availableHeight ? new Size(0, desiredHeight) : Size.Empty;
-                ClientSize = new Size(desiredWidth, Math.Min(desiredHeight, availableHeight));
+                ClientSize = new Size(desiredWidth, Math.Min(outerHeight + desiredHeight, availableHeight));
                 if (IsHandleCreated) WindowPlacement.Center(this, area);
             }
             finally { fitting = false; }
@@ -452,14 +459,15 @@ namespace ServiceTool
 
         internal static int ContentWidthFor(int workingWidth, int frameWidth, float scale)
         {
-            return Math.Max(1, Math.Min((int)Math.Round(480 * scale),
+            return Math.Max(1, Math.Min((int)Math.Round(552 * scale),
                 workingWidth - frameWidth - (int)Math.Round(32 * scale)));
         }
 
         private int MeasureStatusHeight(int contentWidth, float scale)
         {
-            int gap = (int)Math.Round((unlocked ? ProgramGap : ControlGap) * scale);
-            if (unlocked && String.IsNullOrEmpty(status.Text)) return gap;
+            int gap = (int)Math.Round(ControlGap * scale);
+            if (unlocked && String.IsNullOrEmpty(status.Text))
+                return Math.Max(0, frame.Padding.Bottom + layout.Padding.Bottom - ScaleDialogSize(2));
             int textHeight = TextRenderer.MeasureText(status.Text ?? "", status.Font,
                 new Size(contentWidth, Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
             int height = textHeight + Math.Max(2 * gap, status.Margin.Vertical);
@@ -498,16 +506,6 @@ namespace ServiceTool
         {
             if (downloadCancel != null) { try { downloadCancel.Cancel(); } catch (ObjectDisposedException) { } }
             base.OnFormClosing(e);
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            base.Dispose(disposing);
-            if (disposing)
-            {
-                programFont.Dispose();
-                if (programIcon != null) programIcon.Dispose();
-            }
         }
 
         private void PostResult(Action action)

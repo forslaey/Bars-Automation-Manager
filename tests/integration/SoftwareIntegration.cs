@@ -22,7 +22,7 @@ class SoftwareIntegration
  static object Invoke(object obj,string name,params object[] args){return obj.GetType().GetMethods(Instance).Single(m=>m.Name==name&&m.GetParameters().Length==args.Length).Invoke(obj,args);}
  static string Value(object obj,string field){return Convert.ToString(obj.GetType().GetField(field,Instance).GetValue(obj));}
  static void Set(object obj,string field,object value){obj.GetType().GetField(field,Instance).SetValue(obj,value);}
- static void Log(string text){string line=DateTime.Now.ToString("O")+" "+text;if(!text.StartsWith("Операция выполняется.")&&!text.Contains(" · 00:"))Console.WriteLine(line);log.WriteLine(line);log.Flush();}
+ static void Log(string text){string line=DateTime.Now.ToString("O")+" "+text;if(!text.StartsWith("Операция выполняется.")&&!text.Contains("Прошло 00:"))Console.WriteLine(line);log.WriteLine(line);log.Flush();}
  static void Assert(bool ok,string message){if(!ok)throw new Exception(message);}
  static void Case(string name,Action action){var clock=Stopwatch.StartNew();Log("START "+name);try{action();results.Add(new{name=name,status="PASS",seconds=clock.Elapsed.TotalSeconds});Log("PASS "+name);}catch(Exception ex){while(ex.InnerException!=null)ex=ex.InnerException;failures++;results.Add(new{name=name,status="FAIL",seconds=clock.Elapsed.TotalSeconds,error=ex.Message});Log("FAIL "+name+": "+ex.Message);}}
  static object Check(string id){return Call("SoftwareDetection","Check",id,true,true);}

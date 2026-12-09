@@ -36,13 +36,18 @@ namespace ServiceTool
                 using(var input=File.OpenRead(path))
                 {
                     if(!IsZip(path)&&!File.Exists(WindowsTar()))return ReadState.MissingTool;
-                    entries=IsZip(path)?PackageZipExtraction.Validate(input,token,ZipEntryEncoding(path)):Entries(path,token);
+                    entries=IsZip(path)?ValidateOpenZip(input,path,token):Entries(path,token);
                     return entries.Length==0?ReadState.Damaged:ReadState.Ready;
                 }
             }
             catch(InvalidDataException){return ReadState.Damaged;}
             catch(IOException){return ReadState.Unavailable;}
             catch(UnauthorizedAccessException){return ReadState.Unavailable;}
+        }
+
+        internal static string[] ValidateOpenZip(Stream input,string path,CancellationToken token)
+        {
+            return PackageZipExtraction.Validate(input,token,ZipEntryEncoding(path));
         }
 
         internal static string ReadStatus(ReadState state)
@@ -71,9 +76,82 @@ namespace ServiceTool
 
         internal static string[] NormalizeEntries(string path,string[] entries)
         {
-            string prefix=Path.GetFileNameWithoutExtension(path)+"/";
-            return HasWrapper(entries,prefix)
+            string prefix=WrapperPrefix(path,entries);
+            return prefix!=null
                 ?entries.Select(entry=>entry.Substring(prefix.Length)).Where(entry=>entry.Length>0).ToArray():entries;
+        }
+
+        internal static string WrapperPrefix(string path,string[] entries)
+        {
+            string prefix=Path.GetFileNameWithoutExtension(path)+"/";
+            return HasWrapper(entries,prefix)?prefix:null;
+        }
+
+        internal static void CopyIconResource(string archive, string entry, Stream destination, CancellationToken token)
+        {
+            if (IsZip(archive))
+            {
+                using (var input = File.OpenRead(archive))
+                using (var zip = new ZipArchive(input, ZipArchiveMode.Read, false, ZipEntryEncoding(archive)))
+                {
+                    using (var contents = IconEntry(zip, entry).Open())
+                        CopyIconExecutable(contents, destination, token).GetAwaiter().GetResult();
+                }
+                return;
+            }
+
+            if (entry.IndexOfAny(new[] { '*', '?', '[', ']', '"' }) >= 0)
+                throw new InvalidDataException("Имя файла значка не поддерживается.");
+            RunArchiveTool(WindowsTar(), "-xOf " + LibraryPlan.Quote(archive) + " -- " + LibraryPlan.Quote(entry),
+                token, TimeSpan.FromSeconds(10), false, destination);
+        }
+
+        internal static byte[] ReadSmallZipIconExecutable(string archive, string entry, int limit, CancellationToken token)
+        {
+            using (var input = File.OpenRead(WindowsFilePath.ForIo(archive)))
+            using (var zip = new ZipArchive(input, ZipArchiveMode.Read, false, ZipEntryEncoding(archive)))
+            {
+                var member = IconEntry(zip, entry);
+                if (member.Length <= 0 || member.Length > limit) return null;
+                var bytes = new byte[(int)member.Length];
+                using (var contents = member.Open())
+                {
+                    int offset = 0;
+                    while (offset < bytes.Length)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int count = contents.Read(bytes, offset, Math.Min(bytes.Length - offset, 65536));
+                        if (count == 0) throw new InvalidDataException("ZIP содержит неполный файл значка.");
+                        offset += count;
+                    }
+                    token.ThrowIfCancellationRequested();
+                    if (contents.ReadByte() != -1) throw new InvalidDataException("Размер файла значка в ZIP не совпадает.");
+                }
+                return bytes;
+            }
+        }
+
+        private static ZipArchiveEntry IconEntry(ZipArchive zip, string path)
+        {
+            var matches = zip.Entries.Where(item =>
+                String.Equals(item.FullName.Replace('\\', '/'), path, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (matches.Length != 1) throw new InvalidDataException("В архиве нужен один файл с указанным путём к значку.");
+            return matches[0];
+        }
+
+        private static async System.Threading.Tasks.Task CopyIconExecutable(Stream input, Stream output, CancellationToken token)
+        {
+            const long limit = 128L * 1024 * 1024;
+            var buffer = new byte[64 * 1024];
+            long total = 0;
+            int count;
+            while ((count = await input.ReadAsync(buffer, 0, buffer.Length, token).ConfigureAwait(false)) != 0)
+            {
+                token.ThrowIfCancellationRequested();
+                total += count;
+                if (total > limit) throw new InvalidDataException("Файл значка слишком большой.");
+                output.Write(buffer, 0, count);
+            }
         }
 
         private static bool HasWrapper(string[] entries,string prefix)
@@ -195,7 +273,7 @@ namespace ServiceTool
         }
 
         private static string RunArchiveTool(string executable, string arguments, CancellationToken token,
-            TimeSpan limit, bool discardOutput)
+            TimeSpan limit, bool discardOutput, Stream iconOutput=null)
         {
             var start=new ProcessStartInfo(executable, arguments)
             {
@@ -206,21 +284,24 @@ namespace ServiceTool
             using(var process=Process.Start(start))
             {
                 process.StandardInput.Close();
-                var output=discardOutput?null:process.StandardOutput.ReadToEndAsync();
-                var drain=discardOutput?process.StandardOutput.BaseStream.CopyToAsync(Stream.Null):null;
+                var output=discardOutput||iconOutput!=null?null:process.StandardOutput.ReadToEndAsync();
+                var drain=iconOutput!=null?CopyIconExecutable(process.StandardOutput.BaseStream,iconOutput,token):
+                    discardOutput?process.StandardOutput.BaseStream.CopyToAsync(Stream.Null):null;
                 var clock=Stopwatch.StartNew();
                 var errors=process.StandardError.ReadToEndAsync();
                 while(!process.WaitForExit(100))
                 {
-                    if(!token.IsCancellationRequested&&clock.Elapsed<limit)continue;
+                    if(!token.IsCancellationRequested&&clock.Elapsed<limit&&(drain==null||!drain.IsFaulted))continue;
                     try{process.Kill();}catch(InvalidOperationException){}
                     process.WaitForExit();
+                    if(iconOutput!=null)drain.GetAwaiter().GetResult();
                     token.ThrowIfCancellationRequested();
                     throw new IOException("Превышено время обработки архива.");
                 }
+                if(iconOutput!=null)drain.GetAwaiter().GetResult();
                 token.ThrowIfCancellationRequested();
                 if(process.ExitCode!=0)throw new InvalidDataException("Не удалось прочитать архив. "+errors.GetAwaiter().GetResult().Trim());
-                if(drain!=null)drain.GetAwaiter().GetResult();
+                if(iconOutput==null&&drain!=null)drain.GetAwaiter().GetResult();
                 return output==null?"":output.GetAwaiter().GetResult();
             }
         }

@@ -156,6 +156,9 @@ namespace ServiceTool
                         bool takePreview = scale == 1F && size.Width == 1120;
                         VerifyTitlePaint(form, about, footer[0], test,
                             takePreview ? "launcher-hover-" + dark + ".png" : null);
+                        if (footer.Concat(cards.SelectMany(card => Walk(card).OfType<BrandButton>()))
+                            .Any(button => !button.Primary || !button.LauncherAccent))
+                            throw new Exception("Launcher footer uses the card button style " + test);
                         if (footer.Any(button => button.Height != footer[0].Height || button.Top != footer[0].Top))
                             throw new Exception("Footer heights and vertical alignment " + test);
 

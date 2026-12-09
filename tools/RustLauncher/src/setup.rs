@@ -25,6 +25,17 @@ const MICROSOFT: usize = 107;
 const UP: usize = 201;
 const ENTER_PATH: usize = 202;
 const CANCEL_PICK: usize = 203;
+const ACTION_GAP: i32 = 10;
+const SETUP_HEIGHT: i32 = 398;
+const TRACK_TOP: i32 = 277;
+const TRACK_HEIGHT: i32 = 8;
+const FOOTER_TOP: i32 = 330;
+const CLOSE_X: i32 = 492;
+const PICK_X: i32 = CLOSE_X - 168 - ACTION_GAP;
+const INSTALL_X: i32 = PICK_X - 132 - ACTION_GAP;
+const DOWNLOAD_X: i32 = INSTALL_X - 132 - ACTION_GAP;
+const PAUSE_HEIGHT: i32 = 32;
+const PAUSE_TOP: i32 = (TRACK_TOP + TRACK_HEIGHT + FOOTER_TOP - PAUSE_HEIGHT) / 2;
 const CHOOSE: usize = 204;
 const PATH_LIST: usize = 205;
 const PATH_EDIT: usize = 206;
@@ -34,6 +45,52 @@ const WINDOW_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_POPUP;
 const SS_NOPREFIX: u32 = 0x0080;
 const SS_PATHELLIPSIS: isize = 0x8000;
 const SS_ELLIPSISMASK: isize = 0xc000;
+
+struct FixedLayout {
+    width: i32,
+    height: i32,
+    origin: Cell<POINT>,
+}
+
+impl FixedLayout {
+    fn new(width: i32, height: i32) -> Self {
+        Self { width, height, origin: Cell::new(POINT { x: 0, y: 0 }) }
+    }
+
+    unsafe fn reposition(&self, window: HWND, scale: ui::Scale) {
+        let mut bounds: RECT = zeroed();
+        if GetClientRect(window, &mut bounds) == 0 { return; }
+        let origin = POINT {
+            x: ((bounds.right - scale.px(self.width)) / 2).max(0),
+            y: ((bounds.bottom - scale.px(self.height)) / 2).max(0),
+        };
+        let old = self.origin.replace(origin);
+        let (dx, dy) = (origin.x - old.x, origin.y - old.y);
+        if dx == 0 && dy == 0 { return; }
+        let mut child = GetWindow(window, GW_CHILD);
+        while !child.is_null() {
+            let mut bounds: RECT = zeroed();
+            if GetWindowRect(child, &mut bounds) != 0 {
+                let mut at = POINT { x: bounds.left, y: bounds.top };
+                MapWindowPoints(null_mut(), window, &mut at, 1);
+                SetWindowPos(child, null_mut(), at.x + dx, at.y + dy, 0, 0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+        }
+        InvalidateRect(window, null_mut(), 1);
+    }
+
+    unsafe fn offset_paint(&self, dc: HDC) {
+        let at = self.origin.get();
+        SetViewportOrgEx(dc, at.x, at.y, null_mut());
+    }
+
+    fn translate(&self, rect: RECT) -> RECT {
+        let at = self.origin.get();
+        RECT { left: rect.left + at.x, top: rect.top + at.y, right: rect.right + at.x, bottom: rect.bottom + at.y }
+    }
+}
 
 struct Visuals {
     theme: ui::Theme,
@@ -54,7 +111,7 @@ impl Visuals {
             surface: CreateSolidBrush(theme.surface),
             field: CreateSolidBrush(theme.field),
             font: ui::font(scale, 16, 400),
-            button_font: ui::font(scale, 16, 600),
+            button_font: ui::font(scale, 13, 700),
             title_font: ui::font(scale, 23, 600),
             theme,
             scale,
@@ -164,8 +221,10 @@ fn install_outcome(code: u32, ready: impl FnOnce() -> bool) -> InstallOutcome {
 
 struct State {
     visual: Visuals,
+    layout: FixedLayout,
     icon: HICON,
     can_install: bool,
+    preview: bool,
     launch: Cell<bool>,
     selected: RefCell<Option<PathBuf>>,
     source: Cell<usize>,
@@ -215,9 +274,19 @@ impl State {
         let label = match control.as_ref() {
             Some(control) if control.paused() => "Продолжить",
             Some(_) => "Пауза",
-            None => "Скачать…",
+            None => "Скачать",
         };
         SetWindowTextW(self.download_button.get(), wide(label).as_ptr());
+        let scale = self.visual.scale;
+        let (download_x, download_y, download_height) = if control.is_some() {
+            (CLOSE_X, PAUSE_TOP, PAUSE_HEIGHT)
+        } else {
+            (DOWNLOAD_X, FOOTER_TOP, 44)
+        };
+        let button = self.layout.translate(scale.rect(download_x, download_y, 132, download_height));
+        MoveWindow(self.download_button.get(), button.left, button.top,
+            button.right - button.left, button.bottom - button.top, 0);
+        InvalidateRect(window, null_mut(), 1);
         EnableWindow(self.download_button.get(), self.installing.borrow().is_none() as i32);
         EnableWindow(GetDlgItem(window, CLOSE as i32), self.installing.borrow().is_none() as i32);
         for id in [PICK, YANDEX, GOOGLE, MICROSOFT] {
@@ -232,6 +301,7 @@ impl State {
 
 struct FolderPicker {
     visual: Visuals,
+    layout: FixedLayout,
     path: RefCell<PathBuf>,
     children: RefCell<Vec<PathBuf>>,
     selected: RefCell<Option<PathBuf>>,
@@ -302,7 +372,7 @@ unsafe fn draw_folder_row(state: &FolderPicker, item: &DRAWITEMSTRUCT) {
     if item.itemID == u32::MAX { return; }
     let mut highlight = area;
     InflateRect(&mut highlight, -scale.px(2), -scale.px(1));
-    if selected { ui::rounded(item.hDC, highlight, theme.selection, theme.selection, scale.px(8)); }
+    if selected { ui::rounded(item.hDC, highlight, theme.selection, theme.selection, theme.surface, scale.px(8)); }
     let len = SendMessageW(state.list.get(), LB_GETTEXTLEN, item.itemID as usize, 0);
     if len < 0 { return; }
     let mut text = vec![0u16; len as usize + 1];
@@ -327,12 +397,19 @@ unsafe extern "system" fn folder_proc(window: HWND, message: u32, w: WPARAM, l: 
     let visual = &state.visual;
     let (theme, scale) = (&visual.theme, visual.scale);
     match message {
+        WM_SYSCOMMAND if [SC_SIZE as usize, SC_MAXIMIZE as usize].contains(&(w & 0xfff0)) => return 0,
+        WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => return 0,
+        WM_SIZE if w != SIZE_MINIMIZED as usize => {
+            state.layout.reposition(window, scale);
+            return 0;
+        }
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(window, &mut paint);
+            state.layout.offset_paint(dc);
             let border = if !state.edit.get().is_null() && GetFocus() == state.edit.get() { theme.accent } else { theme.border };
-            ui::rounded(dc, scale.rect(24, 56, 365, 42), theme.field, border, scale.px(12));
-            ui::rounded(dc, scale.rect(24, 112, 588, 252), theme.surface, theme.border, scale.px(14));
+            ui::rounded(dc, scale.rect(24, 56, 365, 42), theme.field, border, theme.canvas, scale.px(12));
+            ui::rounded(dc, scale.rect(24, 112, 588, 252), theme.surface, theme.border, theme.canvas, scale.px(14));
             EndPaint(window, &paint);
             return 0;
         }
@@ -363,7 +440,7 @@ unsafe extern "system" fn folder_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_DRAWITEM => {
             let item = &*(l as *const DRAWITEMSTRUCT);
             if item.CtlID == PATH_LIST as u32 { draw_folder_row(state, item); }
-            else { ui::button(item, theme, scale, item.CtlID == CHOOSE as u32, None, visual.button_font); }
+            else { ui::button(item, theme, scale, None, item.CtlID == CANCEL_PICK as u32, visual.button_font); }
             return 1;
         }
         WM_COMMAND => {
@@ -387,7 +464,7 @@ unsafe extern "system" fn folder_proc(window: HWND, message: u32, w: WPARAM, l: 
                 }
                 (PATH_LIST, 2) => { if let Some(path) = state.highlighted() { state.show_paths(Some(path)); } }
                 (PATH_EDIT, 0x0100 | 0x0200) => {
-                    InvalidateRect(window, &scale.rect(24, 56, 365, 42), 1);
+                    InvalidateRect(window, &state.layout.translate(scale.rect(24, 56, 365, 42)), 1);
                 }
                 _ => {}
             }
@@ -402,6 +479,7 @@ unsafe extern "system" fn folder_proc(window: HWND, message: u32, w: WPARAM, l: 
 unsafe fn choose_folder(owner: HWND, dark: bool, icon: HICON, initial: Option<PathBuf>) -> Option<PathBuf> {
     let placement = ui::place(owner, 636, 442, WINDOW_STYLE);
     let mut state = Box::new(FolderPicker {
+        layout: FixedLayout::new(636, 442),
         visual: Visuals::new(dark, placement.scale),
         path: RefCell::new(PathBuf::new()), children: RefCell::new(Vec::new()), selected: RefCell::new(None),
         edit: Cell::new(null_mut()), list: Cell::new(null_mut()), hint: Cell::new(null_mut()),
@@ -418,15 +496,16 @@ unsafe fn choose_folder(owner: HWND, dark: bool, icon: HICON, initial: Option<Pa
     ui::frame(window, &visual.theme, scale);
     child("STATIC", "Папка с установщиком", SS_NOPREFIX, 207, 24, 20, 588, 30, visual.title_font);
     state.edit.set(child("EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, PATH_EDIT, 34, 67, 344, 24, visual.font));
-    child("BUTTON", "Выше", ACTION_STYLE, UP, 401, 56, 92, 42, visual.button_font);
+    child("BUTTON", "Выше", ACTION_STYLE, UP, 505 - 92 - ACTION_GAP, 56, 92, 42, visual.button_font);
     child("BUTTON", "Перейти", ACTION_STYLE, ENTER_PATH, 505, 56, 107, 42, visual.button_font);
     child("STATIC", "Имя", SS_NOPREFIX, 208, 40, 123, 550, 22, visual.button_font);
     let list = child("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT) as u32,
         PATH_LIST, 32, 149, 572, 208, visual.font);
     state.list.set(list);
     state.hint.set(child("STATIC", "", SS_NOPREFIX, 209, 24, 376, 290, 42, visual.font));
-    child("BUTTON", "Отмена", ACTION_STYLE, CANCEL_PICK, 326, 376, 132, 44, visual.button_font);
-    child("BUTTON", "Выбрать папку", ACTION_STYLE, CHOOSE, 470, 376, 142, 44, visual.button_font);
+    let cancel_x = 612 - 132;
+    child("BUTTON", "Выбрать папку", ACTION_STYLE, CHOOSE, cancel_x - ACTION_GAP - 142, 376, 142, 44, visual.button_font);
+    child("BUTTON", "Отмена", ACTION_STYLE, CANCEL_PICK, cancel_x, 376, 132, 44, visual.button_font);
     let default = PathBuf::from(r"C:\Менеджер автоматизации Барс");
     state.show_paths(initial.filter(|path| path.is_dir()).or_else(|| default.is_dir().then_some(default)));
     EnableWindow(owner, 0);
@@ -449,14 +528,32 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
     let visual = &state.visual;
     let (theme, scale) = (&visual.theme, visual.scale);
     match message {
+        WM_SYSCOMMAND if [SC_SIZE as usize, SC_MAXIMIZE as usize].contains(&(w & 0xfff0)) => return 0,
+        WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => return 0,
+        WM_SIZE if w != SIZE_MINIMIZED as usize => {
+            state.layout.reposition(window, scale);
+            return 0;
+        }
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(window, &mut paint);
+            state.layout.offset_paint(dc);
             if !state.icon.is_null() {
-                DrawIconEx(dc, scale.px(24), scale.px(24), state.icon, scale.px(36), scale.px(36), 0, null_mut(), DI_NORMAL);
+                ui::rounded(dc, scale.rect(24, 23, 45, 45), theme.field, theme.border, theme.canvas, scale.px(12));
+                DrawIconEx(dc, scale.px(30), scale.px(29), state.icon, scale.px(33), scale.px(33), 0, null_mut(), DI_NORMAL);
             }
+            ui::fill(dc, &scale.rect(24, 101, 600, 1), theme.border);
+            ui::fill(dc, &scale.rect(24, 100, 52, 3), theme.emphasis);
             if state.can_install {
-                ui::rounded(dc, scale.rect(24, 112, 600, 78), theme.surface, theme.border, scale.px(14));
+                ui::rounded(dc, scale.rect(24, 117, 600, 73), theme.field, theme.border, theme.canvas, scale.px(16));
+                ui::rounded(dc, scale.rect(34, 131, 3, 43), theme.emphasis, theme.emphasis, theme.field, scale.px(3));
+                if let Some(download) = state.download_control.borrow().as_ref() {
+                    ui::rounded(dc, scale.rect(24, TRACK_TOP, 600, TRACK_HEIGHT), theme.field, theme.border, theme.canvas, scale.px(TRACK_HEIGHT));
+                    let filled = (600 * download.percent() / 100) as i32;
+                    if filled > 0 {
+                        ui::rounded(dc, scale.rect(24, TRACK_TOP, filled, TRACK_HEIGHT), theme.emphasis, theme.emphasis, theme.field, scale.px(TRACK_HEIGHT));
+                    }
+                }
             }
             EndPaint(window, &paint);
             return 0;
@@ -466,17 +563,18 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             SetTextColor(w as HDC, if label == state.status.get() { state.status_color() }
                 else if label == GetDlgItem(window, 109) { theme.muted } else { theme.text });
             SetBkMode(w as HDC, TRANSPARENT as i32);
-            return if label == state.status.get() { visual.surface } else { visual.canvas } as isize;
+            return if label == state.status.get() { visual.field } else { visual.canvas } as isize;
         }
         WM_DRAWITEM => {
             let item = &*(l as *const DRAWITEMSTRUCT);
             let id = item.CtlID as usize;
             let choice = (YANDEX..=MICROSOFT).contains(&id).then_some(id == state.source.get());
-            ui::button(item, theme, scale, id == INSTALL || (!state.can_install && id == CLOSE), choice, visual.button_font);
+            ui::button(item, theme, scale, choice, id == CLOSE, visual.button_font);
             return 1;
         }
         WM_COMMAND => {
             let id = w & 0xffff;
+            if state.preview && !(id == CLOSE || (YANDEX..=MICROSOFT).contains(&id)) { return 0; }
             match id {
                 INSTALL if !state.busy() => {
                     if let Some(path) = state.selected.borrow().clone() {
@@ -505,7 +603,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 YANDEX..=MICROSOFT if !state.busy() => {
                     let previous = state.source.replace(id);
                     if previous != id {
-                        for choice in [previous, id] { InvalidateRect(GetDlgItem(window, choice as i32), null_mut(), 1); }
+                        for choice in [previous, id] { InvalidateRect(GetDlgItem(window, choice as i32), null_mut(), 0); }
                     }
                 }
                 DOWNLOAD if state.download.borrow().is_some() => {
@@ -544,7 +642,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 _ => {
                     if let Some(control) = state.download_control.borrow().as_ref() {
                         let status = if control.paused() { "Пауза" } else { "Скачиваем .NET Framework 4.8" };
-                        state.status(&format!("{status} · {}%", control.percent()), Tone::Text);
+                        state.status(&format!("{status} — {}%", control.percent()), Tone::Text);
+                        InvalidateRect(window, &state.layout.translate(scale.rect(24, TRACK_TOP, 600, TRACK_HEIGHT)), 0);
                     }
                     return 0;
                 }
@@ -605,17 +704,25 @@ fn dark_theme() -> bool {
     let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("BARS");
     ["Менеджер автоматизации Барс", "ServiceManager3000"].into_iter()
         .find_map(|name| std::fs::read_to_string(root.join(name).join("theme.txt")).ok())
-        .is_some_and(|text| text.trim() == "dark")
+        .map_or(true, |text| text.trim() != "light")
 }
 
 pub fn show(selected: Option<PathBuf>, text: &str, can_install: bool) -> bool {
+    show_setup(selected, text, can_install, None)
+}
+
+pub fn preview(dark: bool) {
+    show_setup(None, "Для запуска нужен .NET Framework 4.8.", true, Some(dark));
+}
+
+fn show_setup(selected: Option<PathBuf>, text: &str, can_install: bool, preview: Option<bool>) -> bool {
     unsafe {
         SetProcessDPIAware();
         let window_style = WINDOW_STYLE | WS_MINIMIZEBOX;
-        let placement = ui::place(null_mut(), 648, if can_install { 354 } else { 196 }, window_style);
+        let placement = ui::place(null_mut(), 648, if can_install { SETUP_HEIGHT } else { 196 }, window_style);
         let mut icon = null_mut();
         if let Ok(exe) = std::env::current_exe() { ExtractIconExW(wide(exe).as_ptr(), 0, &mut icon, null_mut(), 1); }
-        let result = show_window(selected, text, can_install, placement, window_style, icon);
+        let result = show_window(selected, text, can_install, placement, window_style, icon, preview);
         if !icon.is_null() { DestroyIcon(icon); }
         result
     }
@@ -623,9 +730,12 @@ pub fn show(selected: Option<PathBuf>, text: &str, can_install: bool) -> bool {
 
 unsafe fn show_window(
     selected: Option<PathBuf>, text: &str, can_install: bool, placement: ui::Placement, window_style: u32, icon: HICON,
+    preview: Option<bool>,
 ) -> bool {
     let mut state = Box::new(State {
-        visual: Visuals::new(dark_theme(), placement.scale), icon, can_install, launch: Cell::new(false),
+        layout: FixedLayout::new(648, if can_install { SETUP_HEIGHT } else { 196 }),
+        visual: Visuals::new(preview.unwrap_or_else(dark_theme), placement.scale), icon, can_install,
+        preview: preview.is_some(), launch: Cell::new(false),
         selected: RefCell::new(selected), source: Cell::new(YANDEX), status: Cell::new(null_mut()),
         tone: Cell::new(Tone::Text), install: Cell::new(null_mut()), download_button: Cell::new(null_mut()),
         download: RefCell::new(None), download_control: RefCell::new(None), temporary: RefCell::new(None), installing: RefCell::new(None),
@@ -642,20 +752,21 @@ unsafe fn show_window(
     let child = |kind, text, style, id, x, y, width, height, font| {
         control(window, kind, text, style, id, scale.rect(x, y, width, height), font)
     };
-    child("STATIC", "Менеджер автоматизации Барс", SS_NOPREFIX, 108, 74, 20, 550, 34, visual.title_font);
-    child("STATIC", text, SS_NOPREFIX, 110, 74, 59, 550, 48, visual.font);
+    child("STATIC", "Менеджер автоматизации Барс", SS_NOPREFIX, 108, 87, 21, 537, 34, visual.title_font);
+    child("STATIC", text, SS_NOPREFIX, 110, 87, 58, 537, 38, visual.font);
     if can_install {
-        state.status.set(child("STATIC", "", SS_NOPREFIX, 111, 40, 126, 568, 50, visual.font));
+        state.status.set(child("STATIC", "", SS_NOPREFIX, 111, 48, 132, 555, 49, visual.font));
         if let Some(path) = state.selected.borrow().as_ref() { state.status_path(path); }
         else { state.status("Локальный установщик не найден. Выбери папку или источник загрузки.", Tone::Text); }
         child("STATIC", "Источник загрузки", SS_NOPREFIX, 109, 24, 204, 600, 24, visual.button_font);
-        for (id, title, x) in [(YANDEX, "Яндекс Диск", 24), (GOOGLE, "Google Диск", 228), (MICROSOFT, "Microsoft", 432)] {
-            child("BUTTON", title, ACTION_STYLE, id, x, 233, 192, 38, visual.button_font);
+        for (index, (id, title)) in [(YANDEX, "Яндекс Диск"), (GOOGLE, "Google Диск"), (MICROSOFT, "Microsoft")].into_iter().enumerate() {
+            let x = 24 + index as i32 * (193 + ACTION_GAP);
+            child("BUTTON", title, ACTION_STYLE, id, x, 233, if index < 2 { 193 } else { 194 }, 38, visual.button_font);
         }
-        child("BUTTON", "Выбрать папку…", ACTION_STYLE, PICK, 24, 286, 165, 44, visual.button_font);
-        state.download_button.set(child("BUTTON", "Скачать…", ACTION_STYLE, DOWNLOAD, 201, 286, 133, 44, visual.button_font));
-        child("BUTTON", "Закрыть", ACTION_STYLE, CLOSE, 346, 286, 133, 44, visual.button_font);
-        state.install.set(child("BUTTON", "Установить", ACTION_STYLE, INSTALL, 491, 286, 133, 44, visual.button_font));
+        state.download_button.set(child("BUTTON", "Скачать", ACTION_STYLE, DOWNLOAD, DOWNLOAD_X, FOOTER_TOP, 132, 44, visual.button_font));
+        state.install.set(child("BUTTON", "Установить", ACTION_STYLE, INSTALL, INSTALL_X, FOOTER_TOP, 132, 44, visual.button_font));
+        child("BUTTON", "Выбрать папку", ACTION_STYLE, PICK, PICK_X, FOOTER_TOP, 168, 44, visual.button_font);
+        child("BUTTON", "Закрыть", ACTION_STYLE, CLOSE, CLOSE_X, FOOTER_TOP, 132, 44, visual.button_font);
         state.update_actions(window);
     } else {
         child("BUTTON", "Закрыть", ACTION_STYLE, CLOSE, 483, 128, 141, 44, visual.button_font);
@@ -669,6 +780,14 @@ unsafe fn show_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_sits_between_the_track_and_close_action() {
+        let upper_gap = PAUSE_TOP - (TRACK_TOP + TRACK_HEIGHT);
+        let lower_gap = FOOTER_TOP - (PAUSE_TOP + PAUSE_HEIGHT);
+        assert!(upper_gap > 0 && (upper_gap - lower_gap).abs() <= 1);
+        assert!(FOOTER_TOP + 44 < SETUP_HEIGHT);
+    }
 
     #[test]
     fn launches_only_after_success_and_confirmed_runtime() {

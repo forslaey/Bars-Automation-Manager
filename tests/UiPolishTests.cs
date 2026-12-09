@@ -64,7 +64,7 @@ namespace ServiceTool
                             Show(dialog); var label = System.Linq.Enumerable.First(System.Linq.Enumerable.OfType<Label>(Children(dialog)), l => l.Text == "Менеджер библиотек");
                             Check(TextRenderer.MeasureText(label.Text, label.Font).Width <= label.Width, "English component product name fits About dialog"); dialog.Close();
                         }
-                        Button back = Button(form, "В меню"), report = Button(form, "Показать журнал"), restart = Button(form,"Перезагрузка");
+                        Button back = Button(form, "В меню"), report = Button(form, "Журнал"), restart = Button(form,"Перезагрузка");
                         Check(!Children(form).OfType<Button>().Any(b=>b.Text=="О программе"),"About exists only in launcher");
                         Check(restart.Left<back.Left && back.Bottom==report.Bottom && back.Height>=38,"Restart before menu on aligned footer");
                         Check(Children(form).OfType<Label>().Any(l=>l.Text=="Менеджер системных библиотек Windows"),"Localized content heading preserves product window title");
@@ -120,7 +120,7 @@ namespace ServiceTool
                     using (var form = new MainForm(null, true))
                     {
                         form.SetTheme(dark, false); Show(form);
-                        Check(Field<RefreshToggle>(form, "autoRefreshToggle").Text == "Проверять каждый 10с.", "Service toggle caption");
+                        Check(Field<RefreshToggle>(form, "autoRefreshToggle").Text == "Проверять каждые 10 с.", "Service toggle caption");
                         Check(Field<DataGridView>(form, "servicesGrid").CellBorderStyle == DataGridViewCellBorderStyle.Single, "Service cell borders on both axes");
                         Button back = Button(form, "В меню");
                         Check(!Children(form).OfType<Button>().Any(b=>b.Text=="О программе"),"Service About removed");

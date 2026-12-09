@@ -13,10 +13,10 @@ namespace ServiceTool
     {
         sealed class Entry
         {
-            internal BundleRemoteFile File;internal string OriginalHash,State;internal bool Selected,Allowed,Done,ArchiveDamaged;internal long Bytes;internal BundleCloud Source;
+            internal BundleRemoteFile File;internal string OriginalHash,State;internal bool Selected,Allowed,Done,ArchiveDamaged,Failed,LocalFailure;internal long Bytes;internal BundleCloud Source;
         }
         readonly JournalTextBox journal=new JournalTextBox {Multiline=true,ReadOnly=true};
-        readonly BrandTextBox folder=new BrandTextBox();
+        readonly BrandTextBox folder=new BrandTextBox{KeepCaretOnFocus=true};
         readonly Label summary;
         readonly BundleProgressBar total=new BundleProgressBar {Dock=DockStyle.Fill};
         readonly BrandButton scan,start,pause,back,choose,stop,results;
@@ -24,6 +24,8 @@ namespace ServiceTool
         readonly BrandCheckBox libraries=new BrandCheckBox {Text="Библиотеки и .NET"},tools=new BrandCheckBox {Text="Утилиты и прошивки"};
         readonly BrandCheckBox software=new BrandCheckBox {Text="Прикладные программы"},wallpapers=new BrandCheckBox {Text="Обои для рабочего стола"},sql=new BrandCheckBox {Text="SQL server и SSMS"};
         readonly BrandCheckBox barsCatalog=new BrandCheckBox { Text="Программы, службы и агенты Барс" };
+        readonly BrandCheckBox launcher=new BrandCheckBox { Text="Компоненты B.A.M_МАБ" };
+        readonly BrandCheckBox drivers=new BrandCheckBox { Text="Драйверы ККТ" };
         HashSet<string> sqlFolders;
         readonly bool toolsOnly;
         private readonly ToolsWorkspaceGrid toolGrid;
@@ -82,14 +84,16 @@ namespace ServiceTool
         {
             this.toolsOnly=toolsOnly;localTools=localSource;deployFromWorkspace=deploy;cancelToolDeployment=cancelDeployment;
             tools.Checked = toolsOnly;
-            MinimumSize=SizeFromClientSize(toolsOnly?new Size(660,420):new Size(650,680));ClientSize=toolsOnly?new Size(1050,730):new Size(650,680);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;Root.RowStyles[0].Height=60;if(toolsOnly){FormBorderStyle=FormBorderStyle.Sizable;MaximizeBox=true;}
-            var body=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=7,Margin=Padding.Empty};body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            foreach(float height in new[]{toolsOnly?40F:50F,40F,toolsOnly?90F:136F,0F,toolsOnly?32F:40F,toolsOnly?0.01F:120F,100F})body.RowStyles.Add(new RowStyle(height==0?SizeType.Percent:SizeType.Absolute,height==0?100:height));
+            launcher.Checked = !toolsOnly;
+            MinimumSize=SizeFromClientSize(toolsOnly?new Size(660,420):new Size(650,680));ClientSize=toolsOnly?new Size(1050,730):new Size(650,680);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;Root.RowStyles[0].Height=60;if(toolsOnly){FormBorderStyle=FormBorderStyle.Sizable;}
+            var body=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Margin=Padding.Empty};body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            foreach(float height in new[]{50F,40F,toolsOnly?90F:152F,0F,toolsOnly?32F:40F})body.RowStyles.Add(new RowStyle(height==0?SizeType.Percent:SizeType.Absolute,height==0?100:height));
             if (toolsOnly)
             {
-                var heading = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
+                var heading = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6), ColumnCount = 2, RowCount = 1 };
                 heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                 heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
+                heading.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
                 heading.Controls.Add(ModuleHeading("Утилиты и прошивки"), 0, 0);
                 body.Controls.Add(heading, 0, 0);
                 EnableCompactBanner(60, heading);
@@ -111,8 +115,8 @@ namespace ServiceTool
                     folderFrame.Margin=new Padding(0,0,gap,0);folderFrame.Height=PathFieldMetrics.Measure(folder).Height;
                 }
             };body.Controls.Add(path,0,1);
-            var groups=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=3,Margin=Padding.Empty,Padding=new Padding(0,16,0,16)};for(int column=0;column<2;column++)groups.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));for(int groupRow=0;groupRow<3;groupRow++)groups.RowStyles.Add(new RowStyle(SizeType.Percent,100F/3));
-            int row=0;foreach(var option in new[]{libraries,sql,barsCatalog,software,tools,wallpapers}){option.Dock=DockStyle.Fill;option.Margin=Padding.Empty;option.Palette=Colors;option.CheckedChanged+=delegate{if(!busy){foreach(var entry in entries)entry.Selected=entry.Allowed&&!entry.Done&&FileSelected(entry.File)&&(entry.Selected||entry.OriginalHash==null);UpdateState();}};groups.Controls.Add(option,row%2,row/2);row++;}if(!toolsOnly)body.Controls.Add(groups,0,2);
+            var groups=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=4,Margin=Padding.Empty,Padding=new Padding(0,12,0,12)};for(int column=0;column<2;column++)groups.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));for(int groupRow=0;groupRow<4;groupRow++)groups.RowStyles.Add(new RowStyle(SizeType.Percent,25));
+            int row=0;foreach(var option in new[]{launcher,libraries,sql,drivers,barsCatalog,software,tools,wallpapers}){option.Dock=DockStyle.Fill;option.Margin=Padding.Empty;option.Palette=Colors;option.CheckedChanged+=delegate{if(!busy){foreach(var entry in entries)entry.Selected=entry.Allowed&&!entry.Done&&FileSelected(entry.File)&&(entry.Selected||entry.OriginalHash==null);UpdateState();}};groups.Controls.Add(option,row%2,row/2);row++;}if(!toolsOnly)body.Controls.Add(groups,0,2);
             if(toolsOnly)
             {
                 toolCloud=new BrandComboBox{Dock=DockStyle.None,Anchor=AnchorStyles.Left,Width=230,MinimumSize=new Size(210,0),DropDownStyle=ComboBoxStyle.DropDownList,UseManagedPopup=true};
@@ -122,7 +126,7 @@ namespace ServiceTool
                 toolOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,168));
                 toolOptions.RowStyles.Add(new RowStyle(SizeType.Absolute,44));
                 toolOptions.RowStyles.Add(new RowStyle(SizeType.Absolute,44));
-                ToolDestination=new BrandTextBox{Text=ToolsDeployment.DefaultTarget,Dock=DockStyle.None,Anchor=AnchorStyles.Left|AnchorStyles.Right,Margin=new Padding(0,0,12,0),AccessibleName="Путь распаковки"};
+                ToolDestination=new BrandTextBox{Text=ToolsDeployment.DefaultTarget,Dock=DockStyle.None,Anchor=AnchorStyles.Left|AnchorStyles.Right,Margin=new Padding(0,0,12,0),AccessibleName="Путь распаковки",KeepCaretOnFocus=true};
                 var destinationRow=new BufferedLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=Padding.Empty};
                 destinationRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,140));
                 destinationRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
@@ -162,22 +166,23 @@ namespace ServiceTool
                 };
                 toolGrid=new ToolsWorkspaceGrid{Dock=DockStyle.Fill};
                 toolGrid.SelectionChanged+=delegate{UpdateToolSelection();UpdateState();};
-                var workspace=new BufferedLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=2,Margin=Padding.Empty};
-                workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-                workspace.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-                workspace.RowStyles.Add(new RowStyle(SizeType.Absolute,68));
                 var tableCard=new Card{Dock=DockStyle.Fill,Padding=new Padding(11),Margin=new Padding(0,0,0,10)};
-                toolGrid.Margin=Padding.Empty;tableCard.Controls.Add(toolGrid);workspace.Controls.Add(tableCard,0,0);
-                workspace.Controls.Add(total,0,1);
-                body.Controls.Add(workspace,0,3);
+                toolGrid.Margin=Padding.Empty;tableCard.Controls.Add(toolGrid);
+                body.Controls.Add(tableCard,0,3);
                 total.InlineDetails=true;
             }
             else body.Controls.Add(JournalPanel.Create(journal,"Журнал загрузки комплекта",Colors),0,3);
-            summary=Label(toolsOnly?"Отметь нужные наборы, затем нажми «Скачать» или «Распаковать».":"Проверка сверяет файлы; установка в Windows не выполняется.",!toolsOnly);summary.Margin=new Padding(0,4,0,4);body.Controls.Add(summary,0,4);total.Margin=new Padding(0,8,0,8);if(!toolsOnly)body.Controls.Add(total,0,5);
-            var actions=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=12,RowCount=2,Margin=Padding.Empty};for(int i=0;i<12;i++)actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100F/12));actions.RowStyles.Add(new RowStyle(SizeType.Percent,50));actions.RowStyles.Add(new RowStyle(SizeType.Percent,50));
+            summary=Label(toolsOnly?"Отметь нужные наборы, затем нажми «Скачать» или «Распаковать».":"Проверка сверяет файлы; установка в Windows не выполняется.",!toolsOnly);summary.Margin=new Padding(0,4,0,4);body.Controls.Add(summary,0,4);
+            total.Margin=new Padding(0,4,0,0);
+            var actions=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=3,Margin=Padding.Empty};
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            int progressHeight=toolsOnly?90:114;
+            actions.RowStyles.Add(new RowStyle(SizeType.Absolute,50));
+            actions.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            actions.RowStyles.Add(new RowStyle(SizeType.Absolute,50));
             scan=Button(toolsOnly?"Проверить в сети":"Проверить",false);start=Button("Скачать",true);pause=Button("Пауза",false);stop=Button("Отменить",false);back=Button("В меню",false);results=Button(toolsOnly?"Перепроверить файлы":"Результаты",false);results.Click+=async delegate{if(toolsOnly)await RecheckTools();else await ShowResults();};
             scan.Click+=async delegate{await Scan();};start.Click+=async delegate{await Download();};pause.Click+=delegate{if(!downloading||preparingDownload)return;if(paused){paused=false;pause.Text="Пауза";}else{paused=true;pause.Enabled=false;pause.Text="Пауза…";if(cancellation!=null)cancellation.Cancel();}};
-            stop.Click+=delegate{if(toolsOnly&&busy&&!downloading&&!extracting){if(cancellation!=null)cancellation.Cancel();return;}if(extracting){CancelToolOperation();return;}if(busy&&BrandMessageBox.ConfirmStop(this,"Остановить загрузку? Готовые файлы сохранятся. Частичные загрузки сохранятся для докачки, если источник подтвердит тот же файл.")==DialogResult.Yes){cancelRequested=true;paused=false;if(cancellation!=null)cancellation.Cancel();}};
+            stop.Click+=delegate{if(downloading&&BrandMessageBox.ConfirmStop(this,"Остановить загрузку? Готовые файлы сохранятся. Частичные загрузки сохранятся для докачки, если источник подтвердит тот же файл.")==DialogResult.Yes){cancelRequested=true;paused=false;if(cancellation!=null)cancellation.Cancel();}};
             back.Click+=delegate{if(ModuleNavigation.ReturnToHub())return;MenuRequested=true;Close();};var close=Button("Закрыть",false);close.Click+=delegate{Close();};var upper = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
             var lower = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
             if(toolsOnly)
@@ -193,16 +198,21 @@ namespace ServiceTool
             {
                 var liveJournal=new ModuleJournalPopup(this,journal,()=>Colors);
                 var showJournal=Button("Журнал",false);
-                showJournal.AccessibleName="Показать журнал";
+                showJournal.AccessibleName="Журнал";
                 showJournal.Click+=delegate{liveJournal.Show();};
-                ModuleNavigation.RightAlignedFooter(lower,pause,stop,removeTools,showJournal,back,close);
+                ModuleNavigation.RightAlignedFooter(lower, removeTools, showJournal, back, close);
             }
-            else ModuleNavigation.StandardFooter(lower,pause,stop,back,close);
-            actions.Controls.Add(upper, 0, 0); actions.SetColumnSpan(upper, 12);
-            actions.Controls.Add(lower, 0, 1); actions.SetColumnSpan(lower, 12);body.RowCount=6;body.RowStyles.RemoveAt(6);body.MinimumSize=toolsOnly?Size.Empty:new Size(0,480);
+            else ModuleNavigation.RightAlignedFooter(lower, back, close);
+            total.PauseLowerButton = close;
+            total.PlaceCancelButton(stop);
+            total.PlacePauseButton(pause);
+            actions.Controls.Add(upper, 0, 0);
+            actions.Controls.Add(total, 0, 1);
+            actions.Controls.Add(lower, 0, 2);
+            body.MinimumSize=toolsOnly?Size.Empty:new Size(0,360);
             Control workspaceBody = toolsOnly ? TableWorkspace.Scroll(body, toolGrid.Grid) :
                 new FillContentPanel(body) { Margin = Padding.Empty, PreserveScrollOnFocus = true };
-            Root.Controls.Add(TableWorkspace.PinActions(workspaceBody, actions, 100), 0, 1);
+            Root.Controls.Add(TableWorkspace.PinActions(workspaceBody, actions, 100 + progressHeight), 0, 1);
             timer.Tick+=delegate{RefreshProgress();};VisibleChanged+=delegate{timer.Enabled=Visible;};
             FormClosed+=delegate{if(toolRead!=null)toolRead.Cancel();};
             FormClosing+=delegate(object sender,FormClosingEventArgs e){if(busy){e.Cancel=true;if(extracting){closeAfter=true;CancelToolOperation();return;}if(!downloading || closeAfter || ModuleNavigation.ExitConfirmed || BrandMessageBox.Show(this,"Остановить загрузку и закрыть окно? Готовые файлы сохранятся. Частичные загрузки можно будет продолжить при следующем запуске.","Скачать комплект",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes){closeAfter=true;cancelRequested=true;paused=false;if(cancellation!=null)cancellation.Cancel();}}};
@@ -249,7 +259,8 @@ namespace ServiceTool
             internal ToolsReadException(string local,Exception cause)
                 : base("Не удалось прочитать наборы утилит в "+local+". "+cause.Message,cause){}
         }
-        private async Task RefreshTools(CancellationToken parent=default(CancellationToken),Action apply=null,IEnumerable<Entry> pendingEntries=null,string pendingFolder=null)
+        private async Task RefreshTools(CancellationToken parent=default(CancellationToken),Action apply=null,IEnumerable<Entry> pendingEntries=null,string pendingFolder=null,
+            ZipInspectionBatch inspected=null)
         {
             if(toolGrid==null){parent.ThrowIfCancellationRequested();if(apply!=null)apply();return;}
             var catalog=(pendingEntries??entries).GroupBy(entry=>ToolPackage(entry.File),StringComparer.OrdinalIgnoreCase)
@@ -269,7 +280,7 @@ namespace ServiceTool
             UpdateState();
             try
             {
-                var packages=await Task.Run(()=>ToolsWorkspaceGrid.ReadPackages(local,names,token),token);
+                var packages=await Task.Run(()=>ToolsWorkspaceGrid.ReadPackages(local,names,token,inspected),token);
                 token.ThrowIfCancellationRequested();
                 if(IsDisposed)throw new OperationCanceledException();
                 toolGrid.LoadRows(packages,catalog);
@@ -322,6 +333,17 @@ namespace ServiceTool
             }
             await RunToolOperation(()=>deployFromWorkspace(ToolsFolder,toolGrid.Deployment,toolGrid.Shortcuts,total));
         }
+        protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+        {
+            if (keyData == Keys.Escape && toolsOnly && busy && !downloading)
+            {
+                if (extracting) CancelToolOperation();
+                else if (cancellation != null) cancellation.Cancel();
+                return true;
+            }
+            return base.ProcessCmdKey(ref message, keyData);
+        }
+
         private void CancelToolOperation()
         {
             toolOperationCancelled = true;
@@ -345,6 +367,7 @@ namespace ServiceTool
         {
             if(busy||toolRead!=null||scannedRoot==null)return;
             busy=true;cancellation=new CancellationTokenSource();UpdateState();
+            var inspected=new ZipInspectionBatch();
             try
             {
                 var token=cancellation.Token;
@@ -352,8 +375,13 @@ namespace ServiceTool
                 var root=scannedRoot;
                 total.BeginOperation("Перепроверяем локальные файлы…");
                 var prior=entries.ToArray();
-                var refreshed=await Task.Run(()=>prior.Select(entry=>{var item=CheckLocal(root,entry.File,token);item.Source=entry.Source;return item;}).ToArray(),token);
-                await RefreshTools(token,()=>{entries.Clear();entries.AddRange(refreshed);},refreshed);
+                var refreshed=await Task.Run(()=>ZipCheckBatch.Run(prior,entry=>ChecksZip(entry.File),(entry,checkToken)=>
+                {
+                    var item=CheckLocalWithInspection(root,entry.File,checkToken,inspected);
+                    item.Source=entry.Source;
+                    return item;
+                },token),token);
+                await RefreshTools(token,()=>{entries.Clear();entries.AddRange(refreshed);},refreshed,inspected:inspected);
                 total.FinishOperation("Локальная сверка завершена.",success:true);
             }
             catch(OperationCanceledException){total.FinishOperation("Сверка отменена.",cancelled:true);}
@@ -363,41 +391,76 @@ namespace ServiceTool
                 total.FinishOperation(summary.Text,failed:true);
                 Log(summary.Text);
             }
-            finally{busy=false;cancellation.Dispose();cancellation=null;UpdateState();if(closeAfter)Close();}
+            finally{inspected.Dispose();busy=false;cancellation.Dispose();cancellation=null;UpdateState();if(closeAfter)Close();}
         }
-        bool GroupSelected(string group){switch(group){case "Библиотеки":return libraries.Checked;case "Утилиты":return tools.Checked;case "Программы":return software.Checked;case "Обои":return wallpapers.Checked;case "SQL":return sql.Checked;default:return false;}}
+        static bool InBarsCatalog(BundleRemoteFile file)
+        {
+            return file.Group != "Драйверы ККТ" && BundleRemoteFile.IsSoftContent(file.Path);
+        }
+
+        bool GroupSelected(string group){switch(group){case "Запускатель":return launcher.Checked;case "Драйверы ККТ":return drivers.Checked;case "Библиотеки":return libraries.Checked;case "Утилиты":return tools.Checked;case "Программы":return software.Checked;case "Обои":return wallpapers.Checked;case "SQL":return sql.Checked;default:return false;}}
         private bool FileSelected(BundleRemoteFile file)
-        { return GroupSelected(file.Group) || barsCatalog.Checked && BundleRemoteFile.IsSoftContent(file.Path); }
+        { return GroupSelected(file.Group) || barsCatalog.Checked && InBarsCatalog(file); }
 
         internal static bool IncludesFile(BundleRemoteFile file, ISet<string> selectedGroups, bool allSoft, ISet<string> sqlFolders)
         {
             return file.Group=="SQL" ? selectedGroups.Contains("SQL") && BundleSqlFolders.Includes(file,sqlFolders) :
-                selectedGroups.Contains(file.Group) || allSoft && BundleRemoteFile.IsSoftContent(file.Path);
+                selectedGroups.Contains(file.Group) || allSoft && InBarsCatalog(file);
         }
         static string SizeText(long bytes){return (bytes/1048576.0).ToString("0.0")+" МиБ";}
         void Log(string text){if(IsDisposed)return;if(InvokeRequired){try{BeginInvoke((MethodInvoker)delegate{Log(text);});}catch(InvalidOperationException){}return;}journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);}
-        protected void UpdateState(){results.Enabled=!busy&&toolRead==null&&scannedRoot!=null;scan.Enabled=choose.Enabled=!busy&&toolRead==null;start.Enabled=!busy&&toolRead==null&&entries.Any(e=>e.Selected&&e.Allowed&&!e.Done);pause.Enabled=downloading&&!preparingDownload;stop.Enabled=busy;back.Enabled=!busy||ManagerApplicationContext.ActiveContext!=null;libraries.Enabled=tools.Enabled=software.Enabled=wallpapers.Enabled=sql.Enabled=barsCatalog.Enabled=!busy&&!toolsOnly;if(toolGrid!=null){toolGrid.Enabled=toolCloud.Enabled=ToolDestination.Enabled=targetPicker.Enabled=removeTools.Enabled=!busy&&toolRead==null;deployTools.Enabled=!busy&&toolRead==null&&deployFromWorkspace!=null&&(!toolGrid.HasLocal||toolGrid.Deployment.Length>0||toolGrid.DamagedPackages.Length>0);}}
+        protected void UpdateState()
+        {
+            results.Enabled = !busy && toolRead == null && scannedRoot != null;
+            scan.Enabled = choose.Enabled = !busy && toolRead == null;
+            start.Enabled = !busy && toolRead == null && entries.Any(e => e.Selected && e.Allowed && !e.Done);
+            pause.Enabled = downloading && !preparingDownload;
+            stop.Enabled = downloading;
+            back.Enabled = !busy || ManagerApplicationContext.ActiveContext != null;
+            libraries.Enabled = tools.Enabled = software.Enabled = wallpapers.Enabled = sql.Enabled =
+                barsCatalog.Enabled = launcher.Enabled = drivers.Enabled = !busy && !toolsOnly;
+            pause.Visible = stop.Visible = downloading;
+            total.RefreshPauseLayout();
+            if (toolGrid != null)
+            {
+                toolGrid.Enabled = toolCloud.Enabled = ToolDestination.Enabled = targetPicker.Enabled =
+                    removeTools.Enabled = !busy && toolRead == null;
+                deployTools.Enabled = !busy && toolRead == null && deployFromWorkspace != null &&
+                    (!toolGrid.HasLocal || toolGrid.Deployment.Length > 0 || toolGrid.DamagedPackages.Length > 0);
+            }
+        }
         async Task ShowResults()
         {
-            var source=entries.ToArray();if(scannedRoot==null)return;var rows=source.Select(e=>new BundleDifferenceItem {Path=e.File.Path.TrimStart('/'),State=e.State,Allowed=e.Allowed,Selected=e.Selected}).ToArray();
+            var source=entries.ToArray();if(scannedRoot==null)return;var rows=source.Select(e=>new BundleDifferenceItem {Path=e.File.Path.TrimStart('/'),State=e.State,Allowed=e.Allowed,Selected=e.Selected,Ready=e.Done,Failed=e.Failed}).ToArray();
             string root=scannedRoot;
             using(var dialog=new BundleDifferencesForm(rows,recheck:async delegate(CancellationToken token)
             {
-                var refreshed=await Task.Run(()=>source.Select(e=>CheckLocal(root,e.File,token)).ToArray());
+                var refreshed=await Task.Run(()=>ZipCheckBatch.Run(source,entry=>ChecksZip(entry.File),
+                    (entry,checkToken)=>CheckLocal(root,entry.File,checkToken),token),token);
                 token.ThrowIfCancellationRequested();
                 for(int i=0;i<source.Length;i++)
                 {
                     var old=source[i];var current=refreshed[i];
                     old.Selected=current.Allowed&&FileSelected(old.File)&&(rows[i].Selected||current.Selected&&(old.Done||!old.Allowed));
-                    old.OriginalHash=current.OriginalHash;old.Done=current.Done;old.Allowed=current.Allowed;old.State=current.State;old.Bytes=current.Done?old.File.Size:0;
-                    rows[i].Allowed=old.Allowed;rows[i].Selected=old.Selected;rows[i].State=old.State;
+                    old.OriginalHash=current.OriginalHash;old.Done=current.Done;old.Allowed=current.Allowed;old.State=current.State;old.Failed=current.Failed;old.Bytes=current.Done?old.File.Size:0;
+                    rows[i].Allowed=old.Allowed;rows[i].Selected=old.Selected;rows[i].State=old.State;rows[i].Ready=old.Done;rows[i].Failed=old.Failed;
                 }
                 Log("Локальная сверка: проверено "+source.Length+", готово "+source.Count(e=>e.Done)+", к загрузке "+source.Count(e=>e.Selected)+".");
                 UpdateState();
             }))await ModuleNavigation.ShowOwnedAsync(this, dialog);
             for(int i=0;i<rows.Length;i++)source[i].Selected=rows[i].Selected;UpdateState();
         }
+        private static bool ChecksZip(BundleRemoteFile file)
+        {
+            return file.Group=="Утилиты"&&ToolArchives.IsZip(file.Path);
+        }
+
         static Entry CheckLocal(string root,BundleRemoteFile file,CancellationToken token)
+        {
+            return CheckLocalWithInspection(root,file,token,null);
+        }
+
+        static Entry CheckLocalWithInspection(string root,BundleRemoteFile file,CancellationToken token,ZipInspectionBatch inspected)
         {
             token.ThrowIfCancellationRequested();
             string local=BundleFolders.PackageDestination(root,file.Path);
@@ -406,9 +469,10 @@ namespace ServiceTool
             if(file.Group=="Утилиты"&&ToolArchives.Supports(local))
             {
                 string[] contents;
-                var state=ToolArchives.Inspect(local,token,out contents);
+                bool reused=inspected!=null&&ToolArchives.IsZip(local);
+                var state=reused?inspected.Inspect(local,token,out entry.OriginalHash):ToolArchives.Inspect(local,token,out contents);
                 bool readable=state==ToolArchives.ReadState.Ready;
-                if(readable||state==ToolArchives.ReadState.Damaged)
+                if(!reused&&(readable||state==ToolArchives.ReadState.Damaged))
                 {
                     try { entry.OriginalHash=YandexBundleSource.Hash(local,token); }
                     catch(IOException){state=ToolArchives.ReadState.Unavailable;readable=false;}
@@ -417,12 +481,20 @@ namespace ServiceTool
                 entry.Done=readable&&file.Sha256!=null&&String.Equals(entry.OriginalHash,file.Sha256,StringComparison.OrdinalIgnoreCase);
                 entry.Allowed=!entry.Done&&entry.OriginalHash!=null;
                 entry.Selected=entry.Allowed&&state==ToolArchives.ReadState.Damaged;
+                entry.Failed=!readable;
                 entry.State=!readable?ToolArchives.ReadStatus(state)+(entry.Selected?" — доступна замена":""):
                     !entry.Done?"Локальный архив читается. Совпадение с облаком не подтверждено":
                     "Проверено — файл на месте";
                 return entry;
             }
-            entry.OriginalHash=YandexBundleSource.Hash(local,token);
+            try { entry.OriginalHash=YandexBundleSource.Hash(local,token); }
+            catch (Exception error)
+            {
+                if (!(error is IOException) && !(error is UnauthorizedAccessException)) throw;
+                entry.Failed = true;
+                entry.State = "Не удалось прочитать файл: " + error.Message;
+                return entry;
+            }
             if (file.Sha256 == null && file.Group == "Библиотеки" && BundlePackageIdentity.IsDynamicLibraryArchive(file.Path))
             {
                 entry.Allowed = true;
@@ -435,6 +507,7 @@ namespace ServiceTool
                 {
                     entry.Selected = true;
                     entry.State = "Локальный архив повреждён — доступна замена";
+                    entry.Failed = true;
                 }
                 return entry;
             }
@@ -442,7 +515,7 @@ namespace ServiceTool
             entry.Selected=!entry.Done&&new BundleReceipts(root).CanReplace(file,entry.OriginalHash);
             string extension=Path.GetExtension(file.Path);
             entry.Allowed=!entry.Done&&file.Group!="Утилиты"&&(extension.Equals(".exe",StringComparison.OrdinalIgnoreCase)||
-                extension.Equals(".msi",StringComparison.OrdinalIgnoreCase)||BundleRemoteFile.IsSoftContent(file.Path)||
+                extension.Equals(".msi",StringComparison.OrdinalIgnoreCase)||BundleRemoteFile.IsSoftContent(file.Path)||file.Group=="Запускатель"||
                 (file.Group=="Библиотеки"&&BundlePackageIdentity.IsDynamicLibraryArchive(file.Path)));
             entry.State=entry.Done?"Проверено — файл на месте":entry.Selected?"Изменён в источнике — обновить":entry.Allowed?"Отличается — замена по выбору":"Отличается — сохранить локальный файл";
             return entry;
@@ -459,12 +532,14 @@ namespace ServiceTool
                 return;
             }
             busy=true;cancelRequested=false;paused=false;batch=null;cancellation=new CancellationTokenSource();UpdateState();Log("Проверяем выбранные разделы: читаем каталог облака и сверяем локальные файлы…");summary.Text="Читаем выбранное облако и проверяем локальные файлы…";total.BeginOperation(summary.Text);
+            var inspected=toolsOnly?new ZipInspectionBatch():null;
             try
             {
                 var token=cancellation.Token;
                 bool allSoft=barsCatalog.Checked;
-                var selectedGroups=new HashSet<string>(new[]{"Библиотеки","Утилиты","Программы","Обои","SQL"}.Where(GroupSelected));
-                var files=await Task.Run(()=>cloud==BundleCloud.Google&&(selectedGroups.Contains("SQL")||toolsOnly)?(toolsOnly?cloudSource.ScanGoogleTools(token,Log):cloudSource.ScanGoogleSql(token,Log,allSoft)):cloudSource.Scan(cloud,token,Log,includeSoft:allSoft));
+                var selectedGroups=new HashSet<string>(new[]{"Запускатель","Библиотеки","Утилиты","Программы","Обои","SQL","Драйверы ККТ"}.Where(GroupSelected));
+                bool includeSoft=allSoft||selectedGroups.Contains("Драйверы ККТ");
+                var files=await Task.Run(()=>cloud==BundleCloud.Google&&(selectedGroups.Contains("SQL")||toolsOnly)?(toolsOnly?cloudSource.ScanGoogleTools(token,Log):cloudSource.ScanGoogleSql(token,Log,includeSoft)):cloudSource.Scan(cloud,token,Log,includeSoft:includeSoft));
                 token.ThrowIfCancellationRequested();
                 if(selectedGroups.Contains("SQL"))
                 {
@@ -483,9 +558,15 @@ namespace ServiceTool
                     &&(!toolsOnly||ToolPackage(f)!=null)).ToArray();
                 emptyToolCatalog=toolsOnly&&chosenFiles.Length==0;
                 var result=await Task.Run(()=>{
-                    var list=new List<Entry>();total.SetWork(chosenFiles.Length);
-                    foreach(var file in chosenFiles){var entry=CheckLocal(root,file,token);entry.Source=cloud;list.Add(entry);total.OperationReporter("Проверен файл: "+file.Path.TrimStart('/'));total.CompleteStep();
-                    }return list;
+                    total.SetWork(chosenFiles.Length);
+                    return ZipCheckBatch.Run(chosenFiles,ChecksZip,(file,checkToken)=>
+                    {
+                        var entry=CheckLocalWithInspection(root,file,checkToken,inspected);
+                        entry.Source=cloud;
+                        total.OperationReporter("Проверен файл: "+file.Path.TrimStart('/'));
+                        total.CompleteStep();
+                        return entry;
+                    },token).ToList();
                 });
                 var saved=BundleSession.Load(root);
                 if(!toolsOnly&&saved!=null&&saved.Count>0&&BrandMessageBox.Show(this,"Найдена сохранённая очередь. Восстановить выбор файлов, которые по-прежнему совпадают с актуальным источником?","Продолжение загрузки",MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes)
@@ -502,16 +583,16 @@ namespace ServiceTool
                     entries.AddRange(result);
                     scannedRoot=root;
                     verifiedCloud=cloud;
-                },result);
+                },result,inspected:inspected);
                 foreach(var entry in entries.Where(e=>!e.Done))Log(entry.File.Path.TrimStart('/')+": "+entry.State);
                 var differences=entries.Where(e=>!e.Done).Select(e=>new[]{e.File.Path.TrimStart('/'),e.State}).ToArray();
-                Log("Проверка завершена. Требуют внимания: "+differences.Length+"; актуальных файлов: "+entries.Count(e=>e.Done)+".");
+                Log("Проверка завершена. Требуют внимания: "+differences.Length+". Актуальных файлов: "+entries.Count(e=>e.Done)+".");
                 showResults = !toolsOnly&&differences.Length>0;
-                total.FinishOperation("Сверка завершена. Скачивание запускается отдельно.",success:true);summary.Text="Проверено: "+entries.Count+". На месте: "+entries.Count(e=>e.Done)+". К загрузке: "+entries.Count(e=>e.Selected)+". Защищено: "+entries.Count(e=>!e.Done&&!e.Allowed)+".";
+                total.FinishOperation("Сверка завершена. Скачивание запускается отдельно.",success:true);summary.Text="Проверено: "+entries.Count+". На месте: "+entries.Count(e=>e.Done)+". К загрузке: "+entries.Count(e=>e.Selected)+". Защищено: "+entries.Count(e=>!e.Done&&!e.Allowed&&!e.Failed)+". Ошибок: "+entries.Count(e=>e.Failed)+".";
                 RootAccepted=true;BundlePreferences.Save(root);
             }
             catch(Exception ex){emptyToolCatalog=false;summary.Text=cancellation.IsCancellationRequested?"Проверка отменена.":OperationMessage.FinishSentence("Не удалось проверить: "+ex.Message);total.Stage(summary.Text,failed:!cancellation.IsCancellationRequested,cancelled:cancellation.IsCancellationRequested);Log(summary.Text);suggestAlternative=!cancellation.IsCancellationRequested&&!(ex is ToolsReadException);}
-            finally{busy=false;cancellation.Dispose();cancellation=null;UpdateState();if(closeAfter)Close();}
+            finally{if(inspected!=null)inspected.Dispose();busy=false;cancellation.Dispose();cancellation=null;UpdateState();if(closeAfter)Close();}
             if(toolsOnly&&!forcedCloud.HasValue&&(emptyToolCatalog||suggestAlternative)&&!cancelRequested&&!closeAfter&&!IsDisposed)
             {
                 var other=cloud==BundleCloud.Google?BundleCloud.Yandex:BundleCloud.Google;
@@ -527,7 +608,8 @@ namespace ServiceTool
             if(!toolsOnly&&suggestAlternative&&!closeAfter&&BrandMessageBox.Show(this,"Не удалось проверить выбранное облако. Попробовать альтернативное?","Проверка комплекта",MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes)await Scan(cloud==BundleCloud.Google?BundleCloud.Yandex:BundleCloud.Google);
         }
         internal static string CloudName(BundleCloud cloud){return cloud==BundleCloud.Google?"Google Диск":"Яндекс Диск";}
-        internal static string AlternativeMessage(BundleCloud cloud,int remaining){return "Не удалось скачать часть файлов из "+CloudName(cloud)+".\r\n\r\nДокачать оставшиеся файлы ("+remaining+") из "+CloudName(cloud==BundleCloud.Google?BundleCloud.Yandex:BundleCloud.Google)+"?\r\n\r\nГотовые файлы сохранятся и не будут скачиваться заново. Недокачанные файлы продолжим с сохранённого места, если облако поддерживает докачку.";}
+        private static string CloudGenitive(BundleCloud cloud) { return cloud == BundleCloud.Google ? "Google Диска" : "Яндекс Диска"; }
+        internal static string AlternativeMessage(BundleCloud cloud,int remaining){return "Не удалось скачать часть файлов из "+CloudGenitive(cloud)+".\r\n\r\nДокачать оставшиеся файлы ("+remaining+") из "+CloudGenitive(cloud==BundleCloud.Google?BundleCloud.Yandex:BundleCloud.Google)+"?\r\n\r\nГотовые файлы сохранятся и не будут скачиваться заново. Недокачанные файлы продолжим с сохранённого места, если облако поддерживает докачку.";}
         internal static string FailedArchiveMessage(IEnumerable<string> names,bool damaged)
         {
             var files=names.ToArray();
@@ -546,8 +628,9 @@ namespace ServiceTool
                 {
                     if (queue.Count == 0 || worker >= workerLimit) return;
                     entry = queue.Dequeue();
-                    entry.State = "Скачивание";
+                    entry.State = DownloadTransfer.Receiving;
                     entry.ArchiveDamaged = false;
+                    entry.Failed = false;
                 }
                 var source = toolsOnly ? entry.Source : downloadCloud;
                 if (toolsOnly && alternative) source = source == BundleCloud.Google ? BundleCloud.Yandex : BundleCloud.Google;
@@ -583,12 +666,14 @@ namespace ServiceTool
                 {
                     bool stopped = token.IsCancellationRequested;
                     string detail = stopped ? "Передача остановлена; полученные данные сохранены." : "Готовые файлы не затронуты. Подробности: " + error.Message;
-                    Log("Не удалось скачать файл из " + CloudName(source) + ": " + entry.File.Path.TrimStart('/') + ". " + detail);
+                    Log("Не удалось скачать файл из " + CloudGenitive(source) + ": " + entry.File.Path.TrimStart('/') + ". " + detail);
                     BundleSession.Log(scannedRoot, entry.File.Path + ": " + (stopped ? "Прервано" : error.Message));
                     lock (sync)
                     {
                         entry.State = stopped ? "Приостановлено / прервано" : "Ошибка: " + error.Message;
                         entry.ArchiveDamaged = error is BundleArchiveException;
+                        entry.Failed = !stopped;
+                        entry.LocalFailure = !stopped && BundleTransfer.IsLocalStorageFailure(error);
                     }
                 }
             }
@@ -597,7 +682,8 @@ namespace ServiceTool
         async Task Download(BundleCloud? forcedCloud=null, bool alternativeAttempt=false)
         {
             if(busy||toolRead!=null||scannedRoot==null)return;BundleCloud downloadCloud;if(forcedCloud.HasValue)downloadCloud=forcedCloud.Value;else if(toolsOnly)downloadCloud=verifiedCloud;else using(var picker=new BundleCloudDialog(false)){if(await ModuleNavigation.ShowOwnedAsync(this, picker)!=DialogResult.OK)return;downloadCloud=picker.Cloud;}
-            var selected=entries.Where(e=>e.Selected&&e.Allowed&&!e.Done).ToList();if(selected.Count==0)return;
+            var selected=entries.Where(e=>e.Selected&&e.Allowed&&!e.Done&&(!alternativeAttempt||!e.LocalFailure)).ToList();if(selected.Count==0)return;
+            foreach (var entry in selected) entry.LocalFailure = false;
             if(!toolsOnly&&BrandMessageBox.Show(this,"Скачать "+selected.Count+" файлов ("+SizeText(selected.Sum(e=>e.File.Size))+")?\r\nУстановщики не будут запущены.","Скачать комплект",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
             var replacements=selected.Where(e=>e.OriginalHash!=null).ToArray();
             if(replacements.Length>0&&BrandMessageBox.Show(this,(toolsOnly?"Заменить выбранные локальные архивы (":"Заменить отличающиеся локальные установщики (")+replacements.Length+")?\r\n"+String.Join("\r\n",replacements.Take(6).Select(e=>e.File.Path)),toolsOnly?"Замена архивов":"Замена установщиков",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
@@ -608,7 +694,7 @@ namespace ServiceTool
                 catch (IOException error) { summary.Text = error.Message; Log(error.Message); return; }
                 catch (UnauthorizedAccessException error) { summary.Text = error.Message; Log(error.Message); return; }
             }
-            Log("Начинаем загрузку из "+CloudName(downloadCloud)+". В очереди: "+selected.Count+" файлов. Уже готовые файлы повторно не скачиваем.");
+            Log("Начинаем загрузку из "+CloudGenitive(downloadCloud)+". В очереди файлов: "+selected.Count+". Уже готовые файлы повторно не скачиваем.");
             busy=true;downloading=true;preparingDownload=true;cancelRequested=false;paused=false;batch=selected;receivedBytes=0;started=DateTime.UtcNow;UpdateState();
             try
             {
@@ -621,7 +707,7 @@ namespace ServiceTool
                     foreach(var mirror in selected.Select(entry=>entry.Source==BundleCloud.Google?BundleCloud.Yandex:BundleCloud.Google).Distinct())
                     {
                         try{await Task.Run(()=>cloudSource.Scan(mirror,cancellation.Token,Log,selected.Select(e=>e.File).ToList()));}
-                        catch(Exception ex){cancellation.Token.ThrowIfCancellationRequested();Log("Не удалось обновить каталог "+CloudName(mirror)+": "+ex.Message);}
+                        catch(Exception ex){cancellation.Token.ThrowIfCancellationRequested();Log("Не удалось обновить каталог источника «"+CloudName(mirror)+"»: "+ex.Message);}
                     }
                 }
                 else if(alternativeAttempt||!cloudSource.Ready(downloadCloud)||selected.Any(entry=>
@@ -658,16 +744,18 @@ namespace ServiceTool
                 Log(summary.Text);
             }
             catch(OperationCanceledException){summary.Text="Загрузка отменена.";total.Stage(summary.Text,cancelled:true);Log(summary.Text);}
-            catch(Exception ex){summary.Text=OperationMessage.FinishSentence("Загрузка не завершена: "+ex.Message);total.Stage(summary.Text,failed:true);Log(summary.Text);}
+            catch(Exception ex){if(BundleTransfer.IsLocalStorageFailure(ex))foreach(var entry in selected.Where(e=>!e.Done))entry.LocalFailure=true;summary.Text=OperationMessage.FinishSentence("Загрузка не завершена: "+ex.Message);total.Stage(summary.Text,failed:true);Log(summary.Text);}
             finally{busy=false;downloading=false;preparingDownload=false;paused=false;pause.Text="Пауза";if(cancellation!=null){cancellation.Dispose();cancellation=null;}UpdateState();if(closeAfter)Close();}
             int remaining=selected.Count(e=>!e.Done);
             if(!cancelRequested&&!closeAfter&&!IsDisposed&&remaining>0)
             {
-                Log("Загрузка из "+CloudName(downloadCloud)+" завершена не полностью. Готово: "+selected.Count(e=>e.Done)+"; осталось: "+remaining+". Готовые файлы сохранены.");
-                if(!alternativeAttempt&&!toolsOnly&&selected.Any(entry=>!entry.Done&&entry.File.Sha256!=null))
+                Log("Загрузка из "+CloudGenitive(downloadCloud)+" завершена не полностью. Готово: "+selected.Count(e=>e.Done)+". Осталось: "+remaining+". Готовые файлы сохранены.");
+                var mirrorCandidates = selected.Where(entry => !entry.Done && !entry.LocalFailure).ToArray();
+                if (mirrorCandidates.Length == 0) return;
+                if(!alternativeAttempt&&!toolsOnly&&mirrorCandidates.Any(entry=>entry.File.Sha256!=null))
                 {
                     var other=downloadCloud==BundleCloud.Google?BundleCloud.Yandex:BundleCloud.Google;
-                    if(BrandMessageBox.Show(this,AlternativeMessage(downloadCloud,remaining),"Докачать из другого облака?",MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes)
+                    if(BrandMessageBox.Show(this,AlternativeMessage(downloadCloud,mirrorCandidates.Length),"Докачать из другого облака?",MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes)
                     {Log("По вашему выбору переключаемся на "+CloudName(other)+". Проверим копии оставшихся файлов и докачаем только их.");await Download(other,true);}
                     else Log("Вы оставили текущий источник. Готовые файлы сохранены. Загрузку остальных можно повторить позже.");
                 }
@@ -675,7 +763,7 @@ namespace ServiceTool
                 else if(toolsOnly)
                 {
                     var other=downloadCloud==BundleCloud.Google?BundleCloud.Yandex:BundleCloud.Google;
-                    var failed=selected.Where(entry=>!entry.Done).ToArray();
+                    var failed=mirrorCandidates;
                     string message=FailedArchiveMessage(
                         failed.Select(entry=>Path.GetFileName(entry.File.Path)),
                         failed.All(entry=>entry.ArchiveDamaged));
@@ -703,7 +791,7 @@ namespace ServiceTool
                     var active=batch.FirstOrDefault(e=>!e.Done&&e.State!=null);
                     bool failed=batch.Any(e=>e.State!=null&&e.State.StartsWith("Ошибка"));
                     string stage=paused?"Пауза":cancelRequested?"Загрузка отменена":complete?"Готово":active==null?"Подготовка…":active.State;
-                    if(stage=="Скачивание")stage="Скачиваем файлы, готово "+batch.Count(e=>e.Done)+" из "+batch.Count+"…";
+                    if(stage==DownloadTransfer.Receiving)stage="Скачиваем файлы, готово "+batch.Count(e=>e.Done)+" из "+batch.Count+"…";
                     total.Report(new TransferProgress{Key="Комплект",NetworkBytes=Interlocked.Read(ref receivedBytes),Stage=stage,File=active==null?"":active.File.Path.TrimStart('/'),Bytes=bytes,Total=size,Complete=complete,Paused=paused&&!cancelRequested,Cancelled=cancelRequested&&!complete,Active=!cancelRequested&&!complete,Failed=failed&&!complete});
                 }
             }

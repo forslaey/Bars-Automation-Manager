@@ -1,8 +1,167 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
 namespace ServiceTool
 {
     internal static class BarsFolderPermissions
     {
+        private sealed class Audit
+        {
+            internal int Checked, Restricted, Errors, Skipped;
+            internal readonly List<string> Issues = new List<string>();
+            internal void Note(string message)
+            {
+                if (Issues.Count < 10) Issues.Add(message);
+            }
+        }
+
+        internal static LibraryInstallResult Query(IEnumerable<string> fixtureRoots = null)
+        {
+            var audit = new Audit();
+            var roots = fixtureRoots == null ? FindRoots(audit) : fixtureRoots.Select(path => new DirectoryInfo(path)).ToList();
+            var text = new StringBuilder().AppendLine("Count=" + roots.Count);
+            for (int i = 0; i < roots.Count; i++)
+            {
+                text.AppendLine("Root." + i + "=" + roots[i].FullName);
+                AuditTree(roots[i], audit);
+            }
+            for (int i = 0; i < audit.Issues.Count; i++) text.AppendLine("Issue." + i + "=" + audit.Issues[i]);
+            text.AppendLine("Checked=" + audit.Checked).AppendLine("Restricted=" + audit.Restricted)
+                .AppendLine("Errors=" + audit.Errors).AppendLine("Skipped=" + audit.Skipped);
+            return new LibraryInstallResult { ExitCode = 0, Message = text.ToString(), State = LibraryState.Unknown };
+        }
+
+        private static List<DirectoryInfo> FindRoots(Audit audit)
+        {
+            var roots = new List<DirectoryInfo>();
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                LibraryCancellation.Check();
+                try
+                {
+                    var type = drive.DriveType;
+                    if (type != DriveType.Fixed || !drive.IsReady) continue;
+                    string format = null;
+                    foreach (string name in new[] { "DataKrat", "Bars" })
+                    {
+                        var folder = new DirectoryInfo(Path.Combine(drive.RootDirectory.FullName, name));
+                        FileAttributes attributes;
+                        try { attributes = File.GetAttributes(folder.FullName); }
+                        catch (FileNotFoundException) { continue; }
+                        catch (DirectoryNotFoundException) { continue; }
+                        if ((attributes & FileAttributes.Directory) == 0) continue;
+                        if ((attributes & FileAttributes.ReparsePoint) != 0)
+                        {
+                            audit.Skipped++;
+                            audit.Note("Пропущена ссылка: " + folder.FullName);
+                        }
+                        else
+                        {
+                            if (format == null) format = drive.DriveFormat;
+                            if (format.Equals("NTFS", StringComparison.OrdinalIgnoreCase) || format.Equals("ReFS", StringComparison.OrdinalIgnoreCase))
+                                roots.Add(folder);
+                            else
+                            {
+                                audit.Skipped++;
+                                audit.Note("Разрешения Windows не поддерживаются: " + folder.FullName + " (" + format + ")");
+                            }
+                        }
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (!ReadError(error)) throw;
+                    audit.Errors++;
+                    audit.Note("Не удалось проверить диск " + drive.Name + ": " + error.Message);
+                }
+            }
+            return roots;
+        }
+
+        private static void AuditTree(DirectoryInfo root, Audit audit)
+        {
+            var pending = new Stack<FileSystemInfo>();
+            pending.Push(root);
+            while (pending.Count != 0)
+            {
+                LibraryCancellation.Check();
+                var item = pending.Pop();
+                var folder = item as DirectoryInfo;
+                try
+                {
+                    if ((item.Attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        audit.Skipped++;
+                        audit.Note("Пропущена ссылка: " + item.FullName);
+                        continue;
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (!ReadError(error)) throw;
+                    audit.Errors++;
+                    continue;
+                }
+                try
+                {
+                    var acl = folder != null ? (FileSystemSecurity)folder.GetAccessControl(AccessControlSections.Access)
+                        : ((FileInfo)item).GetAccessControl(AccessControlSections.Access);
+                    bool fullAccess = FullAccess(acl);
+                    audit.Checked++;
+                    if (!fullAccess)
+                    {
+                        audit.Restricted++;
+                        audit.Note("Полный доступ не подтверждён: " + item.FullName);
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (!ReadError(error)) throw;
+                    audit.Errors++;
+                }
+                if (folder == null) continue;
+                try
+                {
+                    foreach (var child in folder.EnumerateFileSystemInfos())
+                    {
+                        LibraryCancellation.Check();
+                        pending.Push(child);
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (!ReadError(error)) throw;
+                    audit.Errors++;
+                }
+            }
+        }
+
+        private static bool FullAccess(FileSystemSecurity acl)
+        {
+            int allowed = 0;
+            foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                if (rule.AccessControlType == AccessControlType.Deny) return false;
+                if ((rule.FileSystemRights & FileSystemRights.FullControl) != FileSystemRights.FullControl ||
+                    (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
+                switch (rule.IdentityReference.Value)
+                {
+                    case "S-1-5-32-545": allowed |= 1; break;
+                    case "S-1-5-32-544": allowed |= 2; break;
+                    case "S-1-5-18": allowed |= 4; break;
+                }
+            }
+            return allowed == 7;
+        }
+
+        private static bool ReadError(Exception error)
+        { return error is IOException || error is UnauthorizedAccessException || error is SecurityException; }
+
         internal static string Script(bool apply)
         {
             return @"$ErrorActionPreference='Stop';
@@ -15,7 +174,7 @@ $roots=New-Object 'System.Collections.Generic.List[string]';
 foreach($drive in [IO.DriveInfo]::GetDrives()){
  Assert-BarsFolderNotCancelled;
  try{
-  if(-not $drive.IsReady -or $drive.DriveType -notin @([IO.DriveType]::Fixed,[IO.DriveType]::Removable)){continue}
+  if($drive.DriveType -ne [IO.DriveType]::Fixed -or -not $drive.IsReady){continue}
   foreach($name in @('DataKrat','Bars')){
    $path=Join-Path $drive.RootDirectory.FullName $name;
    if(-not [IO.Directory]::Exists($path)){continue}

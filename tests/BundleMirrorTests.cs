@@ -10,6 +10,13 @@ namespace ServiceTool
   [STAThread]static int Main(){try{
    var link=GoogleBundleSource.ConfirmationLink("<form action=\"https://drive.usercontent.google.com/download\"><input name=\"id\" value=\"abc\"><input name=\"confirm\" value=\"a&amp;b\"></form>");Check(link.Query.Contains("a%26b"),"Google confirmation safely encoded");bool unsafeLink=false;try{GoogleBundleSource.ConfirmationLink("<form action=\"https://evil.test/download\"><input name=\"id\" value=\"x\"></form>");}catch(System.IO.IOException){unsafeLink=true;}Check(unsafeLink,"Foreign confirmation host denied");
    var baseline=BundleCloudSource.Baseline();Check(baseline.Count>0&&baseline.All(f=>f.Path!=null&&f.Sha256.Length==64)&&new[]{"Библиотеки","Утилиты","Программы","Запускатель","Обои","SQL"}.All(group=>baseline.Any(f=>f.Group==group)),"Embedded hash manifest complete");
+    var changed = new BundleRemoteFile {Path="/_libraries/DevExpress_22.1.25.7z", Size=42, Sha256=new string('a',64)};
+    var latest = BundleCloudSource.ReferenceOrBaseline(
+        () => new System.Collections.Generic.List<BundleRemoteFile> {changed}, System.Threading.CancellationToken.None, null);
+    Check(latest.Single()==changed,"Google mirror uses the new reference file and digest from the live catalog");
+    var previous = BundleCloudSource.ReferenceOrBaseline(
+        () => { throw new System.Net.WebException(); }, System.Threading.CancellationToken.None, null);
+    Check(previous.Count==baseline.Count,"The embedded reference is the offline fallback");
    var sqlNames=BundleSqlFolders.Names(baseline);
    Check(sqlNames.Any(name=>name.Contains("2025"))&&sqlNames.Contains("SQL Server Management Studio"),"SQL package folders discovered from catalog");
    Check(BundleSqlFolders.Name(new BundleRemoteFile{Path="/_soft/_SQL/SSMS/Offline/setup.exe"})=="SSMS","Nested files stay in top-level package");
@@ -83,6 +90,22 @@ namespace ServiceTool
     confirm.Close();
    }
    string html="window['_DRIVE_ivd'] = '[[[\"abc\",[\"parent\"],\"file.txt\",\"text/plain\",0,null,0,0,0,0,0,null,null,10]],null,null]';";Check(GoogleBundleSource.Parse(html).Length==1,"Public Google listing parser");
+   var expectedWallpaper = new BundleRemoteFile {Path="/_wallpers/КСО/51.png",Size=8,Sha256=new string('b',64)};
+   var confirmedWallpaper = new System.Collections.Generic.Dictionary<string,BundleRemoteFile>(StringComparer.OrdinalIgnoreCase) {{expectedWallpaper.Path,expectedWallpaper}};
+   var first = new object[16]; first[0]="first"; first[2]="01.png"; first[13]=7L;
+   string embedded = @"<div class=""flip-entry"" id=""entry-first""><div class=""flip-entry-title"">01.png</div>"
+       + @"<div class=""flip-entry"" id=""entry-extra""><div class=""flip-entry-title"">51.png</div>";
+   var recovered = GoogleBundleSource.CompletePublicPage(new object[]{first}, embedded, "/_wallpers/КСО", confirmedWallpaper);
+   Check(recovered.Length==2 && (string)((object[])recovered[1])[0]=="extra" && (long)((object[])recovered[1])[13]==8L,
+       "Google supplemental entries preserve checked length and avoid duplicates");
+   var hidden = new System.Collections.Generic.Dictionary<string,object> {{"type","file"},{"path","/fiLinn.zip"},{"size",8L},{"sha256",new string('b',64)}};
+   var items = new System.Collections.Generic.Dictionary<string,object> {{"total",1},{"offset",0},{"limit",100},{"items",new object[0]}};
+   var publicPage = new System.Collections.Generic.Dictionary<string,object> {{"_embedded",items}};
+   var repaired = YandexBundleSource.ScanPages("/",null,(directory,offset)=>publicPage,System.Threading.CancellationToken.None,
+       directory=>new[]{"/fiLinn.zip"},path=>hidden);
+   Check(repaired.Count==1 && repaired[0].Path=="/fiLinn.zip" && repaired[0].Sha256==new string('b',64),
+       "A missing Yandex slot is filled from exact-path metadata");
+
    var encodedName=GoogleBundleSource.Parse(@"window['_DRIVE_ivd'] = '[[[\x22PAY\\u0026GO.apk\x22]],null,null]';");
    Check((string)((object[])encodedName.Single())[0]=="PAY&GO.apk","Google JavaScript and JSON escapes are decoded separately");
    Check(GoogleBundleSource.Parse("window['_DRIVE_ivd'] = '[null,null,null]';").Length==0,"Empty public folder is a valid listing");
@@ -104,7 +127,15 @@ namespace ServiceTool
    Check(independent.TransferId == sameIndependent.TransferId && independent.TransferId != revisedIndependent.TransferId,
        "Google revision keeps resume identity across scans and invalidates changed files");
    using(var check=new BundleCloudDialog(true)){var choices=Children(check).OfType<BrandCheckBox>().ToArray();choices[1].Checked=true;Check(choices.All(c=>c.Checked),"Both clouds allowed for checking");}
-   using(var download=new BundleCloudDialog(false)){var choices=Children(download).OfType<BrandCheckBox>().ToArray();choices[1].Checked=true;Check(!choices[0].Checked&&choices[1].Checked,"Download cloud exclusive");}
+   using(var download=new BundleCloudDialog(false)){
+    download.Show();Application.DoEvents();
+    var choices=Children(download).OfType<BrandRadioButton>().ToArray();
+    Check(choices.Length==2&&choices[0].Checked,"Download uses radio buttons and starts on Yandex");
+    choices[1].PerformClick();
+    Check(!choices[0].Checked&&choices[1].Checked,"Download cloud exclusive");
+    choices[1].PerformClick();
+    Check(choices[1].Checked,"Repeating a click does not clear a radio button");
+   }
    var item=new BundleDifferenceItem {Path="missing.exe",State="Нет в папке",Allowed=true,Selected=true};using(var result=new BundleDifferencesForm(new[]{item})){result.Show();Application.DoEvents();var grid=Children(result).OfType<ServiceGrid>().Single();typeof(DataGridView).GetMethod("OnCellMouseDown",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic,null,new[]{typeof(DataGridViewCellMouseEventArgs)},null).Invoke(grid,new object[]{new DataGridViewCellMouseEventArgs(1,0,0,0,new MouseEventArgs(MouseButtons.Left,1,0,0,0))});Check(!item.Selected,"Whole row toggles saved selection");}
    using(var bundle=new BundleDownloadForm()){
     var flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
@@ -163,7 +194,7 @@ namespace ServiceTool
     Check(pause.Enabled,"Pause enabled for the transfer phase");
    }
    var source=new BundleCloudSource();source.GoogleFiles=new System.Collections.Generic.List<BundleRemoteFile>{new BundleRemoteFile {Path="/a",Size=10,Sha256=new string('a',64)}};Check(!source.Contains(BundleCloud.Google,new BundleRemoteFile {Path="/a",Size=10,Sha256=new string('b',64)}),"Mirror mismatch cannot reuse part");
-   Check(BundleDownloadForm.AlternativeMessage(BundleCloud.Yandex,3).Contains("Google Диск")&&BundleDownloadForm.AlternativeMessage(BundleCloud.Google,3).Contains("Яндекс Диск"),"Both fallback directions named");
+   Check(BundleDownloadForm.AlternativeMessage(BundleCloud.Yandex,3).Contains("из Google Диска")&&BundleDownloadForm.AlternativeMessage(BundleCloud.Google,3).Contains("из Яндекс Диска"),"Both fallback directions named");
    Check(BundleDownloadForm.AlternativeMessage(BundleCloud.Yandex,3).Contains("не будут скачиваться заново"),"Completed files explanation");
    Console.WriteLine("PASS: "+count+" mirror/parser/cloud choice/result selection checks. No network.");return 0;
   }catch(Exception ex){Console.Error.WriteLine(ex);return 1;}}

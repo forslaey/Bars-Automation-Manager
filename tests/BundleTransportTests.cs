@@ -18,9 +18,31 @@ namespace ServiceTool
    try
    {
     foreach(string mode in new[]{"full","range","ignore","retry","short","malformed","bad"})Run(mode);
+    CheckLocalLock();
     Console.WriteLine("PASS: "+count+" loopback transport checks (full, resume, ignored Range, retry, bad hash). No installers.");return 0;
    }catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
   }
+  static void CheckLocalLock()
+  {
+   string root=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"transport-lock-"+Guid.NewGuid().ToString("N"));
+   var file=new BundleRemoteFile {Path="/fixture.bin",Size=2,TransferId="locked"};
+   string cache=SoftwarePartialDownload.Cache(root,String.Join("|",file.Path,file.TransferId,file.Size));
+   Directory.CreateDirectory(cache);
+   int requests=0, retries=0;
+   var transfer=new BundleTransfer((item,token)=>{requests++;return new Uri("http://127.0.0.1:1/fixture");});
+   using(var handle=File.Open(Path.Combine(cache,"download.lock"),FileMode.Create,FileAccess.ReadWrite,FileShare.None))
+   {
+    bool localFailure=false;
+    try
+    {
+     transfer.Download(file,root,null,_=>{},CancellationToken.None,null,
+      stage=>{if(stage.StartsWith("Повтор")||stage=="Ожидание повтора")retries++;});
+    }
+    catch(IOException error) { localFailure=!(error is BundleTransientException)&&BundleTransfer.IsLocalStorageFailure(error); }
+    Check(localFailure&&requests==0&&retries==0,"A locked local cache stops without network requests or retries");
+   }
+  }
+
   static void Run(string mode)
   {
    byte[] data=Enumerable.Range(0,65536).Select(i=>(byte)(i%251)).ToArray();

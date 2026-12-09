@@ -237,7 +237,7 @@ namespace ServiceTool
                 ComboBox scope = DialogField<ComboBox>(dialog, "scope");
                 TableLayoutPanel dates = DialogField<TableLayoutPanel>(dialog, "dates");
                 Assert(dialog.Text == "Сбор логов", "date dialog uses the requested title (dark=" + dark + ")");
-                Assert(((Button)dialog.AcceptButton).Text == "Выбрать путь...",
+                Assert(((Button)dialog.AcceptButton).Text == "Выбрать путь…",
                     "date dialog describes choosing a destination path (dark=" + dark + ")");
                 VerifyDialogButtons(dialog, dark);
                 Assert(scope.SelectedIndex == 0, "Today is preselected when present");

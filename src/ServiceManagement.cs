@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -17,6 +17,7 @@ namespace ServiceTool
         private const int InvalidParameter = 87;
         private const int Timeout = 1460;
         private const int WaitMilliseconds = 30000;
+        internal const int RestartStopFailure = 0x10000, RestartStartFailure = 0x20000;
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
         internal sealed class ManagementRequest
@@ -152,7 +153,7 @@ namespace ServiceTool
                 if (ch < 32 || ch == '/' || ch == '\\')
                     throw new ArgumentException("Некорректное системное имя службы.", "serviceName");
             StrictUtf8.GetByteCount(serviceName);
-            if(action=="delete-matching"){DecodeExpectedExecutable(mode);return;}
+            if(action=="delete-matching" || action=="restart-matching" || action=="start-matching"){DecodeExpectedExecutable(mode);return;}
             if ((action == "start" || action == "stop" || action == "delete") && mode == "none") return;
             if (action == "startup" && (mode == "auto" || mode == "auto-delayed" || mode == "manual" || mode == "disabled")) return;
             throw new ArgumentException("Недопустимое действие или режим запуска службы.");
@@ -175,6 +176,8 @@ namespace ServiceTool
                 uint access = action == "startup" ? 0x0001u | 0x0002u :
                     0x0004u | (action == "start" ? 0x0010u|0x0001u : 0x0020u) |
                     (action=="delete"?0x00010000u:action=="delete-matching"?0x00010000u|0x0001u:0u);
+                if (action == "start-matching") access = 0x0001u | 0x0004u | 0x0010u;
+                if (action == "restart-matching") access = 0x0001u | 0x0004u | 0x0010u | 0x0020u;
                 service = OpenService(scm, serviceName, access);
                 if (service == IntPtr.Zero) throw NativeError();
                 if (action == "startup")
@@ -189,6 +192,21 @@ namespace ServiceTool
                         delegate(uint value) { WriteStartType(service, value); },
                         delegate(bool value) { WriteDelayed(service, value); },
                         delegate { return ReadStartup(service); });
+                }
+                else if (action == "start-matching")
+                {
+                    if (!ExecutablePaths.Matches(ReadBinaryPath(service), DecodeExpectedExecutable(mode))) throw new Win32Exception(1061);
+                    ChangeRunningState(service, true, false);
+                }
+                else if (action == "restart-matching")
+                {
+                    string expected = DecodeExpectedExecutable(mode);
+                    if (!ExecutablePaths.Matches(ReadBinaryPath(service), expected)) throw new Win32Exception(1061);
+                    var state = ReadStatus(service);
+                    if (state.CurrentState != 4 || (state.ControlsAccepted & 1) == 0)
+                        throw new Win32Exception(1061);
+                    if (ReadStartup(service).StartType == 4) throw new Win32Exception(1058);
+                    RestartRunningService(start => ChangeRunningState(service, start, false));
                 }
                 else
                 {
@@ -288,13 +306,22 @@ namespace ServiceTool
             return state == 4 || state == 7 ? RunningStep.Stop : RunningStep.Invalid;
         }
 
-        private static void ChangeRunningState(IntPtr service, bool start)
+        internal static void RestartRunningService(Action<bool> changeState)
+        {
+            try { changeState(false); }
+            catch (Win32Exception error) { throw new Win32Exception(RestartStopFailure | (error.NativeErrorCode & 0xffff)); }
+            try { changeState(true); }
+            catch (Win32Exception error) { throw new Win32Exception(RestartStartFailure | (error.NativeErrorCode & 0xffff)); }
+        }
+
+        private static void ChangeRunningState(IntPtr service, bool start, bool prepareConfiguration = true)
         {
             var clock = Stopwatch.StartNew();
             bool commandSent = false;
             while (true)
             {
                 ServiceStatusProcess state = ReadStatus(service);
+                if (start && state.CurrentState == 2) commandSent = true;
                 if (start && commandSent && state.CurrentState == 1)
                     throw new Win32Exception(state.Win32ExitCode != 0 ? checked((int)state.Win32ExitCode) : 1067);
                 RunningStep next = NextRunningStep(state.CurrentState, start, commandSent);
@@ -303,7 +330,7 @@ namespace ServiceTool
                 if (next == RunningStep.Invalid) throw new Win32Exception(1061);
                 if (next == RunningStep.Start)
                 {
-                    PrepareServiceConfiguration(service);
+                    if (prepareConfiguration) PrepareServiceConfiguration(service);
                     if (!StartService(service, 0, IntPtr.Zero))
                     {
                         int error = Marshal.GetLastWin32Error();

@@ -10,9 +10,13 @@
     [string]$ReferenceAssemblies,
     [switch]$InitializeServiceToolsPassword,
     [string]$WorkstationTemplateCertificateThumbprint,
-    [string]$CashDeskKeyFile
+    [string]$CashDeskKeyFile,
+    [switch]$PublicBuild
 )
 $ErrorActionPreference = 'Stop'
+if ($PublicBuild -and [IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\') -eq 'C:\ServiceManager3000\releases') {
+    throw 'Для публичной сборки выбери папку отдельно от внутренних выпусков.'
+}
 $project = Split-Path -Parent $PSScriptRoot
 $localTools = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Codex'
 $localRust = Join-Path $localTools 'bars-rust-toolchain'
@@ -33,7 +37,15 @@ try {
         $env:RUSTUP_HOME = Join-Path $localRust 'rustup'
         $env:CARGO_HOME = Join-Path $localRust 'cargo'
     }
-    $options = @{OutputDirectory=$stage; Sign=$Sign; CertificateThumbprint=$CertificateThumbprint; TimestampServer=$TimestampServer; EmbedWorkstationSettings=$EmbedWorkstationSettings; WorkstationTemplate=$WorkstationTemplate; ReferenceAssemblies=$ReferenceAssemblies; InitializeServiceToolsPassword=$InitializeServiceToolsPassword; WorkstationTemplateCertificateThumbprint=$WorkstationTemplateCertificateThumbprint}
+    $env:CARGO_TARGET_DIR = Join-Path $stage 'target'
+    $env:RUSTFLAGS = '-Clinker=rust-lld -Clink-self-contained=yes'
+    & $Cargo build --manifest-path (Join-Path $PSScriptRoot 'ZipCrc\Cargo.toml') --target x86_64-pc-windows-gnu --release --locked
+    if ($LASTEXITCODE) { throw 'Ошибка сборки библиотеки CRC ZIP.' }
+    $zipCrc = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-gnu\release\bars_zip_crc.dll'
+    if ($Sign) {
+        & (Join-Path $PSScriptRoot 'Sign-File.ps1') -FilePath $zipCrc -CertificateThumbprint $CertificateThumbprint -TimestampServer $TimestampServer
+    }
+    $options = @{OutputDirectory=$stage; Sign=$Sign; CertificateThumbprint=$CertificateThumbprint; TimestampServer=$TimestampServer; EmbedWorkstationSettings=$EmbedWorkstationSettings; WorkstationTemplate=$WorkstationTemplate; ReferenceAssemblies=$ReferenceAssemblies; InitializeServiceToolsPassword=$InitializeServiceToolsPassword; WorkstationTemplateCertificateThumbprint=$WorkstationTemplateCertificateThumbprint; PublicBuild=$PublicBuild; ZipCrcLibrary=$zipCrc}
     if ($CashDeskKeyFile) { $options.CashDeskKeyFile = $CashDeskKeyFile }
     & (Join-Path $project 'Build.ps1') @options
     $manager = Get-ChildItem -LiteralPath $stage -Filter 'Bars.Automation.Manager.*.exe' | Select-Object -First 1
@@ -42,7 +54,6 @@ try {
     & $ResourceCompiler -arch amd64 -ico (Join-Path $project 'assets\Bars.ico') -o $resource
     if ($LASTEXITCODE) { throw 'Ошибка сборки значка.' }
     $env:BARS_EMBEDDED_MANAGER = $manager.FullName
-    $env:CARGO_TARGET_DIR = Join-Path $stage 'target'
     $env:RUSTFLAGS = '-Clinker=rust-lld -Clink-self-contained=yes -Clink-arg=' + $resource
     & $Cargo build --manifest-path (Join-Path $PSScriptRoot 'RustLauncher\Cargo.toml') --target x86_64-pc-windows-gnu --release --locked
     if ($LASTEXITCODE) { throw 'Ошибка сборки запускателя Rust.' }

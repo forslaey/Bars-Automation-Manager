@@ -22,7 +22,7 @@ namespace ServiceTool {
     string script=InitialSystemSettings.Script(mode,group);File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,mode+"-"+group+".ps1"),script,new System.Text.UTF8Encoding(true));
     Check(!script.Contains("Stop-Service")&&!script.Contains("shutdown")&&!script.Contains("Add-LocalGroupMember"),"No implicit service stopping, restart, membership changes");
     if(mode=="query")Check(!script.Contains("Set-MpPreference")&&!script.Contains("Set-NetFirewallProfile")&&!script.Contains("/configure"),"Query does not apply settings");
-    if(group=="firewall"&&mode!="query")Check(script.Contains("Domain,Private,Public")&&script.Contains("ActiveStore"),"All profiles checked effectively");
+    if(group=="firewall"&&mode!="query")Check(script.Contains("$firewallNames=@('Domain','Private','Public')")&&script.Contains("ActiveStore"),"All profiles checked effectively");
    }
    foreach(string mode in new[]{"query","apply"})File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,mode+"-folders.ps1"),InitialSystemSettings.Script(mode,"folders"),new System.Text.UTF8Encoding(true));
    string folderScript=InitialSystemSettings.Script("apply","folders");Check(folderScript.Contains("S-1-5-32-545")&&folderScript.Contains("FullControl")&&folderScript.Contains("ReparsePoint"),"Users full control and reparse point exclusion");
@@ -36,8 +36,7 @@ namespace ServiceTool {
    Check(SoftwareMaintenance.MachineSettings("chrome").Length==0,"Chrome never cleans RuDesktop settings");
    Check(!SoftwareDetection.ShouldInstall(new SoftwareCheck{State=LibraryState.Installed,Version=chrome.Version},chrome),"Equal Chrome skipped");
    string msi=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,chrome.File);if(File.Exists(msi)){var actual=SoftwareCatalog.Describe("chrome",msi,"fixture read only");Check(actual.Architecture=="x64"&&actual.Version==chrome.Version,"Actual Google MSI metadata");SoftwareTrust.Verify(actual,false);Check(true,"Actual Google signature verified");}
-   Environment.SetEnvironmentVariable(BarsWorkstationSettings.RemotePassword, "FixtureStandard123!");
-   foreach(bool dark in new[]{false,true})foreach(string id in new[]{"anydesk","rudesktop"})using(var dialog=new SoftwareRemoteDialog(ThemePalette.Create(dark),null,id)){
+   foreach(bool dark in new[]{false,true})foreach(string id in new[]{"anydesk","rudesktop"})using(var dialog=new SoftwareRemoteDialog(ThemePalette.Create(dark),null,id,initialPassword:()=>"FixtureStandard123!")){
     Show(dialog);var input=Field<BrandTextBox>(dialog,"input");var confirmation=Field<BrandTextBox>(dialog,"confirmation");
     Check(input.Text.Length==0&&confirmation.Text.Length==0&&dialog.Password==null,"Password starts empty");
     input.Text="custom123";confirmation.Text="custom123";
@@ -48,7 +47,7 @@ namespace ServiceTool {
     Check(!input.Enabled&&!confirmation.Enabled&&All(dialog).OfType<PasswordEyeButton>().All(eye=>!eye.Enabled)&&((Control)dialog.AcceptButton).Enabled,"Standard option disables manual fields and eyes");
     standard.Checked=false;
     Check(input.Enabled&&confirmation.Enabled&&input.Text=="custom123"&&confirmation.Text=="custom123","Manual fields restore their values");
-    using(var preset=new SoftwareRemoteDialog(ThemePalette.Create(dark),null,id))
+    using(var preset=new SoftwareRemoteDialog(ThemePalette.Create(dark),null,id,initialPassword:()=>"FixtureStandard123!"))
     {
      Show(preset);
      All(preset).OfType<BrandCheckBox>().Single().Checked=true;

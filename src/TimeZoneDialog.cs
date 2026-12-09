@@ -44,7 +44,7 @@ namespace ServiceTool
                 DialogResult = DialogResult.OK;
             };
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-            ModuleNavigation.StandardFooter(footer, cancel, apply);
+            ModuleNavigation.StandardFooter(footer, apply, cancel);
             layout.Controls.Add(zones, 0, 0);
             layout.Controls.Add(footer, 0, 1);
             Controls.Add(layout);

@@ -34,6 +34,7 @@ namespace ServiceTool
             get
             {
                 if (IsSqlPath(Path)) return "SQL";
+                if (IsBranch(Path, "/_soft/_Drivers")) return "Драйверы ККТ";
                 const string softwareRoot = "/_soft/";
                 if (Path.StartsWith(softwareRoot, StringComparison.OrdinalIgnoreCase))
                     return Path.IndexOf('/', softwareRoot.Length) < 0 && !IsBarsPackage(Path)
@@ -72,11 +73,15 @@ namespace ServiceTool
         }
         internal static string Hash(string file,CancellationToken token)
         {
-            using(var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read))using(var hash=SHA256.Create())
+            using(var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read))return HashStream(input,token);
+        }
+        internal static string HashStream(Stream input,CancellationToken token)
+        {
+            using(var hash=SHA256.Create())
             {
                 var buffer=new byte[128*1024];int count;
                 while((count=input.Read(buffer,0,buffer.Length))>0){token.ThrowIfCancellationRequested();hash.TransformBlock(buffer,0,count,buffer,0);}
-                hash.TransformFinalBlock(buffer,0,0);return BitConverter.ToString(hash.Hash).Replace("-","").ToLowerInvariant();
+                token.ThrowIfCancellationRequested();hash.TransformFinalBlock(buffer,0,0);return BitConverter.ToString(hash.Hash).Replace("-","").ToLowerInvariant();
             }
         }
         Dictionary<string,object> Get(string suffix,string path,int offset,CancellationToken token)
@@ -113,17 +118,32 @@ namespace ServiceTool
         }
         internal List<BundleRemoteFile> Scan(CancellationToken token, string root = "/", Func<string,bool> include = null)
         {
-            return ScanPages(root, include, (directory, offset) => Get("", directory, offset, token), token);
+            return ScanPages(root, include, (directory, offset) => Get("", directory, offset, token), token,
+                directory => BundleCloudSource.Baseline().Where(file =>
+                    String.Equals(file.Path.Substring(0, file.Path.LastIndexOf('/')), directory == "/" ? "" : directory,
+                        StringComparison.OrdinalIgnoreCase)).Select(file => file.Path),
+                path =>
+                {
+                    try { return Get("", path, 0, token); }
+                    catch (WebException error)
+                    {
+                        using (var response = error.Response as HttpWebResponse)
+                            if (response != null && response.StatusCode == HttpStatusCode.NotFound) return null;
+                        throw;
+                    }
+                });
         }
 
         internal static List<BundleRemoteFile> ScanPages(string root, Func<string,bool> include,
-            Func<string,int,Dictionary<string,object>> readPage, CancellationToken token)
+            Func<string,int,Dictionary<string,object>> readPage, CancellationToken token,
+            Func<string,IEnumerable<string>> knownPaths = null, Func<string,Dictionary<string,object>> readFile = null)
         {
             var queue=new Queue<string>();queue.Enqueue(root);var visited=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);var files=new List<BundleRemoteFile>();
             while(queue.Count>0)
             {
                 token.ThrowIfCancellationRequested();string directory=queue.Dequeue();if(!visited.Add(directory))throw new InvalidDataException("Повтор каталога в ответе источника");
                 int expectedTotal = -1;
+                int missingSlots = 0;
                 for(int offset=0;;)
                 {
                     token.ThrowIfCancellationRequested();
@@ -153,9 +173,7 @@ namespace ServiceTool
                         }
                         else if((string)item["type"]=="file")
                         {
-                            string sha=item.ContainsKey("sha256")?item["sha256"] as string:null;long size=Convert.ToInt64(item["size"]);
-                            if(size<0||sha==null||sha.Length!=64||sha.Any(c=>!Uri.IsHexDigit(c)))throw new InvalidDataException("Нет надёжных метаданных файла: "+path);
-                            files.Add(new BundleRemoteFile {Path=path,Size=size,Sha256=sha.ToLowerInvariant()});
+                            files.Add(ReadFileMetadata(item, path));
                         }
                         else throw new InvalidDataException("Неизвестный тип ресурса");
                     }
@@ -170,13 +188,39 @@ namespace ServiceTool
                     }
                     if (received > span || received > remaining)
                         throw new InvalidDataException("Количество файлов в ответе Яндекс Диска изменилось. Повтори проверку: " + directory);
+                    missingSlots += span - received;
                     offset += span;
                     if (offset == total) break;
                     if (span == 0) throw new InvalidDataException("Яндекс Диск вернул неполный каталог: " + directory);
                 }
+                if (missingSlots > 0 && knownPaths != null && readFile != null)
+                {
+                    foreach (string path in knownPaths(directory))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (paths.Contains(path) || (include != null && !include(path))) continue;
+                        var item = readFile(path);
+                        if (item == null) continue;
+                        if (!String.Equals(item["path"] as string, path, StringComparison.Ordinal) || !Equals(item["type"], "file"))
+                            throw new InvalidDataException("Некорректный ответ Яндекс Диска для " + path);
+                        LocalPath(Path.Combine(Path.GetTempPath(), "bars-bundle-path-check"), path);
+                        paths.Add(path);
+                        files.Add(ReadFileMetadata(item, path));
+                        if (--missingSlots == 0) break;
+                    }
+                }
             }
             return files.OrderBy(f=>f.Path,StringComparer.OrdinalIgnoreCase).ToList();
         }
+        private static BundleRemoteFile ReadFileMetadata(Dictionary<string,object> item, string path)
+        {
+            string sha = item.ContainsKey("sha256") ? item["sha256"] as string : null;
+            long size = Convert.ToInt64(item["size"]);
+            if (size < 0 || sha == null || sha.Length != 64 || sha.Any(c => !Uri.IsHexDigit(c)))
+                throw new InvalidDataException("Нет надёжных метаданных файла: " + path);
+            return new BundleRemoteFile { Path = path, Size = size, Sha256 = sha.ToLowerInvariant() };
+        }
+
         internal Uri DownloadLink(BundleRemoteFile file,CancellationToken token)
         {
             var item=Get("/download",file.Path,0,token);Uri uri;

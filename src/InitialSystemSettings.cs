@@ -49,6 +49,13 @@ namespace ServiceTool
                 : "Применяем настройки Windows";
         }
 
+        internal static IDictionary<string, string> QueryCurrentUserSetting(string group)
+        {
+            if (group == "attachments") return AttachmentWarningSettings.Query();
+            try { return new Dictionary<string, string> { { "desktop.Visible", DesktopComputerIcon.Visible() ? "1" : "0" } }; }
+            catch (Exception error) { return new Dictionary<string, string> { { "desktop.Error", error.Message } }; }
+        }
+
         internal static string Script(string operation,string group,bool sharedMetadata = false)
         {
             if(operation!="query"&&operation!="apply"&&operation!="defaults")throw new InvalidDataException("Неизвестная операция настроек");
@@ -84,40 +91,112 @@ function Supported($name){return $barsMetadata.definitions.Contains($name)}");
             if(group=="smartscreen")
             {
                 s.AppendLine(@"if(-not(Test-Path -LiteralPath (Join-Path $env:windir 'System32\smartscreen.exe'))){throw 'SmartScreen для приложений недоступен в этой Windows'}
-$policy='HKLM:\SOFTWARE\Policies\Microsoft\Windows\System';$explorer='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer';");
-                if(!query)
-                {
-                    s.AppendLine("Put $policy 'EnableSmartScreen' "+(defaults?"$null":"0")+";");
-                    s.AppendLine("Remove-ItemProperty -LiteralPath $policy -Name ShellSmartScreenLevel -ErrorAction SilentlyContinue;");
-                    s.AppendLine("if(-not(Test-Path -LiteralPath $explorer)){New-Item -Path $explorer -Force|Out-Null};New-ItemProperty -LiteralPath $explorer -Name SmartScreenEnabled -Value '"+(defaults?"Warn":"Off")+"' -PropertyType String -Force|Out-Null;");
-                    s.AppendLine("if((ReadValue $explorer 'SmartScreenEnabled') -ne '"+(defaults?"Warn":"Off")+"'){throw 'Windows не подтвердила настройку SmartScreen'};");
-                }
-                s.AppendLine("$p=ReadValue $policy 'EnableSmartScreen';$local=ReadValue $explorer 'SmartScreenEnabled';'Policy='+$p;'Local='+$local;'Mode='+$(if($p -eq '0'){'Отключён политикой'}elseif($p -eq '1'){'Включён политикой'}elseif($local -eq 'Off'){'Отключён'}else{'Включён'});");
-                if(!query)s.AppendLine("'Настройка сохранена. Если окно предупреждения уже открыто, закрой его и запусти приложение заново. Доменные политики и MDM имеют приоритет.';");
+$policy='HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+$explorer='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer'
+$backupPath='HKLM:\SOFTWARE\BARS\Manager\SmartScreen'
+$backupName='OriginalSettingsV1'
+$missing='Не определено'
+$backup=ReadValue $backupPath $backupName
+function SetSmartScreen($policyValue,$localValue) {
+    $number=if($policyValue -ne $missing){[int]$policyValue}
+    Put $policy 'EnableSmartScreen' $number
+    if($localValue -eq $missing) {
+        if(Test-Path -LiteralPath $explorer){Remove-ItemProperty -LiteralPath $explorer -Name SmartScreenEnabled -ErrorAction SilentlyContinue}
+    }else{
+        if(-not(Test-Path -LiteralPath $explorer)){New-Item -Path $explorer -Force|Out-Null}
+        New-ItemProperty -LiteralPath $explorer -Name SmartScreenEnabled -Value $localValue -PropertyType String -Force|Out-Null
+    }
+    if((ReadValue $explorer 'SmartScreenEnabled') -cne $localValue){throw 'Windows не подтвердила настройку SmartScreen'}
+}");
+                if (!query && !defaults)
+                    s.AppendLine(@"
+if($backup -eq $missing){
+    $backup=@{Policy=(ReadValue $policy 'EnableSmartScreen');Local=(ReadValue $explorer 'SmartScreenEnabled')} | ConvertTo-Json -Compress
+    if(-not(Test-Path -LiteralPath $backupPath)){New-Item -Path $backupPath -Force|Out-Null}
+    New-ItemProperty -LiteralPath $backupPath -Name $backupName -Value $backup -PropertyType String -Force|Out-Null
+    if((ReadValue $backupPath $backupName) -cne $backup){throw 'Не удалось сохранить прежние настройки SmartScreen'}
+}
+SetSmartScreen '0' 'Off'");
+                if (defaults)
+                    s.AppendLine(@"
+if($backup -ne $missing){
+    $original=$backup | ConvertFrom-Json
+    if($original.Policy -isnot [string] -or $original.Local -isnot [string]){throw 'Не удалось прочитать прежние настройки SmartScreen'}
+    SetSmartScreen $original.Policy $original.Local
+    Remove-ItemProperty -LiteralPath $backupPath -Name $backupName
+}");
+                s.AppendLine("$p=ReadValue $policy 'EnableSmartScreen';$local=ReadValue $explorer 'SmartScreenEnabled';'Policy='+$p;'Local='+$local;'Backup='+[int]((ReadValue $backupPath $backupName) -ne $missing);'Mode='+$(if($p -eq '0'){'Отключён политикой'}elseif($p -eq '1'){'Включён политикой'}elseif($local -eq 'Off'){'Отключён'}else{'Включён'});");
             }
             else if(group=="firewall")
             {
-                s.AppendLine(@"function ReadFirewallProfiles {
- $items=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
- if($items.Count -ne 3 -or @('Domain','Private','Public' | Where-Object { $items.Name -notcontains $_ }).Count){
+                s.AppendLine(@"
+$firewallNames=@('Domain','Private','Public')
+$firewallBackupPath='HKLM:\SOFTWARE\BARS\Manager\Firewall'
+$firewallBackupName='OriginalSettingsV1'
+$firewallMissing='Не определено'
+$firewallBackup=ReadValue $firewallBackupPath $firewallBackupName
+function ReadFirewallProfiles($store){
+ $items=@(Get-NetFirewallProfile -PolicyStore $store)
+ $states=@{}
+ foreach($p in $items){$states[[string]$p.Name]=[string]$p.Enabled}
+ if($items.Count -ne 3 -or @($firewallNames | Where-Object { !$states.ContainsKey($_) }).Count){
   throw 'Windows не вернула все три профиля брандмауэра'
  }
- return $items
-}");
-                if (query) s.AppendLine("$profiles=@(ReadFirewallProfiles);");
-                else
-                {
-                    string expected = defaults ? "True" : "False";
-                    s.AppendLine("Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled "+expected+" -PolicyStore PersistentStore;");
-                    s.AppendLine("$expected='"+expected+"';");
-                    s.AppendLine(@"for($attempt=0;$attempt -lt 3;$attempt++){
- if($attempt -gt 0){Start-Sleep -Milliseconds 500}
- try{$profiles=@(ReadFirewallProfiles)}catch{if($attempt -eq 2){throw};continue}
- if(@($profiles | Where-Object {[string]$_.Enabled -ne $expected}).Count -eq 0){break}
+ return $states
 }
-if(@($profiles | Where-Object {[string]$_.Enabled -ne $expected}).Count){throw 'Действующая политика брандмауэра отличается от запрошенной. Проверь GPO/MDM'}");
-                }
-                s.AppendLine("foreach($p in $profiles){$p.Name+'='+$p.Enabled}");
+function ReadFirewallBackup {
+ $saved=$firewallBackup | ConvertFrom-Json
+ foreach($name in $firewallNames){
+  if($saved.Local.$name -notin @('True','False') -or $saved.Active.$name -notin @('True','False')){
+   throw 'Не удалось прочитать прежние настройки брандмауэра'
+  }
+ }
+ return $saved
+}
+function ConfirmFirewallProfiles($expected){
+ for($attempt=0;$attempt -lt 3;$attempt++){
+  if($attempt -gt 0){Start-Sleep -Milliseconds 500}
+  try{$actual=ReadFirewallProfiles 'ActiveStore'}catch{if($attempt -eq 2){throw};continue}
+  if(@($firewallNames | Where-Object { $actual[$_] -ne $expected[$_] }).Count -eq 0){return $actual}
+ }
+ throw 'Действующая политика брандмауэра отличается от запрошенной. Проверь GPO/MDM'
+}");
+                if (query) s.AppendLine("$profiles=ReadFirewallProfiles 'ActiveStore';");
+                else if (!defaults)
+                    s.AppendLine(@"
+if($firewallBackup -eq $firewallMissing){
+ $local=ReadFirewallProfiles 'PersistentStore'
+ $active=ReadFirewallProfiles 'ActiveStore'
+ foreach($name in $firewallNames){
+  if($local[$name] -notin @('True','False') -or $active[$name] -notin @('True','False')){
+   throw 'Не удалось сохранить прежние настройки брандмауэра'
+  }
+ }
+ $firewallBackup=@{Local=$local;Active=$active} | ConvertTo-Json -Compress
+ if(-not(Test-Path -LiteralPath $firewallBackupPath)){New-Item -Path $firewallBackupPath -Force | Out-Null}
+ New-ItemProperty -LiteralPath $firewallBackupPath -Name $firewallBackupName -Value $firewallBackup -PropertyType String -Force | Out-Null
+ if((ReadValue $firewallBackupPath $firewallBackupName) -cne $firewallBackup){throw 'Не удалось сохранить прежние настройки брандмауэра'}
+}
+$null=ReadFirewallBackup
+Set-NetFirewallProfile -Profile $firewallNames -Enabled False -PolicyStore PersistentStore
+$profiles=ConfirmFirewallProfiles @{Domain='False';Private='False';Public='False'}
+");
+                else
+                    s.AppendLine(@"
+if($firewallBackup -eq $firewallMissing){throw 'Прежние настройки брандмауэра не сохранены. Откат недоступен.'}
+$saved=ReadFirewallBackup
+$expected=@{}
+foreach($name in $firewallNames){$expected[$name]=[string]$saved.Active.$name}
+foreach($name in $firewallNames){
+ Set-NetFirewallProfile -Profile $name -Enabled $saved.Local.$name -PolicyStore PersistentStore
+}
+$local=ReadFirewallProfiles 'PersistentStore'
+if(@($firewallNames | Where-Object { $local[$_] -ne $saved.Local.$_ }).Count){throw 'Windows не подтвердила откат локальных профилей брандмауэра'}
+$profiles=ConfirmFirewallProfiles $expected
+Remove-ItemProperty -LiteralPath $firewallBackupPath -Name $firewallBackupName
+$firewallBackup=ReadValue $firewallBackupPath $firewallBackupName
+");
+                s.AppendLine("foreach($name in $firewallNames){$name+'='+$profiles[$name]};'Backup='+[int]($firewallBackup -ne $firewallMissing);");
             }
             else if(group=="admin")
             {
@@ -212,11 +291,12 @@ $before=ReadPolicies $export;
             }
             return s.ToString();
         }
-        internal static string QueryScript(bool profile = false)
+        internal static string QueryScript(bool profile = false, bool includeFolders = true)
         {
             var query = new StringBuilder("$barsMetadata=@{};");
             foreach (string group in new[] { "admin", "passwords", "firewall", "smartscreen", "folders" })
             {
+                if (!includeFolders && group == "folders") continue;
                 if (profile) query.Append("$barsGroupClock=[Diagnostics.Stopwatch]::StartNew();");
                 query.Append("try{$lines=& {" + Script("query",group,true) + "};foreach($line in $lines){'" +
                     group + ".'+$line}}catch{'" + group + ".Error='+$_.Exception.Message.Replace([char]13,' ').Replace([char]10,' ')}");
@@ -231,11 +311,14 @@ $before=ReadPolicies $export;
             var parts=(data??"").Split(':');if(parts.Length!=2)throw new InvalidDataException("Неверный запрос настроек");
             if(parts[1]=="power")return PowerSchemeSettings.Run(parts[0],progress);
             if(parts[1]=="kiosk")return KioskTouchSettings.Run(parts[0],progress);
-            if(parts[0]=="query"&&(parts[1]=="all"||parts[1]=="all-profile"))
+            if(parts[1]=="certificates")return MintsifryCertificates.Run(parts[0],progress);
+            if(parts[0]=="query" && parts[1]=="folders") return BarsFolderPermissions.Query();
+            if(parts[0]=="query"&&(parts[1]=="all"||parts[1]=="all-profile"||parts[1]=="quick"||parts[1]=="quick-profile"))
             {
-                bool profile = parts[1] == "all-profile";
+                bool profile = parts[1].EndsWith("-profile", StringComparison.Ordinal);
+                bool includeFolders = parts[1].StartsWith("all", StringComparison.Ordinal);
                 var clock = System.Diagnostics.Stopwatch.StartNew();
-                var result=RunScript(QueryScript(profile),progress,OperationPhase(data),true);
+                var result=RunScript(QueryScript(profile, includeFolders: false),progress,OperationPhase(data),true);
                 if (profile) result.Message += Environment.NewLine + "BARS_PROFILE.powershell=" + clock.ElapsedMilliseconds;
                 clock.Restart();
                 try{result.Message+=Environment.NewLine+KioskTouchSettings.Run("query",null).Message;}
@@ -249,6 +332,15 @@ $before=ReadPolicies $export;
                 }
                 catch (Exception ex) { result.Message += Environment.NewLine + "power.Error=" + ex.Message.Replace("\r", " ").Replace("\n", " "); }
                 if (profile) result.Message += Environment.NewLine + "BARS_PROFILE.power=" + clock.ElapsedMilliseconds;
+                try { result.Message += Environment.NewLine + MintsifryCertificates.Run("query", null).Message; }
+                catch (Exception ex) { result.Message += Environment.NewLine + "certificates.Error=" + ex.Message.Replace('\r', ' ').Replace('\n', ' '); }
+                if (includeFolders)
+                {
+                    clock.Restart();
+                    foreach (var line in BarsFolderPermissions.Query().Message.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        result.Message += Environment.NewLine + "folders." + line;
+                    if (profile) result.Message += Environment.NewLine + "BARS_PROFILE.folders=" + clock.ElapsedMilliseconds;
+                }
                 return result;
             }
             return RunScript(Script(parts[0],parts[1]),progress,OperationPhase(data), parts[0] == "query",

@@ -21,7 +21,7 @@ namespace ServiceTool
         public string ActualVersion = "";
         public LibraryRelation Relation;
         public bool HasProduct, HasNewerParts, ProtectedComponent;
-        public string Caption { get { if (Relation == LibraryRelation.Older) return "Нужно обновить"; if (Relation == LibraryRelation.Newer) return "Установлена новее"; if (Relation == LibraryRelation.Incompatible) return "Другое поколение"; return State == LibraryState.Installed ? "Установлено" : State == LibraryState.Missing ? "Не установлено" : State == LibraryState.NotApplicable ? "Не подходит для этой ОС" : "Нужна проверка"; } }
+        public string Caption { get { if (Relation == LibraryRelation.Older) return "Нужно обновить"; if (Relation == LibraryRelation.Newer) return "В системе версия новее"; if (Relation == LibraryRelation.Incompatible) return "Другое поколение"; return State == LibraryState.Installed ? "Установлено" : State == LibraryState.Missing ? "Не установлено" : State == LibraryState.NotApplicable ? "Не подходит для этой ОС" : "Нужна проверка"; } }
     }
     internal static class LibraryPresentation
     {

@@ -8,8 +8,9 @@ namespace ServiceTool
         internal const string CatalogPassword = "BARS_RELEASE_PASSWORD";
         internal const string RemotePassword = "BARS_REMOTE_STANDARD_PASSWORD";
 
-        internal static string Read(string name)
+        internal static string Read(string name, string profile = null, System.Security.Cryptography.RSA verifier = null)
         {
+            if (name == RemotePassword) return WorkstationMasterPassword.Read(profile, verifier);
             string configured = Environment.GetEnvironmentVariable(name) ??
                 Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine);
             if (!String.IsNullOrEmpty(configured)) return configured;

@@ -44,6 +44,18 @@ namespace ServiceTool
                         foreach(var size in new[]{form.ClientSize,new Size(1100,1400),new Size(1800,900)}){form.ClientSize=size;Application.DoEvents();form.PerformLayout();Application.DoEvents();Check(menu.Parent.ClientRectangle.Contains(menu.Bounds),"Menu inside footer on orientation change");}
                         form.WindowState=FormWindowState.Maximized;Application.DoEvents();form.WindowState=FormWindowState.Normal;Application.DoEvents();Check(menu.Parent.ClientRectangle.Contains(menu.Bounds),"Menu stable after maximize/restore");
                         if(form is InitialSystemSettingsForm){var grid=Field<ServiceGrid>(form,"grid");Check(!(grid.Parent.Parent is Card)&&grid.TouchScrollingEnabled,"Flat settings table and touch enabled");}
+                        if (form is LibraryManagerForm)
+                        {
+                            var activity = Field<Label>(form, "activity");
+                            var previousMenu = menu.Bounds;
+                            activity.Text = "Отменяем операцию и возвращаемся в меню…";
+                            Application.DoEvents();
+                            var caption = TextRenderer.MeasureText(activity.Text, activity.Font,
+                                new Size(activity.Width, Int32.MaxValue), TextFormatFlags.WordBreak);
+                            Check(!activity.AutoEllipsis && caption.Height <= activity.Height &&
+                                activity.RectangleToScreen(activity.ClientRectangle).Bottom <= menu.RectangleToScreen(menu.ClientRectangle).Top &&
+                                menu.Bounds == previousMenu, "Library status fits above buttons and does not move them");
+                        }
                         if(scale==1)Capture(form,form.GetType().Name+"2324-"+dark);
                     }
                 }

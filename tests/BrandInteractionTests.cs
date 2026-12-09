@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Reflection;
 using System.Threading;
@@ -19,6 +19,29 @@ namespace ServiceTool
         }
         private static void Event(Control c, string name, object args) { c.GetType().GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance).Invoke(c, new object[] { args }); }
         private static Color Sample(Control c) { using (Bitmap b = new Bitmap(c.Width,c.Height)) { c.DrawToBitmap(b,c.ClientRectangle); return b.GetPixel(c.Width / 2, 5); } }
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr command, IntPtr unused);
+
+        private static void CheckSolidFocus(Control control)
+        {
+            Assert(control.Focus(), "Control can receive keyboard focus");
+            SendMessage(control.Handle, 0x0128, new IntPtr(0x10002), IntPtr.Zero);
+            Application.DoEvents();
+            var accent = ThemePalette.SeaWaveColor(true);
+            using (var image = new Bitmap(control.Width, control.Height))
+            {
+                control.DrawToBitmap(image, control.ClientRectangle);
+                int y = 1, left = image.Width / 4, right = 3 * image.Width / 4;
+                int bright = 0;
+                for (int x = left; x < right; x++)
+                {
+                    Color pixel = image.GetPixel(x, y);
+                    if (Math.Abs(pixel.G - accent.G) < 70 && Math.Abs(pixel.B - accent.B) < 70) bright++;
+                }
+                Assert(bright == right - left, "Keyboard focus is a continuous turquoise line on " + control.GetType().Name);
+            }
+        }
+
         [STAThread] public static int Main(string[] args)
         {
             try
@@ -32,7 +55,10 @@ namespace ServiceTool
                     using (RefreshToggle toggle = new RefreshToggle { Palette = palette, Text = "Автоматическое обновление", Bounds = new Rectangle(24,86,500,36), BackColor = palette.Canvas })
                     using (LogDateCheckBox date = new LogDateCheckBox { Palette = palette, Text = "19.10.2026", Bounds = new Rectangle(24,146,260,36), BackColor = palette.Canvas })
                     {
-                        f.Controls.AddRange(new Control[] { button, toggle, date }); f.Show(); Pump();
+                        var themeToggle = new ThemeToggleButton { Palette = palette, Dark = dark, Location = new Point(420, 24) };
+                        f.Controls.AddRange(new Control[] { button, toggle, date, themeToggle }); f.Show(); Pump();
+                        CheckSolidFocus(button);
+                        CheckSolidFocus(themeToggle);
                         Color normal = Sample(button);
                         Event(button,"OnMouseEnter",EventArgs.Empty); Pump(); Color hover = Sample(button);
                         Assert(hover.GetBrightness() > normal.GetBrightness(), "Hover must lighten button in both themes");

@@ -181,7 +181,7 @@ namespace ServiceTool
                 {
                     form.SetTheme(dark, false); Show(form); if (scale != 1) { form.Scale(new SizeF(scale, scale)); Application.DoEvents(); }
                     var buttons = Children(form).OfType<BrandButton>().ToArray();
-                    foreach (var button in buttons)
+                    foreach (var button in buttons.Where(candidate => candidate.Visible))
                     {
                         Check(button.Height >= 35, "Minimum button height in " + form.GetType().Name +
                             " at " + scale + ": " + button.Text + " " + button.Bounds + " within " + button.Parent.ClientRectangle);

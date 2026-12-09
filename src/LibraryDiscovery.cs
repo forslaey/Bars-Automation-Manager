@@ -50,6 +50,7 @@ namespace ServiceTool
             string root = LibrarySource.NormalizeRoot(selected);
             var result = new List<LibraryPackage>();
             var next = new Dictionary<string, DiscoveryEntry>(StringComparer.OrdinalIgnoreCase);
+            byte[] hashBuffer = null;
             Dictionary<string, DiscoveryEntry> previous;
             lock (cacheGate) previous = metadata;
             foreach (string file in Files(root, warning, cancelled))
@@ -64,7 +65,7 @@ namespace ServiceTool
                     {
                         var packages = new List<LibraryPackage>();
                         var candidate = new DiscoveryEntry(info, relative);
-                        ReadPackages(root, file, packages, progress, cancelled, warning);
+                        ReadPackages(file, relative, packages, progress, cancelled, warning, ref hashBuffer);
                         if (packages.Count == 0) continue;
                         info.Refresh();
                         if (!candidate.Matches(info, relative)) throw new IOException("Файл изменился во время чтения.");
@@ -105,17 +106,29 @@ namespace ServiceTool
             }
         }
 
-        private static void ReadPackages(string root, string file, List<LibraryPackage> result, Action<string> progress, Func<bool> cancelled, Action<string> warning)
+        private static string HashPackage(string file, Func<bool> cancelled, ref byte[] buffer)
+        {
+            if (buffer == null) buffer = new byte[65536];
+            using (PerformanceTrace.Begin("libraries.discovery.sha256"))
+            using (var input = File.OpenRead(file))
+                return LibraryCancellation.Hash(input, cancelled, buffer);
+        }
+
+        private static void ReadPackages(string file, string relative, List<LibraryPackage> result, Action<string> progress,
+            Func<bool> cancelled, Action<string> warning, ref byte[] hashBuffer)
         {
             if (LibraryDevExpress.MatchesArchive(file))
             {
-                string relativeArchive = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
                 try
                 {
-                    VcArchivePackage.ValidateSevenZip(file, "DevExpress");
-                    string hash;
-                    using (var input = File.OpenRead(file)) hash = LibraryCancellation.Hash(input, cancelled);
-                    foreach (var archive in LibraryDevExpress.DescribeArchives(relativeArchive))
+                    LibraryPackage[] archives;
+                    using (PerformanceTrace.Begin("libraries.discovery.metadata"))
+                    {
+                        VcArchivePackage.ValidateSevenZip(file, "DevExpress");
+                        archives = LibraryDevExpress.DescribeArchives(relative).ToArray();
+                    }
+                    string hash = HashPackage(file, cancelled, ref hashBuffer);
+                    foreach (var archive in archives)
                     {
                         archive.Sha256 = hash;
                         result.Add(archive);
@@ -126,12 +139,15 @@ namespace ServiceTool
             }
             if (VcArchivePackage.Matches(file))
             {
-                string relativeArchive = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
-                var archive = VcArchivePackage.Describe(relativeArchive);
+                LibraryPackage archive;
                 try
                 {
-                    VcArchivePackage.ValidateContainer(file);
-                    using (var input = File.OpenRead(file)) archive.Sha256 = LibraryCancellation.Hash(input, cancelled);
+                    using (PerformanceTrace.Begin("libraries.discovery.metadata"))
+                    {
+                        archive = VcArchivePackage.Describe(relative);
+                        VcArchivePackage.ValidateContainer(file);
+                    }
+                    archive.Sha256 = HashPackage(file, cancelled, ref hashBuffer);
                 }
                 catch (InvalidDataException error) { warning(Path.GetFileName(file) + ": " + error.Message); return; }
                 result.Add(archive);
@@ -144,9 +160,8 @@ namespace ServiceTool
             if (DotNetUpdates.IsStagedInstaller(name) || SoftwareCatalog.PackageId(name) != null) return;
             if (name == "Microsoft .NET Runtime 1.0.31.exe" || name == "Исправлятор .NET Famework.exe" || name == "Удалятор .NET Framework.exe" || name.IndexOf("RuntimePack", StringComparison.OrdinalIgnoreCase) >= 0) return;
             progress("Читаем пакет: " + name);
-            string relative = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
             LibraryPackage package;
-            try { package = Describe(file, relative); }
+            try { package = PerformanceTrace.Measure("libraries.discovery.metadata", () => Describe(file, relative)); }
             catch (InvalidDataException error) { warning("Неизвестный или повреждённый пакет пропущен: " + name + ". " + error.Message); return; }
             catch (COMException error) { warning("Неизвестный или повреждённый пакет пропущен: " + name + ". Код " + error.ErrorCode); return; }
             catch (TargetInvocationException error)
@@ -158,8 +173,7 @@ namespace ServiceTool
             }
             if (package == null) { warning("Неизвестный или ручной пакет пропущен: " + name); return; }
             if (LibraryDevExpress.IsPackage(package)) return;
-            using (var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
-                package.Sha256 = LibraryCancellation.Hash(input, cancelled);
+            package.Sha256 = HashPackage(file, cancelled, ref hashBuffer);
             LibraryCatalog.Validate(package); result.Add(package);
             if (package.Kind == LibraryKind.VcBundle) result.Add(Legacy(package));
         }
@@ -199,7 +213,7 @@ namespace ServiceTool
             if (p.Kind == LibraryKind.Msi) key = "MSI|" + (String.IsNullOrEmpty(p.UpgradeCode) ? p.ProductCode : p.UpgradeCode) + "|" + p.Architecture;
             else if (p.Kind == LibraryKind.DotNet) { Version v = Numeric(p.Version); key = "NET|" + p.RuntimeFamily + "|" + v.Major + "." + v.Minor + "|" + p.Architecture + "|" + p.Preview; }
             else if (p.Kind == LibraryKind.Framework) key = "Framework|" + p.FrameworkVersion;
-            else if (p.Kind == LibraryKind.Inno) { Version v = Numeric(p.Version); key = "DevExpress|" + v.Major + "." + v.Minor; }
+            else if (p.Kind == LibraryKind.Inno) { Version v = Numeric(p.Version); key = "DevExpress|" + (LibraryDevExpress.IsAdditionalVersion(p.Version) ? p.Version : v.Major + "." + v.Minor); }
             else if (p.Kind == LibraryKind.Access) key = "Access|" + p.Architecture + "|" + Numeric(p.Version).Major;
             else key = p.Kind == LibraryKind.Composite ? "RuntimePack" : p.Kind == LibraryKind.VcLegacy ? "VisualCLegacy" : "VisualCBundle";
             return "pkg_" + Hash(key.ToUpperInvariant());

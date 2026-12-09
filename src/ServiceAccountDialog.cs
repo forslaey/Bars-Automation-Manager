@@ -54,7 +54,7 @@ namespace ServiceTool
             file.AutoEllipsis = true; layout.Controls.Add(file, 0, 1); layout.SetColumnSpan(file, 2);
             layout.Controls.Add(MakeLabel("Режим установки:", colors.Muted), 0, 2);
             ConfigureCombo(mode);
-            if (original.UsesServiceControlManager) mode.Items.Add("Windows · отложенный автозапуск");
+            if (original.UsesServiceControlManager) mode.Items.Add("Windows (отложенный автозапуск)");
             else mode.Items.AddRange(new object[] { "Обычная (-i / -u)", ".NET с учётной записью" });
             layout.Controls.Add(mode, 1, 2);
             layout.Controls.Add(MakeLabel("Учётная запись:", colors.Muted), 0, 4);
@@ -101,7 +101,7 @@ namespace ServiceTool
             var cancel = new BrandButton { Text = "Отмена", Palette = colors, Size = new Size(144, 40),
                 Margin = new Padding(0, 0, 12, 0), DialogResult = DialogResult.Cancel };
             accept.Click += AcceptSettings;
-            ModuleNavigation.StandardFooter(actions, cancel, accept);
+            ModuleNavigation.StandardFooter(actions, accept, cancel);
             Controls.Add(layout);
             Controls.Add(actions);
             AcceptButton = accept; CancelButton = cancel;
@@ -133,8 +133,8 @@ namespace ServiceTool
             combo.DrawItem += delegate(object sender, DrawItemEventArgs args)
             {
                 bool selected = (args.State & DrawItemState.Selected) != 0;
-                Color background = selected ? colors.Selection : colors.SurfaceAlt;
-                Color foreground = combo.Enabled ? (selected ? colors.SelectionText : colors.Text) : colors.DisabledText;
+                Color background = selected ? colors.RowSelection : colors.SurfaceAlt;
+                Color foreground = combo.Enabled ? (selected ? colors.Text : colors.Text) : colors.DisabledText;
                 using (var brush = new SolidBrush(background)) args.Graphics.FillRectangle(brush, args.Bounds);
                 string item = args.Index >= 0 ? Convert.ToString(combo.Items[args.Index]) : combo.Text;
                 TextRenderer.DrawText(args.Graphics, item, combo.Font, new Rectangle(args.Bounds.X + 5, args.Bounds.Y,
@@ -174,7 +174,7 @@ namespace ServiceTool
                 ".exe службы BARS сам выполняет установку с -i и удаление с -u.";
             passwordDetail.Text = user && original.HasSavedPassword && !identityChanged
                 ? "Пароль уже сохранён. Оставь поле пустым, чтобы использовать его, или введи новый."
-                : user ? "Пароль вводится здесь. Если не сохранять его, он понадобится при следующей установке."
+                : user ? "Введи пароль этой учётной записи. При установке пустое поле использует мастер-пароль, если он сохранён."
                 : "Для встроенных учётных записей пароль не нужен.";
             if (user && original.UsesServiceControlManager)
                 accountDetail.Text = "Выбери пользователя Windows с правом «Вход в систему в качестве службы».";
@@ -201,7 +201,11 @@ namespace ServiceTool
                     {
                         string warning;
                         if (!result.TryGetSavedPassword(out entered, out warning))
-                            throw new ArgumentException(String.IsNullOrEmpty(warning) ? "Введи пароль учётной записи Windows." : warning);
+                        {
+                            if (!String.IsNullOrEmpty(warning)) throw new ArgumentException(warning);
+                            entered = WorkstationMasterPassword.Read();
+                            if (entered == null) throw new ArgumentException("Введи пароль учётной записи Windows.");
+                        }
                     }
                     if (remember.Checked)
                     {

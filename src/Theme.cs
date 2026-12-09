@@ -9,30 +9,65 @@ namespace ServiceTool
 {
     internal abstract class BrandWindow : Form
     {
-        private const int ThickFrame=0x00040000, DialogFrame=0x00000001;
+        private const int ThickFrame = 0x00040000, MaximizeButton = 0x00010000;
+        private const int DialogFrame = 0x00000001;
+        private const int SystemCommand = 0x0112, SizeCommand = 0xF000, MaximizeCommand = 0xF030;
+        private const int NonClientHitTest = 0x0084, CaptionDoubleClick = 0x00A3, CaptionHit = 2, BorderHit = 18;
+
+        protected BrandWindow() { MaximizeBox = false; }
+
         protected override CreateParams CreateParams
         {
             get
             {
-                var parameters=base.CreateParams;
-                if(FormBorderStyle!=FormBorderStyle.None)
-                {
-                    parameters.Style|=ThickFrame;
-                    parameters.ExStyle&=~DialogFrame;
-                }
+                var parameters = base.CreateParams;
+                parameters.Style &= ~(ThickFrame | MaximizeButton);
+                if (FormBorderStyle != FormBorderStyle.None) parameters.ExStyle &= ~DialogFrame;
                 return parameters;
             }
         }
+
         protected override void WndProc(ref Message message)
         {
-            bool fixedFrame=FormBorderStyle!=FormBorderStyle.None&&FormBorderStyle!=FormBorderStyle.Sizable&&FormBorderStyle!=FormBorderStyle.SizableToolWindow;
-            if(fixedFrame&&message.Msg==0x0112&&(message.WParam.ToInt64()&0xfff0)==0xf000)
-                return;
+            if (message.Msg == SystemCommand)
+            {
+                long command = message.WParam.ToInt64() & 0xfff0;
+                if (command == SizeCommand || command == MaximizeCommand) return;
+            }
+            if (message.Msg == CaptionDoubleClick && message.WParam.ToInt64() == CaptionHit) return;
             base.WndProc(ref message);
-            if(fixedFrame&&message.Msg==0x0084&&message.Result.ToInt64()>=10&&message.Result.ToInt64()<=17)
-                message.Result=(IntPtr)18;
+            if (message.Msg == NonClientHitTest && message.Result.ToInt64() >= 10 && message.Result.ToInt64() <= 17)
+                message.Result = (IntPtr)BorderHit;
         }
     }
+
+    internal sealed class WindowActionKeyFilter : IMessageFilter, IDisposable
+    {
+        private const int KeyDown = 0x0100, KeyUp = 0x0101;
+
+        internal WindowActionKeyFilter() { Application.AddMessageFilter(this); }
+
+        public bool PreFilterMessage(ref Message message)
+        {
+            if (message.Msg != KeyDown && message.Msg != KeyUp) return false;
+            Keys key = (Keys)message.WParam.ToInt32();
+            if (key != Keys.Enter && key != Keys.Space) return false;
+
+            var target = Control.FromChildHandle(message.HWnd);
+            if (target == null) return false;
+            var popup = target.TopLevelControl as ToolStripDropDown;
+            var owner = popup == null ? target : popup.Tag as BrandComboBox;
+            if (owner == null || !(owner.FindForm() is BrandWindow)) return false;
+            var text = target as TextBoxBase;
+            if (text != null && !text.ReadOnly) return false;
+            var combo = target as ComboBox;
+            if (combo != null && combo.DropDownStyle != ComboBoxStyle.DropDownList) return false;
+            return true;
+        }
+
+        public void Dispose() { Application.RemoveMessageFilter(this); }
+    }
+
     internal static class NativeWindowTheme
     {
         [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
@@ -52,6 +87,8 @@ namespace ServiceTool
                     DwmSetWindowAttribute(form.Handle, 19, ref value, sizeof(int));
                 int caption=dark?0x001e241b:0x00f8f9f7;
                 int text=dark?0x00f4f7f3:0x002f3537;
+                int rounded = 2;
+                DwmSetWindowAttribute(form.Handle, 33, ref rounded, sizeof(int));
                 DwmSetWindowAttribute(form.Handle,35,ref caption,sizeof(int));
                 DwmSetWindowAttribute(form.Handle,36,ref text,sizeof(int));
             }
@@ -65,8 +102,15 @@ namespace ServiceTool
         public bool Dark;
         public Color Canvas, Surface, SurfaceAlt, Text, Muted, Border;
         public Color InputBorder { get { return Dark ? Border : Accent; } }
+        public Color SeaWave { get { return SeaWaveColor(Dark); } }
+        public Color RowSelection { get { return Dark ? Color.FromArgb(45, 65, 73) : Color.FromArgb(223, 232, 237); } }
+
+        public Color ActiveProgressFill { get { return Dark ? Color.FromArgb(0, 131, 118) : Color.FromArgb(0, 108, 108); } }
+        public Color CompletedProgressEnd { get { return Dark ? Color.FromArgb(24, 192, 185) : Color.FromArgb(13, 145, 145); } }
+        public Color ProgressSheen { get { return Dark ? Color.FromArgb(113, 235, 213) : Color.FromArgb(92, 224, 207); } }
         public Color Accent, AccentText, Good, Warning, Danger;
-        public Color Selection, SelectionText, DisabledSurface, DisabledText;
+        public Color Selection, SelectionText, DisabledSurface, DisabledText, ChoiceBorder;
+        public Color UnavailableChoiceSurface, UnavailableChoiceBorder;
 
         public static ThemePalette Create(bool dark)
         {
@@ -77,8 +121,9 @@ namespace ServiceTool
                 Text = Hex("F3F7F4"), Muted = Hex("B7C7BC"), Border = Hex("4B6153"),
                 Accent = Hex("00824C"), AccentText = Color.White, Good = Hex("65DEA6"),
                 Warning = Hex("F4CC73"), Danger = Hex("FFB1AE"),
-                Selection = Hex("245B40"), SelectionText = Hex("F5FFF4"),
-                DisabledSurface = Hex("243029"), DisabledText = Hex("9CAFA2")
+                Selection = Hex("245B40"), SelectionText = Hex("F5FFF4"), ChoiceBorder = Hex("91A99A"),
+                DisabledSurface = Hex("243029"), DisabledText = Hex("9CAFA2"),
+                UnavailableChoiceSurface = Hex("523137"), UnavailableChoiceBorder = Hex("98676D")
             } : new ThemePalette
             {
                 Dark = false,
@@ -86,9 +131,51 @@ namespace ServiceTool
                 Text = Hex("37352F"), Muted = Hex("506359"), Border = Hex("83958E"),
                 Accent = Hex("00824C"), AccentText = Color.White, Good = Hex("006B3F"),
                 Warning = Hex("775011"), Danger = Hex("A52B2B"),
-                Selection = Hex("CEE9D9"), SelectionText = Hex("243B2D"),
-                DisabledSurface = Hex("E4EBE1"), DisabledText = Hex("556451")
+                Selection = Hex("CEE9D9"), SelectionText = Hex("243B2D"), ChoiceBorder = Hex("657970"),
+                DisabledSurface = Hex("E4EBE1"), DisabledText = Hex("556451"),
+                UnavailableChoiceSurface = Hex("F7E4E4"), UnavailableChoiceBorder = Hex("B86B70")
             };
+        }
+
+        internal static void DrawFocusOutline(Graphics graphics, Rectangle bounds, bool dark)
+        {
+            bounds.Inflate(-1, -1);
+            if (bounds.Width < 2 || bounds.Height < 2) return;
+            var state = graphics.Save();
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var outline = BrandButton.RoundRect(bounds, 3F * graphics.DpiX / 96F))
+            using (var pen = new Pen(SeaWaveColor(dark)))
+                graphics.DrawPath(pen, outline);
+            graphics.Restore(state);
+        }
+
+        internal static Color SeaWaveColor(bool dark)
+        {
+            return dark ? Color.FromArgb(80, 219, 197) : Color.FromArgb(0, 104, 116);
+        }
+
+        internal static void DrawRowSelectionMark(Graphics graphics, Rectangle bounds, bool dark, Color accent = default(Color))
+        {
+            float scale = graphics.DpiX / 96F;
+            int inset = Math.Max(1, (int)Math.Round(scale));
+            int width = Math.Max(2, (int)Math.Round(2 * scale));
+            int height = bounds.Height - 2 * inset;
+            if (height <= 0) return;
+            using (var fill = new SolidBrush(accent.IsEmpty ? SeaWaveColor(dark) : accent))
+                graphics.FillRectangle(fill, bounds.Left + inset, bounds.Top + inset, width, height);
+        }
+
+        internal static void DrawInputFrame(Graphics graphics, Size size, Color edge)
+        {
+            const int width = 1;
+            if (size.Width <= width || size.Height <= width) return;
+            using (var brush = new SolidBrush(edge))
+            {
+                graphics.FillRectangle(brush, 0, 0, size.Width, width);
+                graphics.FillRectangle(brush, 0, size.Height - width, size.Width, width);
+                graphics.FillRectangle(brush, 0, 0, width, size.Height);
+                graphics.FillRectangle(brush, size.Width - width, 0, width, size.Height);
+            }
         }
 
         private static Color Hex(string value) { return ColorTranslator.FromHtml("#" + value); }
@@ -103,10 +190,15 @@ namespace ServiceTool
 
         public static bool LoadDark()
         {
-            try { return File.Exists(PreferencePath) && File.ReadAllText(PreferencePath).Trim() == "dark"; }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
-            catch (SecurityException) { return false; }
+            return LoadDark(PreferencePath);
+        }
+
+        internal static bool LoadDark(string path)
+        {
+            try { return !File.Exists(path) || File.ReadAllText(path).Trim() != "light"; }
+            catch (IOException) { return true; }
+            catch (UnauthorizedAccessException) { return true; }
+            catch (SecurityException) { return true; }
         }
 
         public static bool TrySave(bool dark)
@@ -133,9 +225,97 @@ namespace ServiceTool
         public BufferedLayoutPanel() { SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true); }
     }
 
+    internal enum RowStatusTone { Neutral, Ready, Unavailable, Newer, Warning }
+
+    internal static class TableRowStatus
+    {
+        internal static Color Foreground(ThemePalette palette, RowStatusTone tone)
+        {
+            if (tone == RowStatusTone.Ready) return palette.Good;
+            if (tone == RowStatusTone.Warning) return palette.Warning;
+            if (tone == RowStatusTone.Newer) return Color.FromArgb(palette.Dark ? 0xDD : 0x58, palette.Dark ? 0xC8 : 0x3B, palette.Dark ? 0xFF : 0x78);
+            if (tone == RowStatusTone.Unavailable)
+                return palette.Dark ? Color.FromArgb(255, 157, 154) : Color.FromArgb(153, 35, 35);
+            return Color.Empty;
+        }
+
+        internal static Color Background(ThemePalette palette, RowStatusTone tone)
+        {
+            if (tone == RowStatusTone.Neutral) return Color.Empty;
+            if (tone == RowStatusTone.Newer) return NewerBackground(palette.Dark);
+            float opacity = tone == RowStatusTone.Ready ? (palette.Dark ? .06F : .045F) :
+                (palette.Dark ? .09F : .065F);
+            return BrandMotion.Mix(palette.Surface, Foreground(palette, tone), opacity);
+        }
+
+        internal static void Apply(DataGridViewRow row, int statusColumn, ThemePalette palette, RowStatusTone tone)
+        {
+            row.DefaultCellStyle.BackColor = Background(palette, tone);
+            row.DefaultCellStyle.SelectionBackColor = tone == RowStatusTone.Unavailable
+                ? BrandMotion.Mix(palette.RowSelection,
+                    palette.Dark ? Color.FromArgb(190, 55, 61) : Color.FromArgb(180, 45, 51), palette.Dark ? .36F : .17F)
+                : tone == RowStatusTone.Newer
+                    ? BrandMotion.Mix(NewerBackground(palette.Dark), Foreground(palette, tone), .12F)
+                    : Color.Empty;
+            var status = row.Cells[statusColumn].Style;
+            status.ForeColor = status.SelectionForeColor = Foreground(palette, tone);
+        }
+
+        internal static Color NewerBackground(bool dark)
+        {
+            return dark ? Color.FromArgb(43, 38, 56) : Color.FromArgb(241, 234, 248);
+        }
+    }
+
     internal sealed partial class ServiceGrid : DataGridView
     {
+        private int markedRow = -1;
+        internal Color SelectionMark;
         public ServiceGrid() { DoubleBuffered = true; SetStyle(ControlStyles.ResizeRedraw, true); }
+
+        protected override void OnCurrentCellChanged(EventArgs e)
+        {
+            base.OnCurrentCellChanged(e);
+            int current = CurrentCellAddress.Y;
+            if (markedRow == current) return;
+            int previous = markedRow;
+            markedRow = current;
+            if (SelectionMode != DataGridViewSelectionMode.FullRowSelect || !IsHandleCreated) return;
+            if (previous >= 0 && previous < RowCount) InvalidateRow(previous);
+            if (current >= 0 && current < RowCount) InvalidateRow(current);
+        }
+
+        protected override void OnCellPainting(DataGridViewCellPaintingEventArgs e)
+        {
+            base.OnCellPainting(e);
+            if ((e.PaintParts & DataGridViewPaintParts.Focus) == 0 || e.RowIndex < 0 ||
+                e.ColumnIndex < 0 || !Focused || e.RowIndex != CurrentCellAddress.Y ||
+                e.ColumnIndex != CurrentCellAddress.X) return;
+            if (!e.Handled)
+            {
+                e.Paint(e.ClipBounds, e.PaintParts & ~DataGridViewPaintParts.Focus);
+                e.Handled = true;
+            }
+            if (SelectionMode != DataGridViewSelectionMode.FullRowSelect && ShowFocusCues)
+                ThemePalette.DrawFocusOutline(e.Graphics, e.CellBounds, DefaultCellStyle.BackColor.GetBrightness() < .5F);
+        }
+
+        protected override void OnRowPostPaint(DataGridViewRowPostPaintEventArgs e)
+        {
+            base.OnRowPostPaint(e);
+            Rectangle bounds = e.RowBounds;
+            if (RowHeadersVisible) bounds.X += RowHeadersWidth;
+            bool dark = DefaultCellStyle.BackColor.GetBrightness() < .5F;
+            if (e.InheritedRowStyle.BackColor == TableRowStatus.NewerBackground(dark))
+            {
+                int width = Math.Max(2, (int)Math.Round(e.Graphics.DpiX / 48F));
+                using (var accent = new SolidBrush(dark ? Color.FromArgb(183, 155, 228) : Color.FromArgb(128, 91, 164)))
+                    e.Graphics.FillRectangle(accent, bounds.X + 1, bounds.Y + 1, width, Math.Max(0, bounds.Height - 2));
+            }
+            else if (SelectionMode == DataGridViewSelectionMode.FullRowSelect && CurrentCellAddress.Y == e.RowIndex &&
+                (e.State & DataGridViewElementStates.Selected) != 0)
+                ThemePalette.DrawRowSelectionMark(e.Graphics, bounds, dark, SelectionMark);
+        }
     }
 
     internal sealed class InputCaptionLabel : Label
@@ -146,6 +326,9 @@ namespace ServiceTool
             TextFormatFlags flags=TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine;
             flags|=TextAlign==ContentAlignment.BottomLeft?TextFormatFlags.Bottom:TextFormatFlags.VerticalCenter;
             if(AutoEllipsis)flags|=TextFormatFlags.EndEllipsis;
+            int ink = TextInkMetrics.Left(Text, Font, e.Graphics, true, ForeColor, BackColor);
+            bounds.X -= ink;
+            bounds.Width = Math.Max(1, bounds.Width + ink);
             TextRenderer.DrawText(e.Graphics,Text,Font,bounds,ForeColor,flags);
         }
     }
@@ -237,9 +420,156 @@ namespace ServiceTool
         }
     }
 
+    internal static class ChoiceMark
+    {
+        internal static void DrawCell(Graphics graphics, Rectangle cell, ThemePalette palette, bool selected,
+            bool enabled = true, bool radio = false)
+        {
+            var bounds = CellBounds(graphics, cell);
+            if (!bounds.IsEmpty)
+                Draw(graphics, bounds, palette, selected ? CheckState.Checked : CheckState.Unchecked, enabled, radio, false);
+        }
+
+        internal static void DrawDash(Graphics graphics, Rectangle cell, Font font, Color ink)
+        {
+            TextRenderer.DrawText(graphics, "—", font, cell, ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
+                TextFormatFlags.PreserveGraphicsClipping | TextFormatFlags.PreserveGraphicsTranslateTransform);
+        }
+
+        internal static void DrawUnavailable(Graphics graphics, Rectangle cell, ThemePalette palette)
+        {
+            var bounds = CellBounds(graphics, cell);
+            if (!bounds.IsEmpty)
+                Draw(graphics, bounds, palette, CheckState.Unchecked, false, false, false, unavailable: true);
+        }
+
+        private static Rectangle CellBounds(Graphics graphics, Rectangle cell)
+        {
+            int target = (int)Math.Round(18 * graphics.DpiX / 96F);
+            int size = Math.Min(target, Math.Min(cell.Width, cell.Height) - 4);
+            if (size < 4) return Rectangle.Empty;
+            return new Rectangle(cell.Left + (cell.Width - size) / 2, cell.Top + (cell.Height - size) / 2, size, size);
+        }
+
+        private const TextFormatFlags WrappedCaptionFlags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl |
+            TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsTranslateTransform;
+
+        internal static int MeasureWrappedCaption(Graphics graphics, ButtonBase control)
+        {
+            float scale = graphics.DpiX / 96F;
+            int labelLeft = 1 + (int)Math.Round(20 * scale) + (int)Math.Round(9 * scale);
+            return TextRenderer.MeasureText(graphics, control.Text, control.Font,
+                new Size(Math.Max(1, control.Width - labelLeft), Int32.MaxValue), WrappedCaptionFlags).Height;
+        }
+
+        internal static Rectangle DrawLabeled(PaintEventArgs e, ButtonBase control, ThemePalette palette,
+            CheckState value, bool radio, bool highlighted, bool wrapCaption = false, HorizontalAlignment captionAlignment = HorizontalAlignment.Left)
+        {
+            var p = palette ?? ThemePalette.Create(true);
+            e.Graphics.Clear(control.BackColor);
+            float scale = e.Graphics.DpiX / 96F;
+            int size = Math.Min((int)Math.Round(20 * scale), Math.Min(control.Width - 2, control.Height - 4));
+            if (size < 4) return Rectangle.Empty;
+            int offset = 0;
+            if (wrapCaption && captionAlignment != HorizontalAlignment.Left)
+            {
+                int leftInset = 1 + size + (int)Math.Round(9 * scale);
+                int available = Math.Max(1, control.Width - leftInset);
+                int measured = TextRenderer.MeasureText(e.Graphics, control.Text, control.Font,
+                    new Size(available, Int32.MaxValue), WrappedCaptionFlags).Width;
+                offset = Math.Max(0, available - measured);
+                if (captionAlignment == HorizontalAlignment.Center) offset /= 2;
+            }
+            var box = new Rectangle(1 + offset, (control.Height - size) / 2, size, size);
+            Draw(e.Graphics, box, p, value, control.Enabled, radio, highlighted);
+            int labelLeft = box.Right + (int)Math.Round(9 * scale);
+            var label = new Rectangle(labelLeft, 0, Math.Max(0, control.Width - labelLeft), control.Height);
+            var ink = control.Enabled ? p.Text : p.Muted;
+            if (wrapCaption && label.Width > 0)
+            {
+                int height = MeasureWrappedCaption(e.Graphics, control);
+                var textBounds = new Rectangle(label.Left, Math.Max(0, (label.Height - height) / 2), label.Width, height);
+                TextRenderer.DrawText(e.Graphics, control.Text, control.Font, textBounds, ink, WrappedCaptionFlags);
+            }
+            else
+            {
+                TextRenderer.DrawText(e.Graphics, control.Text, control.Font, label, ink, TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
+                    TextFormatFlags.PreserveGraphicsTranslateTransform);
+            }
+            return label;
+        }
+
+        private static void Draw(Graphics graphics, Rectangle bounds, ThemePalette palette, CheckState value,
+            bool enabled, bool radio, bool highlighted, bool unavailable = false)
+        {
+            bool marked = unavailable || value != CheckState.Unchecked;
+            Color fill = unavailable ? palette.UnavailableChoiceSurface :
+                !enabled ? palette.DisabledSurface : marked ? palette.Accent : palette.Surface;
+            Color edge = unavailable ? palette.UnavailableChoiceBorder :
+                !enabled ? palette.Border : marked ? palette.Accent : highlighted ? palette.Good : palette.ChoiceBorder;
+            Color ink = unavailable ? palette.Danger : enabled ? palette.AccentText : palette.DisabledText;
+            var state = graphics.Save();
+            try
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                float scale = graphics.DpiX / 96F;
+                using (var outline = new Pen(edge, Math.Max(1F, scale)))
+                using (var background = new SolidBrush(fill))
+                {
+                    if (radio)
+                    {
+                        graphics.FillEllipse(background, bounds);
+                        graphics.DrawEllipse(outline, bounds);
+                    }
+                    else
+                    {
+                        using (var shape = BrandButton.RoundRect(bounds, Math.Min(3F * scale, bounds.Width / 4F)))
+                        {
+                            graphics.FillPath(background, shape);
+                            graphics.DrawPath(outline, shape);
+                        }
+                    }
+                }
+                if (!marked) return;
+                float size = bounds.Width;
+                float x = bounds.Left, y = bounds.Top;
+                if (radio)
+                {
+                    using (var dot = new SolidBrush(ink))
+                        graphics.FillEllipse(dot, x + .32F * size, y + .32F * size, .36F * size, .36F * size);
+                }
+                else
+                {
+                    using (var pen = new Pen(ink, Math.Max(1F, .115F * size))
+                    { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    {
+                        if (unavailable)
+                        {
+                            graphics.DrawLine(pen, x + .32F * size, y + .32F * size, x + .68F * size, y + .68F * size);
+                            graphics.DrawLine(pen, x + .32F * size, y + .68F * size, x + .68F * size, y + .32F * size);
+                        }
+                        else if (value == CheckState.Indeterminate)
+                            graphics.DrawLine(pen, x + .27F * size, y + .5F * size, x + .73F * size, y + .5F * size);
+                        else
+                            graphics.DrawLines(pen, new[] {
+                                new PointF(x + .24F * size, y + .51F * size),
+                                new PointF(x + .43F * size, y + .69F * size),
+                                new PointF(x + .76F * size, y + .32F * size)
+                            });
+                    }
+                }
+            }
+            finally { graphics.Restore(state); }
+        }
+    }
+
     internal class BrandCheckBox : CheckBox
     {
         public ThemePalette Palette;
+        internal bool WrapCaption { get; set; }
+        internal HorizontalAlignment CaptionAlignment { get; set; }
         private bool hovered;
 
         public BrandCheckBox()
@@ -249,34 +579,44 @@ namespace ServiceTool
         }
 
         protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
-        protected override void OnCheckedChanged(EventArgs e) { base.OnCheckedChanged(e); Invalidate(); }
-
+        protected override void OnCheckStateChanged(EventArgs e) { base.OnCheckStateChanged(e); Invalidate(); }
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
         protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
         protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
         protected override void OnPaint(PaintEventArgs e)
         {
-            ThemePalette p = Palette ?? ThemePalette.Create(false);
-            e.Graphics.Clear(BackColor);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            float scale = e.Graphics.DpiX / 96F;
-            int size = Math.Min((int)(20 * scale), Math.Max(1, Height - 4));
-            Rectangle box = new Rectangle(1, (Height - size) / 2, size, size);
-            Color fill = !Enabled ? p.DisabledSurface : (Checked ? p.Accent : p.Surface);
-            using (Brush brush = new SolidBrush(fill)) e.Graphics.FillEllipse(brush, box);
-            using (Pen pen = new Pen(Enabled && (Checked || Focused || hovered) ? p.Accent : p.Border, Math.Max(1, scale)))
-                e.Graphics.DrawEllipse(pen, box);
-            if (Checked)
-            {
-                int inset = Math.Max(3, size / 3);
-                using (Brush brush = new SolidBrush(Enabled ? p.AccentText : p.DisabledText))
-                    e.Graphics.FillEllipse(brush, Rectangle.Inflate(box, -inset, -inset));
-            }
-            Rectangle label = new Rectangle(box.Right + (int)(9 * scale), 0, Math.Max(0, Width - box.Right - (int)(9 * scale)), Height);
-            TextRenderer.DrawText(e.Graphics, Text, Font, label, Enabled ? p.Text : p.Muted,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsTranslateTransform);
-            if (Enabled && Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, label, p.Text, BackColor);
+            var label = ChoiceMark.DrawLabeled(e, this, Palette, CheckState, false, Focused || hovered, WrapCaption, CaptionAlignment);
+            if (Enabled && Focused && ShowFocusCues && !label.IsEmpty)
+                ThemePalette.DrawFocusOutline(e.Graphics, label, Palette == null || Palette.Dark);
+        }
+    }
+
+    internal sealed class BrandRadioButton : RadioButton
+    {
+        public ThemePalette Palette;
+        private bool hovered;
+
+        public BrandRadioButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Opaque, true);
+        }
+
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+        protected override void OnCheckedChanged(EventArgs e) { base.OnCheckedChanged(e); Invalidate(); }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var value = Checked ? CheckState.Checked : CheckState.Unchecked;
+            var label = ChoiceMark.DrawLabeled(e, this, Palette, value, true, Focused || hovered);
+            if (Enabled && Focused && ShowFocusCues && !label.IsEmpty)
+                ThemePalette.DrawFocusOutline(e.Graphics, label, Palette == null || Palette.Dark);
         }
     }
 
@@ -299,29 +639,36 @@ namespace ServiceTool
         protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
         protected override void OnPaint(PaintEventArgs e)
         {
-            ThemePalette p = Palette ?? ThemePalette.Create(false);
+            ThemePalette p = Palette ?? ThemePalette.Create(true);
             e.Graphics.Clear(BackColor);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             float scale = e.Graphics.DpiX / 96F;
             int width = (int)Math.Round(42 * scale), height = (int)Math.Round(22 * scale);
             Rectangle track = new Rectangle(1, (Height - height) / 2, width, height);
+            Color top = Enabled ? BrandMotion.Mix(BrandButton.SecondaryFill, BrandButton.PrimaryFill, motion.Value) : p.DisabledSurface;
+            Color bottom = Enabled ? BrandMotion.Mix(BrandButton.SecondaryEnd, BrandButton.PrimaryEnd, motion.Value) : top;
             using (var shape = BrandButton.RoundRect(track, height / 2F))
-            using (var fill = new SolidBrush(!Enabled ? p.DisabledSurface : BrandMotion.Mix(p.Surface, p.Accent, motion.Value)))
-            using (var edge = new Pen(Enabled && (Checked || Focused) ? p.Accent : p.Border))
+            using (var fill = new LinearGradientBrush(track, top, bottom, LinearGradientMode.Vertical))
+            using (var edge = new Pen(Enabled ? (Focused && ShowFocusCues ? ThemePalette.SeaWaveColor(true) : Checked ? BrandButton.PrimaryBorder : BrandButton.SecondaryBorder) : p.Border))
             { e.Graphics.FillPath(fill, shape); e.Graphics.DrawPath(edge, shape); }
             int inset = Math.Max(2, (int)(3 * scale)), diameter = height - 2 * inset;
-            using (var thumb = new SolidBrush(!Enabled ? p.DisabledText : BrandMotion.Mix(p.Muted, Color.White, motion.Value)))
+            using (var thumb = new SolidBrush(!Enabled ? p.DisabledText : BrandMotion.Mix(BrandButton.SecondaryInk, Color.White, motion.Value)))
                 e.Graphics.FillEllipse(thumb, track.Left + inset + (track.Width - inset * 2 - diameter) * motion.Value,
                     track.Top + inset, diameter, diameter);
             TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(track.Right + (int)(8 * scale), 0,
                 Math.Max(1, Width - track.Right - (int)(8 * scale)), Height), Enabled ? p.Text : p.DisabledText,
                 TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
-            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle, p.Text, BackColor);
+
         }
     }
 
     internal sealed class ThemeToggleButton : Button
     {
+        internal static Size StandardSize(float scale)
+        {
+            return new Size((int)Math.Round(86 * scale), (int)Math.Round(30 * scale));
+        }
+
         public ThemePalette Palette;
         public bool Dark;
         private readonly BrandMotion hoverMotion, pressMotion;
@@ -329,6 +676,7 @@ namespace ServiceTool
         public ThemeToggleButton()
         {
             hoverMotion = new BrandMotion(this); pressMotion = new BrandMotion(this);
+            Size = StandardSize(1F);
             Text = String.Empty;
             AccessibleRole = AccessibleRole.PushButton;
             Cursor = Cursors.Hand;
@@ -351,16 +699,22 @@ namespace ServiceTool
         protected override void OnKeyUp(KeyEventArgs e) { if (e.KeyCode == Keys.Space) pressMotion.Move(0); base.OnKeyUp(e); }
         protected override void OnPaint(PaintEventArgs e)
         {
-            ThemePalette p = Palette ?? ThemePalette.Create(false);
+            ThemePalette p = Palette ?? ThemePalette.Create(true);
             e.Graphics.Clear(Parent == null ? p.Canvas : Parent.BackColor);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             float scale = e.Graphics.DpiX / 96F;
             Rectangle bounds = new Rectangle(1, 1, Math.Max(2, Width - 3), Math.Max(2, Height - 3));
-            Color track = BrandMotion.Mix(p.SurfaceAlt, p.Selection, hoverMotion.Value);
-            if (Enabled) track = BrandMotion.Mix(track, Color.Black, .12F * pressMotion.Value);
+            bool focus = Enabled && Focused && ShowFocusCues;
+            Color top = BrandMotion.Mix(BrandButton.SecondaryFill, Color.White, .05F * hoverMotion.Value);
+            Color bottom = BrandMotion.Mix(BrandButton.SecondaryEnd, Color.White, .05F * hoverMotion.Value);
+            if (Enabled)
+            {
+                top = BrandMotion.Mix(top, Color.Black, .12F * pressMotion.Value);
+                bottom = BrandMotion.Mix(bottom, Color.Black, .12F * pressMotion.Value);
+            }
             using (GraphicsPath path = BrandButton.RoundRect(bounds, bounds.Height / 2F))
-            using (Brush fill = new SolidBrush(track))
-            using (Pen edge = new Pen(p.Border))
+            using (Brush fill = new LinearGradientBrush(bounds, top, bottom, LinearGradientMode.Vertical))
+            using (Pen edge = new Pen(focus ? ThemePalette.SeaWaveColor(true) : BrandButton.SecondaryBorder))
             {
                 e.Graphics.FillPath(fill, path);
                 e.Graphics.DrawPath(edge, path);
@@ -370,10 +724,10 @@ namespace ServiceTool
             float right = bounds.Left + bounds.Width * 0.75F;
             float centerY = bounds.Top + bounds.Height / 2F;
             float active = Dark ? right : left;
-            using (Brush fill = new SolidBrush(p.Accent))
+            using (Brush fill = new SolidBrush(BrandButton.PrimaryFill))
                 e.Graphics.FillEllipse(fill, active - radius, centerY - radius, radius * 2, radius * 2);
 
-            Color sunColor = Dark ? p.Muted : p.AccentText;
+            Color sunColor = Dark ? BrandButton.SecondaryInk : Color.White;
             using (Pen pen = new Pen(sunColor, Math.Max(1.3F, 1.5F * scale)))
             {
                 e.Graphics.DrawEllipse(pen, left - 3.8F * scale, centerY - 3.8F * scale, 7.6F * scale, 7.6F * scale);
@@ -385,16 +739,13 @@ namespace ServiceTool
                         left + (float)Math.Cos(angle) * 8.1F * scale, centerY + (float)Math.Sin(angle) * 8.1F * scale);
                 }
             }
-            Color moonColor = Dark ? p.AccentText : p.Muted;
-            Color moonBackground = Dark ? p.Accent : track;
+            Color moonColor = Dark ? Color.White : BrandButton.SecondaryInk;
             using (Brush moon = new SolidBrush(moonColor))
-            using (Brush cutout = new SolidBrush(moonBackground))
+            using (Brush cutout = Dark ? (Brush)new SolidBrush(BrandButton.PrimaryFill) : new LinearGradientBrush(bounds, top, bottom, LinearGradientMode.Vertical))
             {
                 e.Graphics.FillEllipse(moon, right - 7F * scale, centerY - 7F * scale, 14F * scale, 14F * scale);
                 e.Graphics.FillEllipse(cutout, right - 2F * scale, centerY - 9F * scale, 12F * scale, 12F * scale);
             }
-            if (Focused && ShowFocusCues)
-                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(bounds, -4, -4), p.Text, track);
         }
     }
 
@@ -402,6 +753,7 @@ namespace ServiceTool
     {
         public ThemePalette Palette;
         public bool Primary, Destructive;
+        internal bool LauncherAccent { get; set; }
         public bool Selected { get; set; }
         public bool HideFocusOutline { get; set; }
         public bool KeepCustomColorsWhenDisabled { get; set; }
@@ -411,7 +763,14 @@ namespace ServiceTool
         public Color? BorderOverride { get; set; }
         public Color? LeadingAccentColor { get; set; }
         private readonly BrandMotion hoverMotion, pressMotion;
-        private Font boldFont;
+        private static readonly Font CaptionFont = new Font("Segoe UI", 10F, FontStyle.Bold);
+        internal static readonly Color PrimaryFill = Color.FromArgb(8, 125, 115);
+        internal static readonly Color PrimaryEnd = Color.FromArgb(4, 91, 84);
+        internal static readonly Color PrimaryBorder = Color.FromArgb(44, 180, 161);
+        internal static readonly Color SecondaryFill = Color.FromArgb(21, 92, 85);
+        internal static readonly Color SecondaryEnd = Color.FromArgb(8, 46, 48);
+        internal static readonly Color SecondaryBorder = Color.FromArgb(53, 140, 129);
+        internal static readonly Color SecondaryInk = Color.FromArgb(255, 195, 134);
         private Bitmap surface;
         private Color surfaceFill, surfaceEdge, surfaceBackground;
         private Color? surfaceGradientEnd;
@@ -420,6 +779,7 @@ namespace ServiceTool
         public BrandButton()
         {
             hoverMotion = new BrandMotion(this); pressMotion = new BrandMotion(this);
+            Font = CaptionFont;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             FlatStyle = FlatStyle.Flat;
             FlatAppearance.BorderSize = 0;
@@ -429,12 +789,10 @@ namespace ServiceTool
 
         protected override void OnFontChanged(EventArgs e)
         {
-            if (!Font.Bold)
+            if (!Font.Equals(CaptionFont))
             {
-                Font previous = boldFont;
-                boldFont = new Font(Font, Font.Style | FontStyle.Bold);
-                Font = boldFont;
-                if (previous != null) previous.Dispose();
+                Font = CaptionFont;
+                return;
             }
             base.OnFontChanged(e);
         }
@@ -443,7 +801,6 @@ namespace ServiceTool
         {
             if (disposing) { hoverMotion.Dispose(); pressMotion.Dispose(); }
             base.Dispose(disposing);
-            if (disposing && boldFont != null) { boldFont.Dispose(); boldFont = null; }
             if (disposing && surface != null) { surface.Dispose(); surface = null; }
         }
 
@@ -460,24 +817,10 @@ namespace ServiceTool
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            ThemePalette p = Palette ?? ThemePalette.Create(false);
-            Color fill = !Enabled ? p.DisabledSurface : ((Primary || Selected) ? p.Accent : p.Surface);
-            Color text = !Enabled ? p.DisabledText : ((Primary || Selected) ? p.AccentText : (Destructive ? p.Danger : p.Text));
-            Color edge = !Enabled ? p.Border : ((Primary || Selected) ? p.Accent : (Destructive ? p.Danger : p.Border));
-            Color? gradientEnd = null;
-            if (!p.Dark)
-            {
-                fill = Enabled ? p.Accent : Blend(p.Accent, p.Canvas, 0.40F);
-                text = p.AccentText;
-                edge = fill;
-            }
-            if (Enabled || KeepCustomColorsWhenDisabled)
-            {
-                if (FillOverride.HasValue) fill = FillOverride.Value;
-                if (TextOverride.HasValue) text = TextOverride.Value;
-                if (BorderOverride.HasValue) edge = BorderOverride.Value;
-                gradientEnd = GradientEndOverride;
-            }
+            ThemePalette p = Palette ?? ThemePalette.Create(true);
+            Color fill, text, edge;
+            Color? gradientEnd;
+            ResolveColors(out fill, out text, out edge, out gradientEnd);
             if (Enabled)
             {
                 fill = Blend(fill, Color.White, .05F * hoverMotion.Value);
@@ -485,9 +828,9 @@ namespace ServiceTool
                 if (gradientEnd.HasValue)
                     gradientEnd = Blend(Blend(gradientEnd.Value, Color.White, .05F * hoverMotion.Value),
                         Color.Black, .20F * pressMotion.Value);
-                if (!BorderOverride.HasValue && (Primary || Selected || !p.Dark)) edge = fill;
             }
-            Rectangle bounds = new Rectangle(1, 1, Math.Max(1, Width - 2), Math.Max(1, Height - 2));
+            bool focus = Enabled && Focused && ShowFocusCues && !HideFocusOutline;
+            if (focus) edge = ThemePalette.SeaWaveColor(true);
             Color background = Parent == null ? p.Canvas : Parent.BackColor;
             EnsureSurface(fill, edge, background, e.Graphics.DpiX, gradientEnd);
             e.Graphics.DrawImageUnscaled(surface, 0, 0);
@@ -521,8 +864,69 @@ namespace ServiceTool
                     new Rectangle(inset, offset, width, Height), Enabled ? LeadingAccentColor.Value : p.DisabledText,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
-            if (Focused && ShowFocusCues && !HideFocusOutline)
-                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(bounds, -5, -5), text, fill);
+        }
+
+        internal bool IsExitAction
+        {
+            get
+            {
+                string caption = Text.TrimEnd('…', '.');
+                return DialogResult == DialogResult.Cancel || caption == "Нет" || caption == "Отмена" ||
+                    caption == "Назад" || caption == "В меню" || caption == "Позже" ||
+                    caption == "Закрыть" || caption.StartsWith("Закрыть ", StringComparison.Ordinal) ||
+                    caption == "Отменить" || caption.StartsWith("Отменить ", StringComparison.Ordinal);
+            }
+        }
+
+        internal void ResolveColors(out Color fill, out Color text, out Color edge, out Color? gradientEnd)
+        {
+            if (!Enabled)
+            {
+                fill = Color.FromArgb(50, 74, 66);
+                gradientEnd = Color.FromArgb(32, 47, 44);
+                edge = Color.FromArgb(70, 93, 83);
+                text = Color.FromArgb(196, 179, 155);
+            }
+            else if (IsExitAction)
+            {
+                fill = Color.FromArgb(211, 69, 22);
+                gradientEnd = Color.FromArgb(184, 34, 0);
+                edge = Color.FromArgb(202, 85, 46);
+                text = Color.White;
+            }
+            else if (Primary && LauncherAccent)
+            {
+                fill = PrimaryFill;
+                gradientEnd = PrimaryEnd;
+                edge = PrimaryBorder;
+                text = Color.White;
+            }
+            else if (Destructive)
+            {
+                fill = Color.FromArgb(54, 38, 40);
+                gradientEnd = null;
+                edge = Color.FromArgb(181, 103, 101);
+                text = Color.FromArgb(255, 177, 174);
+            }
+            else
+            {
+                fill = SecondaryFill;
+                gradientEnd = SecondaryEnd;
+                edge = Selected ? PrimaryBorder : SecondaryBorder;
+                text = SecondaryInk;
+            }
+
+            if (Enabled || KeepCustomColorsWhenDisabled)
+            {
+                if (FillOverride.HasValue)
+                {
+                    fill = FillOverride.Value;
+                    gradientEnd = null;
+                }
+                if (GradientEndOverride.HasValue) gradientEnd = GradientEndOverride.Value;
+                if (TextOverride.HasValue) text = TextOverride.Value;
+                if (BorderOverride.HasValue) edge = BorderOverride.Value;
+            }
         }
 
         private const int CaptionInsetX = 8, CaptionInsetY = 3;
@@ -645,7 +1049,7 @@ namespace ServiceTool
         internal event EventHandler EmptyManagedPopupRequested;
         private ToolStripDropDown managedPopup;
         private Action<object> appendManagedPopupItem;
-        private bool suppressOwnerClick;
+        private int? ownerDismissMessageTime;
         public ThemePalette Palette;
         public bool HoverHighlight = false;
         private bool hovered;
@@ -674,6 +1078,8 @@ namespace ServiceTool
         private static extern bool GetComboBoxInfo(IntPtr comboHandle, ref ComboBoxInformation information);
         [System.Runtime.InteropServices.DllImport("uxtheme.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
         private static extern int SetWindowTheme(IntPtr window,string application,string identifiers);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern int GetMessageTime();
 
         public BrandComboBox()
         {
@@ -754,8 +1160,8 @@ namespace ServiceTool
             list.RowTemplate.Height = rowHeight;
             list.DefaultCellStyle.BackColor = Palette.SurfaceAlt;
             list.DefaultCellStyle.ForeColor = Palette.Text;
-            list.DefaultCellStyle.SelectionBackColor = Palette.Selection;
-            list.DefaultCellStyle.SelectionForeColor = Palette.SelectionText;
+            list.DefaultCellStyle.SelectionBackColor = Palette.RowSelection;
+            list.DefaultCellStyle.SelectionForeColor = Palette.Text;
             list.DefaultCellStyle.Padding = new Padding(5, 0, 5, 0);
             list.Columns.Add("item", "");
             foreach (object item in Items) list.Rows.Add(GetItemText(item));
@@ -771,6 +1177,7 @@ namespace ServiceTool
             var popup = new ToolStripDropDown
             {
                 AutoSize = false, Padding = new Padding(1), BackColor = Palette.Border,
+                Tag = this,
                 DropShadowEnabled = false, Renderer = new FlatPopupRenderer(),
                 LayoutStyle = ToolStripLayoutStyle.VerticalStackWithOverflow
             };
@@ -795,21 +1202,25 @@ namespace ServiceTool
                 };
             }
 
-            Action commit = delegate
+            bool committing = false;
+            Action<int> commit = row =>
             {
-                if (list.CurrentCell == null) return;
-                SelectedIndex = list.CurrentCell.RowIndex;
+                if (committing || managedPopup != popup || row < 0 || row >= Items.Count) return;
+                committing = true;
+                SelectedIndex = row;
                 OnSelectionChangeCommitted(EventArgs.Empty);
                 popup.Close();
                 if (CanFocus) Focus();
             };
-            list.CellClick += delegate(object sender, DataGridViewCellEventArgs e)
-            {
-                if (e.RowIndex >= 0) commit();
-            };
+            list.CellClick += (sender, args) => commit(args.RowIndex);
+            list.TouchCellTapped += (sender, args) => commit(args.RowIndex);
             list.KeyDown += delegate(object sender, KeyEventArgs e)
             {
-                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; commit(); }
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    if (list.CurrentCell != null) commit(list.CurrentCell.RowIndex);
+                }
                 else if (e.KeyCode == Keys.Escape || e.KeyCode == Keys.F4 || (e.Alt && e.KeyCode == Keys.Up))
                 {
                     e.SuppressKeyPress = true;
@@ -821,10 +1232,10 @@ namespace ServiceTool
             {
                 managedPopup = null;
                 appendManagedPopupItem = null;
-                suppressOwnerClick = e.CloseReason == ToolStripDropDownCloseReason.AppClicked &&
-                    RectangleToScreen(ClientRectangle).Contains(Cursor.Position);
-                if (suppressOwnerClick && IsHandleCreated)
-                    BeginInvoke((MethodInvoker)delegate { suppressOwnerClick = false; });
+                // ToolStrip can close before the owner processes the same press.
+                // Suppress that press only, even when the next press is already queued.
+                ownerDismissMessageTime = e.CloseReason == ToolStripDropDownCloseReason.AppClicked &&
+                    RectangleToScreen(ClientRectangle).Contains(Cursor.Position) ? (int?)GetMessageTime() : null;
                 OnDropDownClosed(EventArgs.Empty);
                 if (IsHandleCreated) BeginInvoke((MethodInvoker)delegate { popup.Dispose(); });
                 else popup.Dispose();
@@ -837,6 +1248,7 @@ namespace ServiceTool
             }
             else list.ClearSelection();
             list.Focus();
+            Invalidate();
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -887,16 +1299,21 @@ namespace ServiceTool
                         message.Result = managedPopup != null ? (IntPtr)1 : IntPtr.Zero;
                         return;
                     case 0x0201: // WM_LBUTTONDOWN
+                    case 0x0203: // WM_LBUTTONDBLCLK replaces the second WM_LBUTTONDOWN
                         int point = unchecked((int)message.LParam.ToInt64());
                         if (DropDownStyle == ComboBoxStyle.DropDown &&
                             !DropDownButtonRectangle().Contains((short)(point & 0xffff), (short)(point >> 16))) break;
-                        if (CanFocus) Focus();
-                        if (suppressOwnerClick) suppressOwnerClick = false;
-                        else if (managedPopup == null) ShowManagedPopup();
-                        else managedPopup.Close();
+                        bool alreadyDismissed = ownerDismissMessageTime == GetMessageTime();
+                        ownerDismissMessageTime = null;
+                        if (alreadyDismissed) return;
+                        if (managedPopup != null) managedPopup.Close();
+                        else
+                        {
+                            if (CanFocus) Focus();
+                            ShowManagedPopup();
+                        }
                         return;
                     case 0x0202: // WM_LBUTTONUP
-                    case 0x0203: // WM_LBUTTONDBLCLK
                         if (DropDownStyle == ComboBoxStyle.DropDownList) return;
                         break;
                 }
@@ -943,7 +1360,8 @@ namespace ServiceTool
             Rectangle fill = Rectangle.Intersect(inner, Rectangle.FromLTRB(button.Left - 1, 1, button.Right + 1, ClientSize.Height - 1));
             bool highlighted=HoverHighlight&&hovered;
             Color background = !Enabled ? p.DisabledSurface : (highlighted ? p.Selection : p.SurfaceAlt);
-            Color foreground = !Enabled ? p.DisabledText : (highlighted ? p.SelectionText : p.Text);
+            bool focused = Enabled && (ContainsFocus || managedPopup != null || DroppedDown);
+            Color foreground = !Enabled ? p.DisabledText : focused ? p.SeaWave : highlighted ? p.SelectionText : p.Text;
             using (Brush brush = new SolidBrush(background)) graphics.FillRectangle(brush, fill);
             float scale = graphics.DpiX / 96F;
             float centerX = button.Left + button.Width / 2F;
@@ -959,8 +1377,7 @@ namespace ServiceTool
             graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             using (Brush brush = new SolidBrush(foreground)) graphics.FillPolygon(brush, arrow);
             graphics.SmoothingMode = previous;
-            using (Pen pen = new Pen(p.Border))
-                graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            ThemePalette.DrawInputFrame(graphics, ClientSize, Enabled ? p.SeaWave : p.Border);
         }
 
         // The list is a separate native window. Handle erase and frame before
@@ -1118,6 +1535,7 @@ namespace ServiceTool
             field.Anchor=picker.Anchor=System.Windows.Forms.AnchorStyles.Top|System.Windows.Forms.AnchorStyles.Left;
             field.Margin=picker.Margin=System.Windows.Forms.Padding.Empty;
             pickerSize=new System.Drawing.Size(buttonWidth,40);picker.Size=pickerSize;
+            field.KeepCaretOnFocus=true;
             fieldFrame=new PathFieldFrame(field);
             Controls.Add(fieldFrame);Controls.Add(picker);
         }

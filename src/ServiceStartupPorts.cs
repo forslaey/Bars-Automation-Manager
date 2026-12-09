@@ -188,6 +188,8 @@ namespace ServiceTool
             }
             foreach (XmlElement setting in root.SelectNodes("./appSettings/add"))
                 AddSetting(bindings, setting.GetAttribute("key"), setting.GetAttribute("value"));
+            foreach (XmlElement value in root.SelectNodes("./applicationSettings/*/setting[@name]/value"))
+                AddSetting(bindings, ((XmlElement)value.ParentNode).GetAttribute("name"), value.InnerText);
             foreach (XmlElement item in root.SelectNodes(".//baseAddresses/add[@baseAddress]"))
                 AddSetting(bindings, "Urls", item.GetAttribute("baseAddress"));
         }

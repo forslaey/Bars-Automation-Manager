@@ -1,6 +1,9 @@
 using System;
 using System.Windows.Forms;
 using System.Linq;
+using System.Drawing;
+using System.IO;
+using System.Reflection;
 
 namespace ServiceTool
 {
@@ -17,6 +20,168 @@ namespace ServiceTool
 
         private static Button ButtonWithText(Form owner, string text)
         { return Children(owner).OfType<Button>().Single(button => button.Text == text); }
+
+        private static Card CardFor(Button button)
+        {
+            for (Control parent = button.Parent; parent != null; parent = parent.Parent)
+                if (parent is Card) return (Card)parent;
+            throw new InvalidOperationException("Launcher button has no card.");
+        }
+
+        private static bool CardAccentVisible(Card card, bool dark)
+        {
+            Color accent = ThemePalette.Create(dark).SeaWave;
+            using (var image = new Bitmap(card.Width, card.Height))
+            {
+                card.DrawToBitmap(image, card.ClientRectangle);
+                for (int y = 0; y < Math.Min(6, card.Height); y++)
+                    if (image.GetPixel(card.Width / 2, y).ToArgb() == accent.ToArgb()) return true;
+            }
+            return false;
+        }
+
+        private static void VerifyCardAccentAfterModuleClose()
+        {
+            var hub = new ManagerHub();
+            using (var context = new ManagerApplicationContext(() => hub))
+            {
+                var move = typeof(Control).GetMethod("OnMouseMove", BindingFlags.Instance | BindingFlags.NonPublic);
+                var dialogKey = typeof(ManagerHub).GetMethod("ProcessDialogKey", BindingFlags.Instance | BindingFlags.NonPublic);
+                var pointer = new object[] { new MouseEventArgs(MouseButtons.None, 0, 25, 16, 0) };
+                var library = ButtonWithText(hub, "Менеджер библиотек");
+                var bars = ButtonWithText(hub, "Программы и приложения");
+                Card libraryCard = CardFor(library), barsCard = CardFor(bars);
+                foreach (bool dark in new[] { false, true })
+                {
+                    hub.SetTheme(dark, false);
+                    hub.ActiveControl = library;
+                    move.Invoke(library, pointer);
+                    if (!CardAccentVisible(libraryCard, dark)) throw new InvalidOperationException("Library hover did not paint immediately.");
+                    using (var preview = new Bitmap(hub.Width, hub.Height))
+                    {
+                        hub.DrawToBitmap(preview, new Rectangle(Point.Empty, preview.Size));
+                        preview.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, dark ? "card-frame-dark.png" : "card-frame-light.png"));
+                    }
+
+                    var module = new LibraryManagerForm(true);
+                    context.OpenModule(typeof(LibraryManagerForm), () => module);
+                    Application.DoEvents();
+                    if (CardAccentVisible(libraryCard, dark)) throw new InvalidOperationException("The inactive launcher kept the hover.");
+                    module.Close();
+                    Application.DoEvents();
+                    if (context.CurrentWindow != hub) context.ShowHub();
+                    Application.DoEvents();
+                    hub.SetTheme(dark, false);
+                    if (CardAccentVisible(libraryCard, dark)) throw new InvalidOperationException("Returning to the launcher restored a stale border.");
+                    move.Invoke(bars, pointer);
+                    if (CardAccentVisible(libraryCard, dark) || !CardAccentVisible(barsCard, dark))
+                        throw new InvalidOperationException("One mouse move must transfer the highlight immediately.");
+                    move.Invoke(library, pointer);
+                    if (!CardAccentVisible(libraryCard, dark) || CardAccentVisible(barsCard, dark))
+                        throw new InvalidOperationException("Only a single card may be accented.");
+
+                    hub.ActiveControl = library;
+                    if (!(bool)dialogKey.Invoke(hub, new object[] { Keys.Tab }) || hub.ActiveControl == library ||
+                        !(hub.ActiveControl is BrandButton) || !CardAccentVisible(CardFor((Button)hub.ActiveControl), dark) ||
+                        CardAccentVisible(libraryCard, dark))
+                        throw new InvalidOperationException("Tab must transfer the highlight to the focused card.");
+                }
+                hub.Close();
+            }
+        }
+
+        private static void VerifyWholeCardCanOpen()
+        {
+            using (var hub = new ManagerHub())
+            using (var host = new Form { ClientSize = new Size(420, 230) })
+            {
+                int opens = 0;
+                const BindingFlags handlers = BindingFlags.Instance | BindingFlags.NonPublic;
+                var factory = typeof(ManagerHub).GetMethod("ModuleCard", handlers);
+                var card = (Card)factory.Invoke(hub, new object[] { "Заголовок", "Описание", "Открыть", new EventHandler((s, e) => opens++) });
+                host.Controls.Add(card);
+                host.Show();
+                Application.DoEvents();
+
+                var down = typeof(Control).GetMethod("OnMouseDown", handlers);
+                var move = typeof(Control).GetMethod("OnMouseMove", handlers);
+                var up = typeof(Control).GetMethod("OnMouseUp", handlers);
+                var click = new object[] { new MouseEventArgs(MouseButtons.Left, 1, 8, 8, 0) };
+                var hitTargets = new Control[] { card, card.Controls[0] }.Concat(Children(card).OfType<Label>()).ToArray();
+                foreach (var target in hitTargets)
+                {
+                    int count = opens;
+                    down.Invoke(target, click);
+                    up.Invoke(target, click);
+                    if (opens != count + 1) throw new InvalidOperationException("Click or tap on the card body must open it once.");
+                }
+
+                int before = opens;
+                down.Invoke(card, click);
+                move.Invoke(card, new object[] { new MouseEventArgs(MouseButtons.Left, 0, 90, 8, 0) });
+                up.Invoke(card, click);
+                var right = new object[] { new MouseEventArgs(MouseButtons.Right, 1, 8, 8, 0) };
+                down.Invoke(card, right);
+                up.Invoke(card, right);
+                if (opens != before) throw new InvalidOperationException("Dragging or using the right button must not open the card.");
+
+                Children(card).OfType<BrandButton>().Single().PerformClick();
+                if (opens != before + 1) throw new InvalidOperationException("The existing button activation must still work once.");
+                host.Close();
+            }
+        }
+
+        private sealed class ActionKeyWindow : BrandWindow { }
+
+        private static bool FiltersKey(Control control, Keys key, int messageId = 0x0100)
+        {
+            Message message = Message.Create(control.Handle, messageId, (IntPtr)key, IntPtr.Zero);
+            return Application.FilterMessage(ref message);
+        }
+
+        private static void VerifyKeyboardDoesNotTriggerActions()
+        {
+            using (var window = new ActionKeyWindow())
+            using (var hub = new ManagerHub())
+            using (var native = new Form())
+            using (var popup = new ToolStripDropDown())
+            {
+                var button = new Button();
+                var check = new CheckBox();
+                var list = new ListBox();
+                var field = new TextBox();
+                var path = new TextBox { ReadOnly = true };
+                var editor = new ComboBox { DropDownStyle = ComboBoxStyle.DropDown };
+                var picker = new BrandComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Palette = ThemePalette.Create(false) };
+                popup.Tag = picker;
+                var popupList = new ListBox();
+                popup.Items.Add(new ToolStripControlHost(popupList));
+                window.Controls.AddRange(new Control[] { button, check, list, field, path, editor, picker });
+                window.AcceptButton = button;
+                var hubButton = ButtonWithText(hub, "Менеджер библиотек");
+                window.Show();
+                using (new WindowActionKeyFilter())
+                {
+                    popup.Show(picker, Point.Empty);
+                    foreach (var target in new Control[] { window, hubButton, button, check, list, path, picker, popupList })
+                    {
+                        foreach (Keys key in new[] { Keys.Enter, Keys.Space })
+                            if (!FiltersKey(target, key) || !FiltersKey(target, key, 0x0101))
+                                throw new InvalidOperationException("Action keys must be blocked before a control can activate.");
+                        foreach (Keys key in new[] { Keys.Escape, Keys.Up, Keys.Down, Keys.Tab, Keys.V })
+                            if (FiltersKey(target, key))
+                                throw new InvalidOperationException("Escape, navigation and existing shortcuts must remain available.");
+                    }
+                    popup.Close();
+                    foreach (var target in new Control[] { field, editor, native })
+                        foreach (Keys key in new[] { Keys.Enter, Keys.Space })
+                            if (FiltersKey(target, key) || FiltersKey(target, key, 0x0101))
+                                throw new InvalidOperationException("Editable fields and external dialogs must retain their normal keys.");
+                }
+                if (FiltersKey(button, Keys.Space))
+                    throw new InvalidOperationException("Removing the keyboard filter must restore normal key routing.");
+            }
+        }
 
         private sealed class ActiveModule : Form, IModuleOperation
         {
@@ -99,7 +264,7 @@ namespace ServiceTool
                 var libraries = new LibraryManagerForm(true);
                 var services = new MainForm(null, true);
                 context.OpenModule(typeof(LibraryManagerForm), () => libraries);
-                var footerNames = new[] { "Показать журнал", "Компоненты", "Перезагрузка", "В меню", "Закрыть" };
+                var footerNames = new[] { "Журнал", "Компоненты", "Перезагрузка", "В меню", "Закрыть" };
                 var footer = footerNames.Select(name => ButtonWithText(libraries, name)).ToArray();
                 foreach (var state in new[] { FormWindowState.Normal, FormWindowState.Maximized })
                 {
@@ -256,6 +421,9 @@ namespace ServiceTool
                     if (context.CurrentWindow != null)
                         throw new InvalidOperationException("Closing the last window did not end the session.");
                 }
+                VerifyWholeCardCanOpen();
+                VerifyKeyboardDoesNotTriggerActions();
+                VerifyCardAccentAfterModuleClose();
                 VerifyBusyExit();
                 VerifyOwnedWindows();
                 Console.WriteLine("PASS: modeless navigation and both idle and active exit paths.");

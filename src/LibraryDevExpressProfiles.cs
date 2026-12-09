@@ -10,9 +10,9 @@ namespace ServiceTool
     {
         private sealed class Profile
         {
-            internal readonly string Version, Folder, UninstallKey;
+            internal readonly string Version, Folder, UninstallKey, InventoryVersion;
             internal readonly int Order;
-            internal bool LegacyRuntime { get { return Version == "8.2"; } }
+            internal bool LegacyRuntime { get { return InventoryVersion == "8.2"; } }
             internal string Display { get { return "DevExpress " + Version; } }
             internal string Archive { get { return Display + ".7z"; } }
             internal bool HasFolderName(string name)
@@ -20,9 +20,10 @@ namespace ServiceTool
                 return IdentityComparer.Equals(name, Folder) || IdentityComparer.Equals(name, Display);
             }
 
-            internal Profile(string version, string folder, string uninstallName, int order)
+            internal Profile(string version, string folder, string uninstallName, int order, string inventoryVersion = null)
             {
                 Version = version; Folder = folder; UninstallKey = uninstallName + "_is1"; Order = order;
+                InventoryVersion = inventoryVersion ?? version;
             }
 
             internal LibraryPackage Package(string path)
@@ -47,7 +48,7 @@ namespace ServiceTool
         };
 
         private static readonly Regex ArchiveName = new Regex(
-            @"^(?:\d+\.?\s*)?DevExpress[ _.-]+v?(?<version>8\.2|(?:20)?13\.2\.7|15\.1\.4|22\.1\.4)\.7z$",
+            @"^(?:\d+\.?\s*)?DevExpress[ _.-]+v?(?<version>\d{1,4}\.\d+(?:\.\d+){0,2})\.7z$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         private static readonly HashSet<string> LegacyWpfDesignNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -58,17 +59,41 @@ namespace ServiceTool
             "DevExpress.Wpf.Grid.v8.2.dll.VisualStudio.Design"
         };
 
-        private static Profile ForVersion(string version) { return Profiles.FirstOrDefault(p => p.Version == version); }
+        private static Profile ForVersion(string version)
+        {
+            var known = Profiles.FirstOrDefault(p => p.Version == version);
+            if (known != null) return known;
+            Version number;
+            if (!Version.TryParse(version, out number) || number.Build < 0 || version != number.ToString()) return null;
+            string family = number.Major + "." + number.Minor;
+            var template = Profiles.FirstOrDefault(p => p.Version == family ||
+                p.Version.StartsWith(family + ".", StringComparison.Ordinal));
+            if (template == null) return null;
+            string folder = "DevExpress " + (number.Major == 13 ? "20" : "") + version;
+            return new Profile(version, folder, "Библиотеки " + folder, template.Order, template.Version);
+        }
+
+        internal static bool IsAdditionalVersion(string version)
+        {
+            var profile = ForVersion(version);
+            return profile != null && profile.Version != profile.InventoryVersion;
+        }
+
+        private static Profile ProfileForArchive(string path)
+        {
+            string version = ArchiveName.Match(Path.GetFileName(path) ?? "").Groups["version"].Value;
+            if (version.StartsWith("2013.2.", StringComparison.Ordinal)) version = version.Substring(2);
+            return ForVersion(version);
+        }
         private static bool Combined(string path) { return IdentityComparer.Equals(Path.GetFileName(path), FileName); }
 
         internal static bool MatchesArchive(string path)
-        { return Combined(path) || ArchiveName.IsMatch(Path.GetFileName(path) ?? ""); }
+        { return Combined(path) || ProfileForArchive(path) != null; }
 
         internal static IEnumerable<LibraryPackage> DescribeArchives(string path)
         {
             if (Combined(path)) return Profiles.Where(p => p.Order >= 11).Select(p => p.Package(path));
-            string version = ArchiveName.Match(Path.GetFileName(path) ?? "").Groups["version"].Value;
-            var profile = ForVersion(version == "2013.2.7" ? "13.2.7" : version);
+            var profile = ProfileForArchive(path);
             return profile == null ? Enumerable.Empty<LibraryPackage>() : new[] { profile.Package(path) };
         }
 
@@ -108,7 +133,7 @@ namespace ServiceTool
 
         private static string[] Inventory(Profile profile)
         {
-            switch (profile.Version)
+            switch (profile.InventoryVersion)
             {
                 case "8.2": return Files8;
                 case "13.2.7": return Files13;

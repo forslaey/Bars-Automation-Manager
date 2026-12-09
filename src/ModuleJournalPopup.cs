@@ -41,6 +41,8 @@ namespace ServiceTool
             };
         }
 
+        internal bool IsOpen { get { return window != null && !window.IsDisposed; } }
+
         internal void Show()
         {
             if (window != null)
@@ -58,7 +60,7 @@ namespace ServiceTool
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(20) };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, ModuleNavigation.FooterButtonHeight + ModuleNavigation.ActionGap));
             card = new Card { Dock = DockStyle.Fill, Padding = new Padding(12), Margin = Padding.Empty };
             viewer = new JournalTextBox { Dock = DockStyle.Fill, Font = source.Font };
             scroll = new JournalScrollBar { Dock = DockStyle.Right, Width = 14 };
@@ -66,7 +68,7 @@ namespace ServiceTool
             card.Controls.Add(viewer);
             card.Controls.Add(scroll);
             layout.Controls.Add(card, 0, 0);
-            var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 10, 0, 0), Margin = Padding.Empty };
+            var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, ModuleNavigation.ActionGap, 0, 0), Margin = Padding.Empty };
             close = new BrandButton { Text = "Закрыть", Font = owner.Font };
             close.Click += delegate { window.Close(); };
             if (openFolder == null) ModuleNavigation.RightAlignedFooter(footer, close);

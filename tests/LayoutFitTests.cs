@@ -238,13 +238,18 @@ namespace ServiceTool
                                 var required=TextRenderer.MeasureText(Convert.ToString(cell.Value),style.Font,new Size(width,int.MaxValue),TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix);
                                 Check(required.Height<=2*style.Font.Height+2,"Source occupies at most two lines, "+row.Tag+" / "+scale);
                             }
-                            var field=Children(form).OfType<BrandTextBox>().Single();var picker=Children(form).OfType<Button>().Single(b=>b.Text=="Выбрать папку...");
+                            var field=Children(form).OfType<BrandTextBox>().Single();var picker=Children(form).OfType<Button>().Single(b=>b.Text=="Выбрать папку");
                             var frame=(PathFieldFrame)field.Parent;
                             Check(field.BorderStyle==BorderStyle.None&&Math.Abs(field.Top*2+field.Height-frame.ClientSize.Height)<=2,"Picker edit is borderless and centered inside its frame");
                             Check(Math.Abs(picker.Parent.PointToScreen(new Point(picker.Left,picker.Bottom-2)).Y-frame.Parent.PointToScreen(new Point(frame.Left,frame.Bottom-1)).Y-4*metricsScale)<=1,"Software picker has same small downward offset as utilities");
                             Check(Math.Abs(picker.Parent.PointToScreen(new Point(picker.Right,0)).X-grid.Parent.Parent.PointToScreen(new Point(grid.Parent.Right,0)).X)<=1,"Folder block anchored to right edge of working area");
                             var heading=(TableLayoutPanel)frame.Parent.Parent;var title=heading.GetControlFromPosition(0,1);var caption=heading.GetControlFromPosition(1,1);
                             Check(title.Top==caption.Top&&title.Height==caption.Height,"Title and folder caption share one row");
+                            var footerActions = Children(form).OfType<BrandButton>().ToDictionary(button => button.Text);
+                            Check(new[] { "Установить", "Удалить", "Настроить удалённый доступ", "Проверить версии в сети",
+                                "Приложения по умолчанию", "Отменить" }.All(actionCaption =>
+                                    Math.Abs(footerActions[actionCaption].Height - footerActions["В меню"].Height) <= 1),
+                                "Software action rows match the standard footer button height");
                             var choices=Children(form).OfType<BrandCheckBox>().ToArray();var first=choices.OrderBy(c=>c.Top).First();var last=choices.OrderBy(c=>c.Top).Last();var install=Children(form).OfType<Button>().Single(b=>b.Text=="Установить");
                             int topGap=first.Parent.PointToScreen(first.Location).Y-grid.Parent.Parent.PointToScreen(new Point(grid.Parent.Left,grid.Parent.Bottom)).Y;
                             int bottomGap=install.Parent.PointToScreen(install.Location).Y-last.Parent.PointToScreen(new Point(last.Left,last.Bottom)).Y;
@@ -264,10 +269,38 @@ namespace ServiceTool
                                     "Launcher text fits at scale " + scale + ": " + label.Text);
                             foreach(var card in cards){var b=Children(card).OfType<BrandButton>().Single();var at=card.PointToClient(b.PointToScreen(Point.Empty));Check(Math.Abs(at.X*2+b.Width-card.Width)<=2,"Launcher action horizontally centered");Check(card.Height-at.Y-b.Height>=12*metricsScale && card.Height-at.Y-b.Height<=16*metricsScale,"Launcher action near lower edge with consistent inset at "+scale+" card "+card.Size+" gap "+(card.Height-at.Y-b.Height));}
                         }
+                        if (form is MainForm)
+                        {
+                            var buttons = Children(form).OfType<BrandButton>().ToDictionary(button => button.Text);
+                            var monitor = buttons["Мониторинг служб"];
+                            var sql = buttons["Подключение к базе данных"];
+                            var logs = buttons["Собрать логи"];
+                            var open = buttons["Открыть службы"];
+                            Check(monitor.Parent == sql.Parent && monitor.Left == sql.Left && monitor.Width == sql.Width &&
+                                Math.Abs(monitor.Height - sql.Height) <= 1 && sql.Top > monitor.Bottom, "Monitor aligned immediately above SQL");
+                            Check(logs.Parent == open.Parent && logs.Top == open.Top && open.Left > logs.Right,
+                                "Windows services follows log collection");
+                        }
+                        if (form is InitialSystemSettingsForm)
+                        {
+                            var buttons = Children(form).OfType<BrandButton>().ToDictionary(button => button.Text);
+                            var systemHeight = buttons["В меню"].Height;
+                            Check(new[] { "Применить настройки", "Откатить настройки", "Проверить настройки", "Применить всё",
+                                "Подключение по Wi-Fi", "Резервное копирование БД", "Откатить всё", "Применить обои", "Часовой пояс", "Отменить действие" }.All(text =>
+                                    Math.Abs(buttons[text].Height - systemHeight) <= 1), "Settings actions match the standard footer height");
+                            Check(buttons["Откатить настройки"].Right < buttons["Откатить всё"].Left &&
+                                buttons["Откатить всё"].Right < buttons["Проверить настройки"].Left &&
+                                buttons["Применить всё"].Parent == buttons["Проверить настройки"].Parent &&
+                                buttons["Проверить настройки"].Right < buttons["Отменить действие"].Left &&
+                                buttons["Отменить действие"].Right == buttons["Отменить действие"].Parent.ClientSize.Width &&
+                                buttons["Подключение по Wi-Fi"].Parent == buttons["Резервное копирование БД"].Parent &&
+                                buttons["Подключение по Wi-Fi"].Right < buttons["Резервное копирование БД"].Left,
+                                "Batch rollback and Wi-Fi are in their requested positions");
+                        }
                         if(form is LibraryManagerForm)
                         {
-                            var actions=Children(form).OfType<Button>().Where(b=>new[]{"Показать журнал","Перезагрузка","Компоненты","В меню","Закрыть"}.Contains(b.Text)).OrderBy(b=>b.Left).ToArray();
-                            Check(actions.Length==5&&actions.Select(b=>b.Size).Distinct().Count()==1,"Footer actions have equal dimensions");
+                            var actions=Children(form).OfType<Button>().Where(b=>new[]{"Журнал","Перезагрузка","Компоненты","В меню","Закрыть"}.Contains(b.Text)).OrderBy(b=>b.Left).ToArray();
+                            Check(actions.Length==5&&actions.Select(b=>b.Height).Distinct().Count()==1&&actions.Max(b=>b.Width)-actions.Min(b=>b.Width)<=1,"Footer actions have equal dimensions within pixel rounding");
                             int gap=actions[1].Left-actions[0].Right;
                             Check(gap>0&&actions.Skip(1).Where((b,i)=>b.Left-actions[i].Right!=gap).Count()==0,"Footer actions have equal gaps");
                         }
@@ -292,9 +325,17 @@ namespace ServiceTool
                     RunWindow<AboutDialog>(() => new AboutDialog(palette,null), dark, scale, form =>
                     {
                         inspectForm(form);
-                        var version = Children(form).OfType<LinkLabel>().Single(label => label.Text.StartsWith("Версия "));
-                        Check(version.Links.Count == 1 && Equals(version.Links[0].LinkData,
-                            "https://github.com/forslaey/Bars-Automation-Manager"), "Version links to the current GitHub repository");
+                        var version = Children(form).OfType<LauncherTitleButton>().Single(button => button.Text.StartsWith("Версия "));
+                        Check(version.SideLines && version.AccessibleDescription == "Показать изменения установленной версии", "The version offers the installed release notes");
+                        var heading = Children(form).OfType<Label>().Single(label => label.Text == "МЕНЕДЖЕР АВТОМАТИЗАЦИИ БАРС");
+                        var greeting = Children(form).OfType<Label>().Single(label => label.Text.StartsWith("Привет, меня зовут Полина"));
+                        Check(heading.Bottom <= version.Top && version.Bottom <= greeting.Top,
+                            "The version is between the heading and Polina's greeting");
+                        var logos = Children(form).OfType<PictureBox>().Where(logo => logo.Parent.Name == "AboutTechnologies").ToArray();
+                        Check(logos.Select(logo => logo.AccessibleName).SequenceEqual(new[] { "Rust", "C#", "PowerShell", "Batch", "OpenAI" }) &&
+                            logos.All(logo => logo.Image != null && logo.Right <= logo.Parent.ClientSize.Width),
+                            "Technology logos are embedded, visible and in the approved order");
+                        Check(Math.Abs((logos[0].Left + logos[0].Width / 2.0 + logos[2].Left + logos[2].Width / 2.0) / 2.0 - (logos[1].Left + logos[1].Width / 2.0)) <= 1, "C# is centered between Rust and PowerShell");
                     });
                     RunWindow<ServiceAccountDialog>(() => new ServiceAccountDialog(palette,ServiceInstallProfile.Default(@"C:\fixture\HttpService.exe"),false), dark, scale, inspectForm);
                     RunWindow<SoftwareRemoteDialog>(() => new SoftwareRemoteDialog(palette,null,"anydesk"), dark, scale, inspectForm);

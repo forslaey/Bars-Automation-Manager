@@ -213,7 +213,17 @@ namespace ServiceTool
                 } else await Check();
             };
         }
-        protected override void OnThemeChanged() { foreach (var row in rows) row.Choice.Palette = Colors; }
+        protected override void OnThemeChanged() { foreach (var row in rows) { row.Choice.Palette = Colors; StyleFeatureStatus(row); } }
+        private void StyleFeatureStatus(Row row)
+        {
+            var state = states.Count == 0 ? WindowsComponents.ComponentState.Unknown : WindowsComponents.Classify(row.Profile, states);
+            var tone = state == WindowsComponents.ComponentState.Installed ? RowStatusTone.Ready :
+                state == WindowsComponents.ComponentState.Missing || state == WindowsComponents.ComponentState.Unavailable
+                    ? RowStatusTone.Unavailable : RowStatusTone.Neutral;
+            row.Choice.Parent.BackColor = TableRowStatus.Background(Colors, tone);
+            var color = TableRowStatus.Foreground(Colors, tone);
+            row.Status.ForeColor = color.IsEmpty ? Colors.Muted : color;
+        }
         private void Lock(bool busy)
         { Busy = busy; check.Enabled = !busy; Back.Enabled = !busy || ManagerApplicationContext.ActiveContext != null; if (busy) foreach (var row in rows) row.Choice.Enabled = false; else ApplyStates(); }
         private void ApplyStates()
@@ -227,6 +237,7 @@ namespace ServiceTool
                 // Installed rows stay selectable so the same window can remove them.
                 row.Choice.Enabled = !Busy && (state == WindowsComponents.ComponentState.Missing || state == WindowsComponents.ComponentState.Partial || state == WindowsComponents.ComponentState.Installed);
                 if (!row.Choice.Enabled) row.Choice.Checked = false;
+                StyleFeatureStatus(row);
             }
             UpdateAction();
         }

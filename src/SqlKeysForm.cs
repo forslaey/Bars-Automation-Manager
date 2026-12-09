@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace ServiceTool
@@ -41,8 +42,8 @@ namespace ServiceTool
             };
             lines.DefaultCellStyle.BackColor = palette.Surface;
             lines.DefaultCellStyle.ForeColor = palette.Text;
-            lines.DefaultCellStyle.SelectionBackColor = palette.Selection;
-            lines.DefaultCellStyle.SelectionForeColor = palette.SelectionText;
+            lines.DefaultCellStyle.SelectionBackColor = palette.RowSelection;
+            lines.DefaultCellStyle.SelectionForeColor = palette.Text;
             lines.DefaultCellStyle.Padding = new Padding(6, 3, 6, 3);
             lines.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
             lines.Columns.Add(new DataGridViewTextBoxColumn { SortMode = DataGridViewColumnSortMode.NotSortable });
@@ -69,7 +70,7 @@ namespace ServiceTool
             content.Controls.Add(feedback, 0, 2);
             Action<string> copyKey = key =>
             {
-                if (Copy(key, writeClipboard ?? Clipboard.SetText)) feedback.Text = "Ключ скопирован";
+                if (Copy(key, writeClipboard ?? SqlKeyClipboard.Copy)) feedback.Text = "Ключ скопирован";
             };
             copy.Click += delegate { copyKey(selectedKey()); };
             lines.SelectionChanged += delegate
@@ -111,6 +112,7 @@ namespace ServiceTool
             content.Controls.Add(footer, 0, 3);
             Controls.Add(content);
             Shown += delegate { lines.ClearSelection(); };
+            FormClosed += delegate { lines.Rows.Clear(); };
         }
 
         private bool Copy(string value, Action<string> writeClipboard)
@@ -126,6 +128,50 @@ namespace ServiceTool
                 BrandMessageBox.Show(this, "Буфер обмена занят. Повтори попытку.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return false;
             }
+        }
+    }
+
+    internal static class SqlKeyClipboard
+    {
+        [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+        [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr owner);
+        [DllImport("user32.dll")] private static extern bool EmptyClipboard();
+        [DllImport("user32.dll")] private static extern bool CloseClipboard();
+
+        private static Timer expiry;
+        private static uint sequence;
+        private static int attempts;
+
+        internal static void Copy(string value)
+        {
+            var data = new DataObject(DataFormats.UnicodeText, value);
+            data.SetData("CanIncludeInClipboardHistory", false, new System.IO.MemoryStream(new byte[4]));
+            data.SetData("CanUploadToCloudClipboard", false, new System.IO.MemoryStream(new byte[4]));
+            Clipboard.SetDataObject(data, true);
+            sequence = GetClipboardSequenceNumber();
+            attempts = 0;
+            if (expiry == null)
+            {
+                expiry = new Timer();
+                expiry.Tick += Expire;
+                Application.ApplicationExit += Expire;
+            }
+            expiry.Stop();
+            expiry.Interval = 90000;
+            expiry.Start();
+        }
+
+        private static void Expire(object sender, EventArgs args)
+        {
+            if (sequence == 0 || GetClipboardSequenceNumber() != sequence) { expiry.Stop(); return; }
+            if (!OpenClipboard(IntPtr.Zero))
+            {
+                if (++attempts >= 5) expiry.Stop();
+                else expiry.Interval = 1000;
+                return;
+            }
+            try { if (GetClipboardSequenceNumber() == sequence) EmptyClipboard(); }
+            finally { CloseClipboard(); expiry.Stop(); }
         }
     }
 }

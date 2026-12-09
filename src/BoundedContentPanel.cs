@@ -146,7 +146,7 @@ namespace ServiceTool
             lastViewport = ClientSize;
         }
     }
-    // Limit the working area, while allowing the containing window to be maximized.
+    // Limit the working area to the available screen bounds.
     // ScaleControl follows both WinForms DPI scaling and explicit Scale calls.
     internal sealed class BoundedContentPanel : DeferredContentPanel
     {

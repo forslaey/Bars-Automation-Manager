@@ -2,7 +2,9 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace ServiceTool
@@ -39,7 +41,7 @@ namespace ServiceTool
             logo.Dock = DockStyle.Fill; logo.SizeMode = PictureBoxSizeMode.Zoom; logo.Margin = new Padding(0, 6, 0, 6); logo.Cursor = Cursors.Hand;
             BrandAssets.BindWebsite(logo, tips, this);
             header.Controls.Add(logo, 1, 0);
-            theme.Size = new Size(86, 40); theme.Anchor = AnchorStyles.None; theme.AccessibleName = "Сменить тему";
+            theme.Anchor = AnchorStyles.None; theme.AccessibleName = "Сменить тему";
             theme.Click += delegate { SetTheme(!Colors.Dark, true); }; header.Controls.Add(theme, 2, 0); Root.Controls.Add(header, 0, 0);
         }
         protected void HideThemeSelector(){theme.Visible=false;theme.Enabled=false;}
@@ -62,7 +64,9 @@ namespace ServiceTool
             bool moveToggle = compact && compactHeader != null;
             int height = (int)Math.Round((moveToggle ? 0 : compact ? (keepLogo ? 66 : 46) : normalHeight) * scale);
             var destination = moveToggle ? compactHeader : header;
-            if (Root.RowStyles[0].Height == height && theme.Parent == destination) return;
+            Size toggleSize;
+            using (var graphics = CreateGraphics()) toggleSize = ThemeToggleButton.StandardSize(graphics.DpiY / 96F);
+            if (Root.RowStyles[0].Height == height && theme.Parent == destination && theme.Size == toggleSize) return;
             Root.SuspendLayout();
             try
             {
@@ -72,9 +76,9 @@ namespace ServiceTool
                 header.Margin = new Padding(0, 0, 0, (int)Math.Round((compact ? 4 : 12) * scale));
                 header.Padding = new Padding(0, (int)Math.Round((compact ? 0 : 8) * scale), 0, 0);
                 theme.Anchor = moveToggle ? AnchorStyles.Right : AnchorStyles.None;
-                theme.Size = new Size((int)Math.Round(86 * scale), (int)Math.Round((compact ? 30 : 40) * scale));
                 theme.Margin = Padding.Empty;
                 if (theme.Parent != destination) destination.Controls.Add(theme, moveToggle ? 1 : 2, 0);
+                theme.Size = toggleSize;
             }
             finally { Root.ResumeLayout(true); }
         }
@@ -87,6 +91,7 @@ namespace ServiceTool
                 AutoScaleDimensions=new SizeF(96,96);
                 PerformAutoScale();
                 ResumeLayout(true);
+                using (var graphics = CreateGraphics()) theme.Size = ThemeToggleButton.StandardSize(graphics.DpiY / 96F);
                 if(Root.AutoScroll&&Root.Parent==this)
                 {
                     // A Dock.Fill body with a minimum height does not reliably
@@ -115,7 +120,7 @@ namespace ServiceTool
         }
         protected void Describe(Control control, string description) { tips.SetToolTip(control, description); }
         protected BrandButton Button(string text, bool primary)
-        { return new BrandButton { Text = text, Primary = primary, Palette = Colors, Dock = DockStyle.Fill, Margin = new Padding(0, 0, 10, 0), Font = Font }; }
+        { return new BrandButton { Text = text, Primary = primary, Palette = Colors, Dock = DockStyle.Fill, Margin = new Padding(0, 0, ModuleNavigation.ActionGap, 0), Font = Font }; }
         protected Label Label(string text, bool muted)
         { return new Label { Text = text, Tag = muted ? "muted" : "", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, AutoEllipsis = true }; }
         protected Label ModuleHeading(string text)
@@ -124,7 +129,8 @@ namespace ServiceTool
         { return new InputCaptionLabel { Text=text.TrimEnd(':')+":",Tag=muted?"muted":"",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,Margin=Padding.Empty,AutoEllipsis=true }; }
         public void SetTheme(bool dark, bool persist)
         {
-            Colors = ThemePalette.Create(dark); BackColor = Colors.Canvas; ForeColor = Colors.Text;
+            Colors = ThemePalette.Create(dark);
+            BackColor = Colors.Canvas; ForeColor = Colors.Text;
             logo.Image = lightLogo; theme.Palette = Colors; theme.Dark = dark;
             ApplyTree(this, Colors.Canvas); NativeWindowTheme.Apply(this, dark); OnThemeChanged(); Invalidate(true);
             if (persist) ThemePreference.TrySave(dark);
@@ -136,6 +142,7 @@ namespace ServiceTool
             control.BackColor = background; control.ForeColor = Convert.ToString(control.Tag) == "muted" ? Colors.Muted : Colors.Text;
             var button = control as BrandButton; if (button != null) button.Palette = Colors;
             var check = control as BrandCheckBox; if(check!=null)check.Palette=Colors;
+            var radio = control as BrandRadioButton; if (radio != null) radio.Palette = Colors;
             var journalScroll = control as JournalScrollBar; if (journalScroll != null) journalScroll.Palette = Colors;
             var toggle = control as RefreshToggle; if (toggle != null) toggle.Palette = Colors;
             var input = control as BrandTextBox; if (input != null) { input.Palette = Colors; input.BackColor = Colors.SurfaceAlt; }
@@ -151,8 +158,17 @@ namespace ServiceTool
     }
     internal sealed class ManagerHub : ManagerModuleForm
     {
-        public ManagerHub() : base("Менеджер автоматизации Барс", new Size(1120, 770))
+        [DllImport("user32.dll")] private static extern IntPtr GetMessageExtraInfo();
+        private readonly System.Windows.Forms.Timer cardPress = new System.Windows.Forms.Timer { Interval = 160 };
+        private Card pointerCard, accentedCard;
+        private readonly Func<Task<StartupSettingsSnapshot>> takeStartupSettings;
+
+        public ManagerHub() : this(null) { }
+
+        internal ManagerHub(Func<Task<StartupSettingsSnapshot>> takeStartupSettings) : base("Менеджер автоматизации Барс", new Size(1120, 770))
         {
+            this.takeStartupSettings = takeStartupSettings;
+            cardPress.Tick += delegate { cardPress.Stop(); SetCardAccent(pointerCard); };
             FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false; MinimumSize = new Size(870, 740); ClientSize = new Size(1120, 770);
             Root.Padding = new Padding(20, 8, 20, 10); Root.RowStyles[0].Height = 84;
             Root.AutoScroll=false;
@@ -229,7 +245,7 @@ namespace ServiceTool
             modules.Controls.Add(ModuleCard("Менеджер библиотек", "Установка и проверка библиотек.\r\nОбновления .NET и Windows.", "Менеджер библиотек", delegate { OpenBundleModule(BundleSection.Libraries, () => new LibraryManagerForm(false)); }), 1, 0);
             modules.Controls.Add(ModuleCard("Прикладные программы", "Установка и удаление программ.\r\nНастройка удалённого доступа.", "Прикладные программы", delegate { OpenBundleModule(BundleSection.Software, () => new SoftwareManagerForm(false)); }), 0, 2);
             modules.Controls.Add(ModuleCard("Утилиты и прошивки", "Скачивание, распаковка, удаление фирменных утилит и прошивок.", "Утилиты и прошивки", delegate { OpenBundleModule(BundleSection.Tools, () => new ToolsDeploymentForm(false)); }), 1, 2);
-            modules.Controls.Add(ModuleCard("Первичные системные настройки", "Политики и защита Windows.\r\nПрава папок и режим КСО.", "Открыть настройки", delegate { OpenModule(() => new InitialSystemSettingsForm()); }), 0, 0);
+            modules.Controls.Add(ModuleCard("Первичные системные настройки", "Политики и защита Windows.\r\nПрава папок и режим КСО.", "Открыть настройки", delegate { OpenModule(CreateInitialSettings); }), 0, 0);
             modules.Controls.Add(ModuleCard("Логи программ", "Удобный сбор логов для модулей Барс.", "ЛОГИ ПРОГРАММ", delegate { OpenModule(() => new ApplicationLogsForm()); }), 2, 2);
             modules.Controls.Add(ModuleCard("SQL Server и SQL Server Management Studio", "Комплекты SQL Server и SSMS.", "SQL Server и SSMS", delegate { OpenBundleModule(BundleSection.Sql, () => new SqlModuleForm()); }), 0, 1);
             modules.Controls.Add(ModuleCard("Программы и приложения", "Тихая установка программ Барс.\r\nРаспаковка и копирование Android-приложений.", "Программы и приложения", delegate { OpenBundleModule(BundleSection.BarsPrograms, () => new BarsProgramsForm()); }), 1, 1);
@@ -242,16 +258,16 @@ namespace ServiceTool
             content.Controls.Add(new FillContentPanel(body) { Margin = Padding.Empty }, 0, 0);
             var footer = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, 12, 0, 12) };
 
-            var guide = Button("Инструкция", false);
+            var guide = Button("Инструкция", true);
             guide.AccessibleName = "Открыть инструкцию";
             guide.Click += async delegate
             {
                 using (var dialog = new UserGuideForm()) await ModuleNavigation.ShowOwnedAsync(this, dialog, false);
                 if (!IsDisposed) SetTheme(ThemePreference.LoadDark(), false);
             };
-            var bundle = Button("Скачать комплект", false);
+            var bundle = Button("Скачать комплект", true);
             bundle.Click += delegate { OpenBundleModule(BundleSection.Any, () => new BundleDownloadForm()); };
-            var exit = Button("Закрыть программу", false);
+            var exit = Button("Закрыть программу", true);
             exit.Click += delegate { Close(); };
 
             var footerButtons = new[] { guide, bundle, exit };
@@ -259,6 +275,7 @@ namespace ServiceTool
             {
                 button.Dock = DockStyle.None;
                 button.Margin = Padding.Empty;
+                button.LauncherAccent = true;
                 footer.Controls.Add(button);
             }
             bool layingOutFooter = false;
@@ -300,16 +317,6 @@ namespace ServiceTool
             SetTheme(Colors.Dark, false);
         }
         private const int ModuleRowHeight = 160;
-        private static void EqualRows(TableLayoutPanel panel, int rows)
-        {
-            if (panel.Height <= 0) return;
-            int each = panel.Height / rows;
-            if (each <= 0) return;
-            bool changed = false;
-            for (int i = 0; i < rows && i < panel.RowStyles.Count; i++)
-                if ((int)panel.RowStyles[i].Height != each) { panel.RowStyles[i] = new RowStyle(SizeType.Absolute, each); changed = true; }
-            if (changed) panel.PerformLayout();
-        }
         private Card ModuleCard(string title, string description, string action, EventHandler click)
         {
             var card = new Card { Dock = DockStyle.Fill, Padding = new Padding(18, 12, 18, 14), Margin = new Padding(5, 0, 5, 10) };
@@ -319,7 +326,7 @@ namespace ServiceTool
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56)); layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
             var heading = new InheritedThemeLabel { Text = title.ToUpperInvariant(), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Margin = Padding.Empty }; heading.Font = new Font("Segoe UI", 13, FontStyle.Bold); layout.Controls.Add(heading, 0, 0);
             var detail = new InheritedThemeLabel { Font = new Font(Font, Font.Style), Text = description.Replace("\r\n", " "), Tag = "muted", Dock = DockStyle.Fill, Margin = Padding.Empty }; detail.TextAlign = ContentAlignment.MiddleCenter; detail.AutoEllipsis = false; layout.Controls.Add(detail, 0, 1);
-            BrandButton open = Button(action, true); open.Margin = new Padding(0, 0, 0, 0); open.Dock = DockStyle.None; open.Anchor = AnchorStyles.Bottom; open.Size = new Size(280, 50); open.Click += click;
+            BrandButton open = Button(action, true); open.LauncherAccent = true; open.Margin = new Padding(0, 0, 0, 0); open.Dock = DockStyle.None; open.Anchor = AnchorStyles.Bottom; open.Size = new Size(280, 50); open.Click += click;
             layout.Controls.Add(open, 0, 2);
             bool fitting = false;
             layout.Layout += delegate
@@ -329,7 +336,106 @@ namespace ServiceTool
                 try { FitCardText(layout, heading, detail); }
                 finally { fitting = false; }
             };
-            layout.Layout+=delegate{int width=Math.Max(1,Math.Min((int)Math.Round(280F*open.Height/50F),layout.ClientSize.Width));if(open.Width!=width)open.Width=width;}; card.Controls.Add(layout); return card;
+            layout.Layout+=delegate{int width=Math.Max(1,Math.Min((int)Math.Round(280F*open.Height/50F),layout.ClientSize.Width));if(open.Width!=width)open.Width=width;};
+            card.Controls.Add(layout);
+            TrackCardPointer(card, card, open);
+            return card;
+        }
+
+        private void TrackCardPointer(Control element, Card card, BrandButton open)
+        {
+            element.Cursor = Cursors.Hand;
+            Rectangle? clickArea = null;
+            EventHandler enter = delegate { if (!IsTouchPointer()) PointAtCard(card); };
+            element.MouseEnter += enter;
+            element.MouseMove += (sender, e) =>
+            {
+                if (clickArea.HasValue && !clickArea.Value.Contains(e.Location)) clickArea = null;
+                enter(sender, e);
+            };
+            element.MouseLeave += delegate
+            {
+                if (pointerCard == card && !card.RectangleToScreen(card.ClientRectangle).Contains(Cursor.Position))
+                    PointAtCard(null);
+            };
+            element.MouseDown += delegate(object sender, MouseEventArgs e)
+            {
+                clickArea = null;
+                if (e.Button != MouseButtons.Left) return;
+                if (element != open && e.Clicks == 1)
+                {
+                    Size drag = SystemInformation.DragSize;
+                    clickArea = new Rectangle(e.X - drag.Width / 2, e.Y - drag.Height / 2, drag.Width, drag.Height);
+                }
+                if (IsTouchPointer()) pointerCard = null;
+                if (pointerCard == card) return;
+                SetCardAccent(card);
+                cardPress.Stop();
+                cardPress.Start();
+            };
+            if (element != open)
+                element.MouseUp += delegate(object sender, MouseEventArgs e)
+                {
+                    bool activate = e.Button == MouseButtons.Left && clickArea.HasValue &&
+                        clickArea.Value.Contains(e.Location) && element.ClientRectangle.Contains(e.Location);
+                    clickArea = null;
+                    if (activate) open.PerformClick();
+                };
+            foreach (Control child in element.Controls) TrackCardPointer(child, card, open);
+        }
+
+        private static bool IsTouchPointer() { return ServiceGrid.IsTouchMouse(GetMessageExtraInfo().ToInt64()); }
+
+        private void PointAtCard(Card card)
+        {
+            var context = ManagerApplicationContext.ActiveContext;
+            if (card != null && context != null && context.CurrentWindow != this) return;
+            pointerCard = card;
+            cardPress.Stop();
+            SetCardAccent(card);
+        }
+
+        internal void ClearCardAccent() { PointAtCard(null); }
+
+        private void SetCardAccent(Card card)
+        {
+            if (accentedCard == card) return;
+            if (accentedCard != null) accentedCard.SetAccent(false);
+            accentedCard = card;
+            if (accentedCard != null) accentedCard.SetAccent(true);
+        }
+
+        protected override bool ProcessDialogKey(Keys keyData)
+        {
+            bool handled = base.ProcessDialogKey(keyData);
+            var key = keyData & Keys.KeyCode;
+            if (handled && (key == Keys.Tab || key == Keys.Left || key == Keys.Right || key == Keys.Up || key == Keys.Down))
+            {
+                pointerCard = null;
+                cardPress.Stop();
+                Control focus = ActiveControl;
+                while (focus != null && !(focus is Card)) focus = focus.Parent;
+                SetCardAccent(focus as Card);
+            }
+            return handled;
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            ClearCardAccent();
+            base.OnDeactivate(e);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            if (cardPress != null && !Disposing && !Visible) PointAtCard(null);
+            base.OnVisibleChanged(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) cardPress.Dispose();
+            base.Dispose(disposing);
         }
         private void FitCardText(TableLayoutPanel layout, Label heading, Label detail)
         {
@@ -364,6 +470,11 @@ namespace ServiceTool
 
         internal Func<Form> RequestedModule { get; private set; }
         internal Type RequestedModuleType { get; private set; }
+
+        private InitialSystemSettingsForm CreateInitialSettings()
+        {
+            return new InitialSystemSettingsForm(startupSettings: takeStartupSettings == null ? null : takeStartupSettings());
+        }
 
         private CancellationTokenSource bundleSearch;
 

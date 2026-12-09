@@ -11,7 +11,14 @@ namespace ServiceTool
 
         // .NET Framework 4.8 ZipArchiveEntry does not expose the stored CRC.
         // The central directory stores it even when the local header uses a data descriptor.
-        internal static uint[] ReadChecksums(Stream stream, int entryCount, CancellationToken token)
+        internal struct EntryRecord
+        {
+            internal uint Crc, PackedSize, LocalHeader;
+            internal ushort Flags, Method;
+            internal long DirectoryStart;
+        }
+
+        internal static EntryRecord[] ReadChecksums(Stream stream, int entryCount, CancellationToken token)
         {
             using (var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, true))
             {
@@ -36,18 +43,24 @@ namespace ServiceTool
                 }
                 if (directory < 0 || directory > end) throw InvalidDirectory();
                 stream.Position = directory;
-                var checksums = new uint[entryCount];
+                var checksums = new EntryRecord[entryCount];
                 for (int i = 0; i < checksums.Length; i++)
                 {
                     token.ThrowIfCancellationRequested();
                     long header = stream.Position;
                     if (header > end - 46 || reader.ReadUInt32() != 0x02014b50)
                         throw InvalidDirectory();
+                    stream.Position = header + 8;
+                    var record = new EntryRecord { Flags = reader.ReadUInt16(), Method = reader.ReadUInt16(), DirectoryStart = directory };
                     stream.Position = header + 16;
-                    checksums[i] = reader.ReadUInt32();
+                    record.Crc = reader.ReadUInt32();
+                    record.PackedSize = reader.ReadUInt32();
                     stream.Position = header + 28;
                     int metadataLength = reader.ReadUInt16() + reader.ReadUInt16() + reader.ReadUInt16();
                     if (metadataLength > end - header - 46) throw InvalidDirectory();
+                    stream.Position = header + 42;
+                    record.LocalHeader = reader.ReadUInt32();
+                    checksums[i] = record;
                     stream.Position = header + 46 + metadataLength;
                 }
                 return checksums;
@@ -80,10 +93,13 @@ namespace ServiceTool
             return new InvalidDataException("Повреждено оглавление ZIP.");
         }
 
-        internal static void CopyEntry(ZipArchiveEntry entry, uint expected, Stream output,
+        internal static void CopyEntry(Stream source, ZipArchiveEntry entry, EntryRecord record, Stream output,
             byte[] buffer, CancellationToken token, Action<int> report = null)
         {
-            uint crc = UInt32.MaxValue;
+            token.ThrowIfCancellationRequested();
+            if (RustZipPayload.TryInflate(source, entry, record, output, buffer, token, report)) return;
+            var nativeCrc = RustZipCrc.Update;
+            uint crc = nativeCrc == null ? UInt32.MaxValue : 0;
             long length = 0;
             using (var input = entry.Open())
             {
@@ -93,17 +109,20 @@ namespace ServiceTool
                     token.ThrowIfCancellationRequested();
                     length += count;
                     if (length > entry.Length) throw InvalidEntry(entry);
-                    for (int i = 0; i < count; i++)
-                        crc = CrcTable[(crc ^ buffer[i]) & 255] ^ (crc >> 8);
+                    if (nativeCrc != null) crc = nativeCrc(crc, buffer, (uint)count);
+                    else
+                        for (int i = 0; i < count; i++)
+                            crc = CrcTable[(crc ^ buffer[i]) & 255] ^ (crc >> 8);
                     if (output != null) output.Write(buffer, 0, count);
                     if (report != null) report(count);
                 }
             }
             token.ThrowIfCancellationRequested();
-            if (length != entry.Length || (crc ^ UInt32.MaxValue) != expected) throw InvalidEntry(entry);
+            if (nativeCrc == null) crc ^= UInt32.MaxValue;
+            if (length != entry.Length || crc != record.Crc) throw InvalidEntry(entry);
         }
 
-        private static InvalidDataException InvalidEntry(ZipArchiveEntry entry)
+        internal static InvalidDataException InvalidEntry(ZipArchiveEntry entry)
         {
             return new InvalidDataException("Повреждены данные ZIP: " + entry.FullName);
         }

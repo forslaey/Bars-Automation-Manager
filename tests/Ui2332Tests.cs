@@ -50,7 +50,7 @@ namespace ServiceTool
                         Check(grid.DisplayedRowCount(false)==grid.RowCount,"All settings fit in portrait");
                     if(!software && logical.Width==1366)
                     {
-                        var showJournal=All(form).OfType<Button>().Single(b=>b.Text=="Показать журнал");
+                        var showJournal=All(form).OfType<Button>().Single(b=>b.Text=="Журнал");
                         journal.AppendText("Первая запись\r\n");showJournal.PerformClick();Pump();
                         var popup=form.OwnedForms.Single(window=>window.Text=="Журнал текущего сеанса");
                         var viewer=All(popup).OfType<JournalTextBox>().Single();

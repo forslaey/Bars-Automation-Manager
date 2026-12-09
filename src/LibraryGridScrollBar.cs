@@ -21,6 +21,20 @@ namespace ServiceTool
             foreach(DataGridViewRow row in grid.Rows){if(!row.Visible)continue;if(height+row.Height>limit)break;height+=row.Height;}
             return height==header?Math.Max(1,limit):height;
         }
+
+        internal static void FitViewport(DataGridView grid, Control slot, LibraryGridScrollBar scroll, Action fitRows)
+        {
+            grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                bool scrollbarVisible = scroll.Visible;
+                grid.Width = Math.Max(1, slot.ClientSize.Width - (scrollbarVisible ? scroll.Width : 0));
+                fitRows();
+                grid.Height = WholeRowsHeight(grid, Math.Max(1, slot.ClientSize.Height));
+                scroll.UpdateViewport();
+                if (scroll.Visible == scrollbarVisible) break;
+            }
+        }
     }
 
     internal sealed class LibraryGridScrollBar : Control
@@ -161,7 +175,7 @@ namespace ServiceTool
             ThemePalette p = Palette ?? ThemePalette.Create(false); e.Graphics.Clear(TrackBackground);
             if (Maximum == 0) return; e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (var path = BrandButton.RoundRect(Thumb, 3)) using (var fill = new SolidBrush(dragging ? p.Accent : p.Border)) e.Graphics.FillPath(fill, path);
-            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle, p.Text, BackColor);
+            if (Focused && ShowFocusCues) ThemePalette.DrawFocusOutline(e.Graphics, ClientRectangle, p.Dark);
         }
         protected override void OnMouseDown(MouseEventArgs e)
         {

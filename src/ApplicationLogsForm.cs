@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -13,12 +14,26 @@ namespace ServiceTool
     {
         private readonly ServiceGrid running = new ServiceGrid();
         private readonly LibraryGridScrollBar runningScroll = new LibraryGridScrollBar();
-        private readonly BrandTextBox path = new BrandTextBox { Dock = DockStyle.Fill, ReadOnly = true, Margin = new Padding(0, 3, 0, 10) };
+        private readonly BrandTextBox path = new BrandTextBox { Dock = DockStyle.Fill, ReadOnly = true, KeepCaretOnFocus = true, Margin = new Padding(0, 3, 0, 10) };
         private readonly Label status;
         private readonly BrandButton collect, cancel, refresh;
-        private CancellationTokenSource archive;
-        private string source;
-        private bool scanning, sourceIsFolder;
+        private CancellationTokenSource archive, discovery;
+        private LogSource source;
+        private string searchRoot;
+
+        internal sealed class LogSource
+        {
+            internal readonly string Path, Name, Logs;
+            internal readonly bool Available;
+
+            internal LogSource(string path, string name, string logs, bool available)
+            {
+                Path = path;
+                Name = name;
+                Logs = logs;
+                Available = available;
+            }
+        }
 
         internal ApplicationLogsForm() : base("Логи программ Барс", new Size(840, 460))
         {
@@ -55,6 +70,7 @@ namespace ServiceTool
             running.TouchScrollingEnabled = true;
             running.Columns.Add("app", "Программа");
             running.Columns.Add("path", "Путь к программе");
+            TableIcons.Attach(running, 0, row => TableIcons.BarsProcess(row.Cells[0].Value as string));
             running.Columns[0].FillWeight = 30;
             running.Columns[1].FillWeight = 70;
             foreach (DataGridViewColumn column in running.Columns) column.SortMode = DataGridViewColumnSortMode.NotSortable;
@@ -62,19 +78,22 @@ namespace ServiceTool
             {
                 if (running.Rows.Count != 0) return;
                 var area = Rectangle.FromLTRB(0, running.ColumnHeadersHeight, running.ClientSize.Width, running.ClientSize.Height);
-                TextRenderer.DrawText(e.Graphics, scanning ? "Ищем программы Барс…" : "Запущенные программы Барс не найдены.",
+                string message = discovery != null ? "Ищем программы Барс…"
+                    : searchRoot == null ? "Запущенные программы Барс не найдены." : "В выбранной папке программы Барс не найдены.";
+                TextRenderer.DrawText(e.Graphics, message,
                     running.Font, area, Colors.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             };
-            running.CellClick += delegate(object sender, DataGridViewCellEventArgs e)
+            running.CurrentCellChanged += delegate
             {
-                if (e.RowIndex >= 0) Choose(Convert.ToString(running.Rows[e.RowIndex].Cells[1].Value));
+                if (discovery == null && archive == null && running.CurrentRow != null)
+                    Choose(running.CurrentRow.Tag as LogSource);
             };
             running.KeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Enter && running.CurrentRow != null)
                 {
                     e.Handled = e.SuppressKeyPress = true;
-                    Choose(Convert.ToString(running.CurrentRow.Cells[1].Value));
+                    Choose(running.CurrentRow.Tag as LogSource);
                 }
             };
             var processSlot = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6) };
@@ -103,19 +122,19 @@ namespace ServiceTool
             var pickers = Buttons(2);
             refresh = Button("Обновить список", false);
             refresh.Click += async delegate { await Scan(); };
-            var folder = Button("Выбрать папку…", false);
-            folder.Click += delegate
+            var folder = Button("Выбрать папку", false);
+            folder.Click += async delegate
             {
                 using (var dialog = new FolderBrowserDialog { ShowNewFolderButton = false, SelectedPath = ReadFolderPreference(ApplicationStorage.FilePath("logs-source-folder.txt")) })
                     if (ScopedDialogs.Show(this, dialog) == DialogResult.OK)
                     {
                         RememberFolder(ApplicationStorage.FilePath("logs-source-folder.txt"), dialog.SelectedPath);
-                        Choose(dialog.SelectedPath);
+                        await ScanFolder(dialog.SelectedPath);
                     }
             };
             pickers.Controls.Add(refresh, 0, 0); pickers.Controls.Add(folder, 1, 0);
             body.Controls.Add(pickers, 0, 3);
-            status = Label("Выбери запущенную программу или выбери папку программы.", true);
+            status = Label("Выбери программу из списка или укажи папку Барса.", true);
             status.AutoEllipsis = true;
             body.Controls.Add(status, 0, 4);
             var actions = Buttons(4);
@@ -142,10 +161,10 @@ namespace ServiceTool
                 if (archive == null && paths != null && paths.Length == 1 && Directory.Exists(paths[0]))
                     e.Effect = DragDropEffects.Copy;
             };
-            DragDrop += delegate(object sender, DragEventArgs e)
+            DragDrop += async delegate(object sender, DragEventArgs e)
             {
                 var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-                if (paths != null && paths.Length == 1 && Directory.Exists(paths[0])) Choose(paths[0]);
+                if (paths != null && paths.Length == 1 && Directory.Exists(paths[0])) await ScanFolder(paths[0]);
             };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
@@ -158,7 +177,14 @@ namespace ServiceTool
                 status.Text = "Отменяем сбор логов…";
             };
             SetTheme(Colors.Dark, false);
-            Shown += async delegate { await Scan(); };
+            Shown += async delegate
+            {
+                if (searchRoot != null || discovery != null) return;
+                string previous = ReadFolderPreference(ApplicationStorage.FilePath("logs-source-folder.txt"));
+                if (previous.Length != 0) await ScanFolder(previous);
+                else await Scan();
+            };
+            FormClosed += delegate { if (discovery != null) discovery.Cancel(); };
         }
 
         private bool closeAfterArchive;
@@ -175,43 +201,189 @@ namespace ServiceTool
         protected override void OnThemeChanged()
         {
             running.BackgroundColor = Colors.Surface; running.AlternatingRowsDefaultCellStyle.BackColor = Colors.SurfaceAlt; running.GridColor = Colors.Border; runningScroll.Palette = Colors;
-            running.DefaultCellStyle.BackColor = Colors.Surface; running.DefaultCellStyle.ForeColor = Colors.Text; running.DefaultCellStyle.SelectionBackColor = Colors.Selection; running.DefaultCellStyle.SelectionForeColor = Colors.SelectionText;
+            running.DefaultCellStyle.BackColor = Colors.Surface; running.DefaultCellStyle.ForeColor = Colors.Text; running.DefaultCellStyle.SelectionBackColor = Colors.RowSelection; running.DefaultCellStyle.SelectionForeColor = Colors.Text;
             running.ColumnHeadersDefaultCellStyle.BackColor = Colors.SurfaceAlt; running.ColumnHeadersDefaultCellStyle.ForeColor = Colors.Text; running.ColumnHeadersDefaultCellStyle.SelectionBackColor = Colors.SurfaceAlt; running.ColumnHeadersDefaultCellStyle.SelectionForeColor = Colors.Text;
             path.Palette = Colors;
         }
 
-        private async Task Scan()
+        private Task ScanFolder(string folder)
         {
-            if (scanning || archive != null) return;
-            scanning = true;
-            refresh.Enabled = false;
-            status.Text = "Ищем запущенные клиентские программы BARS…";
-            try
-            {
-                var result = await Task.Run(() =>
-                {
-                    int skipped;
-                    return Tuple.Create(RunningApplications(out skipped), skipped);
-                });
-                var paths = result.Item1;
-                if (IsDisposed) return;
-                running.Rows.Clear();
-                foreach (string executable in paths) running.Rows.Add(Path.GetFileNameWithoutExtension(executable), executable);
-                running.ClearSelection();
-                if (source != null) Choose(source);
-                else status.Text = paths.Length == 0 ? "Программы Барс не найдены. Выбери корневую папку с программой (до папки Logs)."
-                    : "Выбери программу из списка или выбери папку программы.";
-                if (result.Item2 > 0)
-                    status.Text += " Часть процессов недоступна для проверки.";
-            }
-            catch (Exception ex)
-            {
-                if (!IsDisposed) status.Text = "Не удалось проверить запущенные программы. Выбери папку программы. " + ex.Message;
-            }
-            finally { scanning = false; if (!IsDisposed) { refresh.Enabled = true; running.Invalidate(); } }
+            if (archive != null) return Task.FromResult(false);
+            searchRoot = Path.GetFullPath(folder);
+            source = null;
+            return Scan();
         }
 
-        private static string[] RunningApplications(out int skipped)
+        private async Task Scan()
+        {
+            if (archive != null) return;
+            if (discovery != null) discovery.Cancel();
+            using (var current = new CancellationTokenSource())
+            {
+                discovery = current;
+                string root = searchRoot, previous = source == null ? null : source.Path;
+                var token = current.Token;
+                refresh.Enabled = collect.Enabled = running.Enabled = false;
+                running.Rows.Clear();
+                path.Text = root ?? "";
+                status.Text = root == null ? "Ищем запущенные программы Барс…" : "Ищем программы во вложенных папках…";
+                running.Invalidate();
+                try
+                {
+                    var result = await Task.Run(() =>
+                    {
+                        int skipped;
+                        LogSource[] paths = root == null ? RunningApplications(token, out skipped) : FolderApplications(root, token, out skipped);
+                        return Tuple.Create(paths, skipped);
+                    }, token);
+                    if (IsDisposed || token.IsCancellationRequested) return;
+
+                    var rows = new DataGridViewRow[result.Item1.Length];
+                    DataGridViewRow selected = null;
+                    for (int index = 0; index < rows.Length; index++)
+                    {
+                        var candidate = result.Item1[index];
+                        var row = (DataGridViewRow)running.RowTemplate.Clone();
+                        row.CreateCells(running, candidate.Name, candidate.Path);
+                        row.Tag = candidate;
+                        rows[index] = row;
+                        if (String.Equals(previous, candidate.Path, StringComparison.OrdinalIgnoreCase))
+                            selected = row;
+                    }
+                    if (rows.Length != 0) running.Rows.AddRange(rows);
+
+                    running.CurrentCell = null;
+                    running.ClearSelection();
+                    if (selected == null && root != null && running.Rows.Count == 1) selected = running.Rows[0];
+                    if (selected != null)
+                    {
+                        running.CurrentCell = selected.Cells[0];
+                        selected.Selected = true;
+                        Choose(selected.Tag as LogSource);
+                    }
+                    else
+                    {
+                        source = null;
+                        status.Text = running.Rows.Count > 0 ? "Выбери программу, для которой нужно собрать логи."
+                            : root == null ? "Выбери папку Барса или папку отдельной программы."
+                            : "В выбранной папке нет программ Барс или папки Logs.";
+                    }
+                    if (result.Item2 > 0)
+                        status.Text += root == null ? " Часть процессов недоступна для проверки." : " Часть папок или файлов недоступна.";
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception error)
+                {
+                    if (!IsDisposed && !token.IsCancellationRequested)
+                    {
+                        source = null;
+                        status.Text = "Не удалось найти программы Барс. " + OperationMessage.FinishSentence(error.Message);
+                    }
+                }
+                finally
+                {
+                    if (ReferenceEquals(discovery, current))
+                    {
+                        discovery = null;
+                        if (!IsDisposed)
+                        {
+                            refresh.Enabled = running.Enabled = true;
+                            if (source == null)
+                            {
+                                running.CurrentCell = null;
+                                running.ClearSelection();
+                            }
+                            running.Invalidate();
+                        }
+                    }
+                }
+            }
+        }
+
+        internal static LogSource[] FolderApplications(string root, CancellationToken token, out int skipped)
+        {
+            skipped = 0;
+            var paths = new SortedDictionary<string, LogSource>(StringComparer.OrdinalIgnoreCase);
+            var pending = new Stack<string>();
+            var executables = new List<string>();
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                if (!WindowsFilePath.IsReparsePoint(root)) pending.Push(root);
+            }
+            catch (IOException) { skipped++; }
+            catch (UnauthorizedAccessException) { skipped++; }
+
+            while (pending.Count > 0)
+            {
+                token.ThrowIfCancellationRequested();
+                string directory = pending.Pop();
+                bool hasLogs = false, hasService = false;
+                executables.Clear();
+                try
+                {
+                    var folder = new DirectoryInfo(WindowsFilePath.ForIo(directory));
+                    foreach (FileSystemInfo entry in folder.EnumerateFileSystemInfos())
+                    {
+                        token.ThrowIfCancellationRequested();
+                        FileAttributes attributes = entry.Attributes;
+                        if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        string name = entry.Name;
+                        if ((attributes & FileAttributes.Directory) != 0)
+                        {
+                            if (String.Equals(name, "Logs", StringComparison.OrdinalIgnoreCase)) hasLogs = true;
+                            else pending.Push(Path.Combine(directory, name));
+                            continue;
+                        }
+                        if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+                        name = Path.GetFileNameWithoutExtension(name);
+                        if (name.IndexOf(".Service", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            name.IndexOf(".Agent", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            hasService = true;
+                            continue;
+                        }
+                        if (!HasProductPrefix(name) || IsManagerName(name) ||
+                            name.IndexOf("_setup", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                        executables.Add(entry.Name);
+                    }
+                }
+                catch (IOException) { skipped++; }
+                catch (UnauthorizedAccessException) { skipped++; }
+
+                string logs = Path.Combine(directory, "Logs");
+                int before = paths.Count;
+                foreach (string executable in executables)
+                {
+                    token.ThrowIfCancellationRequested();
+                    string name = Path.GetFileNameWithoutExtension(executable);
+                    if (!hasLogs && BarsPackagePaths.VersionOf(name) != null) continue;
+                    string file = Path.Combine(directory, executable);
+                    paths[file] = new LogSource(file, name, logs, hasLogs);
+                }
+                if (hasLogs && before == paths.Count && (!hasService || String.Equals(directory, root, StringComparison.OrdinalIgnoreCase)))
+                {
+                    string folderPath = directory.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    paths[folderPath] = new LogSource(folderPath, new DirectoryInfo(directory).Name, logs, true);
+                }
+            }
+            return paths.Values.ToArray();
+        }
+
+        private static bool HasProductPrefix(string name)
+        {
+            return name.StartsWith("Bars.", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("DK.", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsDataKrat(FileVersionInfo version)
+        {
+            string company = version.CompanyName ?? "";
+            return company.IndexOf("DataKrat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                company.IndexOf("Датакрат", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static LogSource[] RunningApplications(CancellationToken token, out int skipped)
         {
             skipped = 0;
             var paths = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -222,17 +394,14 @@ namespace ServiceTool
                 {
                     try
                     {
+                        token.ThrowIfCancellationRequested();
                         if (process.MainWindowHandle == IntPtr.Zero) continue;
                         string executable = process.MainModule.FileName;
                         string name = Path.GetFileNameWithoutExtension(executable);
                         if (process.Id == currentProcessId) continue;
                         var version = FileVersionInfo.GetVersionInfo(executable);
                         if (IsManagerExecutable(name, version)) continue;
-                        string company = version.CompanyName ?? "";
-                        if (name.StartsWith("Bars.", StringComparison.OrdinalIgnoreCase) ||
-                            name.StartsWith("DK.", StringComparison.OrdinalIgnoreCase) ||
-                            company.IndexOf("DataKrat", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            company.IndexOf("Датакрат", StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (HasProductPrefix(name) || IsDataKrat(version))
                             paths.Add(executable);
                     }
                     catch (System.ComponentModel.Win32Exception) { skipped++; }
@@ -240,9 +409,17 @@ namespace ServiceTool
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { skipped++; }
                 }
-            var result = new string[paths.Count];
-            paths.CopyTo(result);
-            return result;
+            var availability = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var result = new List<LogSource>(paths.Count);
+            foreach (string path in paths)
+            {
+                token.ThrowIfCancellationRequested();
+                string logs = Path.Combine(Path.GetDirectoryName(path), "Logs");
+                bool available;
+                if (!availability.TryGetValue(logs, out available)) availability[logs] = available = LogsAvailable(logs);
+                result.Add(new LogSource(path, Path.GetFileNameWithoutExtension(path), logs, available));
+            }
+            return result.ToArray();
         }
 
         private static bool IsManagerExecutable(string name, FileVersionInfo version)
@@ -282,28 +459,27 @@ namespace ServiceTool
             catch (UnauthorizedAccessException) { }
         }
 
-        private void Choose(string candidate)
+        private void Choose(LogSource candidate)
         {
-            if (archive != null) return;
-            if (!Directory.Exists(candidate) && (!File.Exists(candidate) ||
-                !String.Equals(Path.GetExtension(candidate), ".exe", StringComparison.OrdinalIgnoreCase)))
-            {
-                status.Text = "Выбери существующую папку программы.";
-                return;
-            }
-            source = Path.GetFullPath(candidate);
-            sourceIsFolder = Directory.Exists(source);
-            path.Text = source;
-            string logs = Path.Combine(Directory.Exists(source) ? source : Path.GetDirectoryName(source), "Logs");
-            status.Text = Directory.Exists(logs) ? "Источник логов: " + logs : "Папка Logs пока не найдена: " + logs;
-            collect.Enabled = Directory.Exists(logs);
+            if (candidate == null || ReferenceEquals(candidate, source)) return;
+            source = candidate;
+            path.Text = source.Path;
+            status.Text = (source.Available ? "Источник логов: " : "Папка Logs недоступна: ") + source.Logs;
+            collect.Enabled = source.Available;
+        }
+
+        private static bool LogsAvailable(string logs)
+        {
+            try { return Directory.Exists(WindowsFilePath.ForIo(logs)) && !WindowsFilePath.IsReparsePoint(logs); }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
         }
 
         private async Task Collect()
         {
-            if (archive != null || source == null) return;
-            string input = sourceIsFolder ? source.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar : source;
-            string name = sourceIsFolder ? new DirectoryInfo(source).Name : Path.GetFileNameWithoutExtension(input);
+            if (archive != null || discovery != null || source == null) return;
+            string input = source.Path;
+            string name = source.Name;
             archive = new CancellationTokenSource();
             CancellationToken token = archive.Token;
             collect.Enabled = false;
@@ -345,7 +521,7 @@ namespace ServiceTool
                 archive.Dispose();
                 archive = null;
                 cancel.Enabled = false;
-                collect.Enabled = source != null && Directory.Exists(Path.Combine(sourceIsFolder ? source : Path.GetDirectoryName(source), "Logs"));
+                collect.Enabled = source != null && source.Available;
                 running.Enabled = true;
                 if (closeAfterArchive) BeginInvoke((MethodInvoker)Close);
             }

@@ -87,8 +87,8 @@ namespace ServiceTool
                     Check(list.Items.Count == UserGuide.Sections.Length, "Empty search lists all sections");
                     using(var menu=new Bitmap(list.Width,list.Height)){
                         list.DrawToBitmap(menu,list.ClientRectangle);var item=list.GetItemRectangle(list.SelectedIndex);
-                        var actual=menu.GetPixel(4,item.Top+item.Height/2);var palette=ThemePalette.Create(dark);
-                        Check(actual.ToArgb()==(dark?palette.Selection:palette.Accent).ToArgb(),"Selected section uses strong brand background in light theme");
+                        var actual=menu.GetPixel(item.Left+10,item.Top+item.Height/2);var palette=ThemePalette.Create(dark);
+                        Check(actual.ToArgb()==palette.RowSelection.ToArgb(),"Selected guide section uses the shared row color");
                     }
                     Check(reader.ReadOnly && reader.WordWrap, "Guide is read-only and wraps text");
                     foreach (var button in All(guide).OfType<BrandButton>())
@@ -158,7 +158,7 @@ namespace ServiceTool
                 {
                     Show(hub, 1F); var buttons = All(hub).OfType<BrandButton>();
                     Check(buttons.Count(button => button.Text == "Инструкция") == 1, "Dedicated guide launcher button");
-                    Check(buttons.Count(button => button.Primary) == 9, "Nine module cards retained"); Capture(hub, "hub-guide"); hub.Close();
+                    Check(All(hub).OfType<Card>().Count(card => All(card).OfType<BrandButton>().Any(button => button.Primary)) == 9, "Nine module cards retained"); Capture(hub, "hub-guide"); hub.Close();
                 }
                 Console.WriteLine("PASS: " + count + " guide/search/service UI checks. Both themes; simulated 100/125/150/200%. No service operations or installers."); return 0;
             }

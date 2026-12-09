@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -13,11 +14,17 @@ namespace ServiceTool
     internal sealed class SqlModuleForm : ManagerModuleForm, IModuleOperation
     {
         private readonly SqlManagerPage page;
-        internal SqlModuleForm() : base("SQL Server и SSMS", new Size(1100, 790))
+        private static readonly Size DefaultClientSize = new Size(1100, 470);
+        internal SqlModuleForm() : base("SQL Server и SSMS", DefaultClientSize)
         {
             MinimumSize = new Size(620, 460);
+            ClientSize = DefaultClientSize;
             page = new SqlManagerPage(this, FindSqlSoftware,
-                () => { if (page.CanClose(false) && !ModuleNavigation.ReturnToHub()) Close(); }, Colors);
+                () =>
+                {
+                    if (page.WizardRunning) ModuleNavigation.ReturnToHub();
+                    else if (page.CanClose(false) && !ModuleNavigation.ReturnToHub()) Close();
+                }, Colors);
             Root.Controls.Add(page, 0, 1);
             EnableCompactBanner(82, page.Heading);
             Shown += async delegate { await page.RefreshLocal(FindSqlSoftware()); };
@@ -76,6 +83,7 @@ namespace ServiceTool
         {
             internal long Length;
             internal DateTime LastWrite, Created;
+            internal ZipInspectionBatch.FileIdentity Identity;
             internal string Error;
         }
 
@@ -139,28 +147,25 @@ namespace ServiceTool
             heading.Controls.Add(ModuleHeading(Text), 0, 0);
             body.Controls.Add(heading, 0, 0);
             EnableCompactBanner(82, heading);
-            localSource = Label(PackageSourceLabels.LocalBundle + ": " + folder, true);
+            localSource = new FlushLabel { Text = PackageSourceLabels.LocalBundle + ": " + folder,
+                Tag = "muted", SingleLine = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
+                Margin = Padding.Empty, AutoEllipsis = true };
             body.Controls.Add(localSource, 0, 1);
             sourcePicker.Items.AddRange(new object[] { Official, Yandex });
             sourcePicker.SelectedIndex = 0;
-            sourcePicker.Margin = new Padding(0, 6, 0, 4);
-            var sourceRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty };
-            sourceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            sourceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 226));
-            sourceRow.Controls.Add(sourcePicker, 0, 0);
-            sourcePicker.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            sourcePicker.Margin = new Padding(0, 4, 0, 0);
-            sql = Button("Подключение к базе данных", false);
-            sql.Dock = DockStyle.None;
-            sql.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            sql = Button(services ? "Подключение к базе данных" : "Настройка подключения к базе данных", false);
             sql.Margin = Padding.Empty;
-            var sqlHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-            sqlHost.Controls.Add(sql);
-            sourceRow.Controls.Add(sqlHost, 1, 0);
-            sourceRow.Layout += delegate
-            {
-                sql.SetBounds(0, sourcePicker.Top - sqlHost.Top, sqlHost.ClientSize.Width, sourcePicker.Height);
-            };
+            body.RowStyles[2].Height = ModuleNavigation.FooterButtonHeight + 8;
+            var sourceRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty,
+                Padding = new Padding(0, 4, 0, 4) };
+            sourceRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            sourceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            sourceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, services ? 226 : 312));
+            sourcePicker.Anchor = AnchorStyles.Left;
+            sourcePicker.Margin = Padding.Empty;
+            sql.Dock = DockStyle.Fill;
+            sourceRow.Controls.Add(sourcePicker, 0, 0);
+            sourceRow.Controls.Add(sql, 1, 0);
             body.Controls.Add(sourceRow, 0, 2);
             sourcePicker.SelectedIndexChanged += ChangeSource;
             var card = new Card { Dock = DockStyle.Fill, Padding = new Padding(10), Margin = Padding.Empty };
@@ -194,6 +199,12 @@ namespace ServiceTool
                 Toggle(args.RowIndex, args.ColumnIndex);
             };
             grid.CellPainting += PaintCheck;
+            TableIcons.Attach(grid, 1, row =>
+            {
+                var package = row.Tag as Package;
+                if (package == null) return TableIcon.None;
+                return services ? TableIcon.CommandPrompt : TableIcons.BarsPackage(package.Name, package.IsAndroid);
+            });
             grid.KeyDown += (sender, args) =>
             {
                 if (grid.CurrentCell == null) return;
@@ -215,7 +226,7 @@ namespace ServiceTool
             var buttons = new[] { scan, download, apply, cancel };
             for (int i = 0; i < buttons.Length; i++)
             {
-                if (i > 0) actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 10));
+                if (i > 0) actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
                 actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
                 buttons[i].Margin = Padding.Empty;
                 actions.Controls.Add(buttons[i], 2 * i, 0);
@@ -223,8 +234,9 @@ namespace ServiceTool
             body.Controls.Add(actions, 0, 4);
             body.Controls.Add(progress, 0, 5);
             progress.InlineDetails = true;
+            progress.PauseUpperButton = cancel;
             var liveJournal = new ModuleJournalPopup(this, journal, () => Colors);
-            var showJournal = Button("Показать журнал", false);
+            var showJournal = Button("Журнал", false);
             showJournal.Click += delegate { liveJournal.Show(); };
             menu = Button("В меню", false);
             var close = Button("Закрыть", false);
@@ -237,29 +249,17 @@ namespace ServiceTool
             scan.Click += Scan;
             download.Click += Download;
             apply.Click += Apply;
+            grid.CurrentCellChanged += delegate { UpdateSqlAction(); };
+            grid.SelectionChanged += delegate { UpdateSqlAction(); };
             sql.Click += async delegate
             {
-                if (operation != null || sqlOpen) return;
-                var selected = Selected();
-                var current = grid.CurrentRow == null ? null : grid.CurrentRow.Tag as Package;
+                var item = SqlSelection();
+                if (item == null || operation != null || sqlOpen) return;
                 if (services)
                 {
-                    if (selected.Length == 0 && current != null) selected = new[] { current };
-                    if (selected.Length == 0)
-                    {
-                        BrandMessageBox.Show(this, "Выбери службу или агент для проверки подключения к SQL Server.", Text);
-                        return;
-                    }
-
-                    await ShowBatchSqlSettings(selected.OrderBy(package => package.Name, StringComparer.OrdinalIgnoreCase)
-                        .Select(package => BarsSqlConfiguration.Target.ConnectionTest(package.Name)));
-                    return;
-                }
-
-                var item = selected.Length == 1 ? selected[0] : selected.Length == 0 ? current : null;
-                if (item == null || item.IsAndroid)
-                {
-                    BrandMessageBox.Show(this, "Выбери конкретную программу для настройки подключения к SQL Server", Text);
+                    if (ServiceSqlConfiguration.ExecutableForPackage(item.Name) != null)
+                        await ShowServiceSqlSettings(item);
+                    else await ShowBatchSqlSettings(new[] { BarsSqlConfiguration.Target.ConnectionTest(item.Name) });
                     return;
                 }
                 string deployed;
@@ -269,7 +269,7 @@ namespace ServiceTool
             cancel.Click += delegate { if (operation != null) operation.Cancel(); };
             menu.Click += delegate { if (!ModuleNavigation.ReturnToHub()) Close(); };
             close.Click += delegate { Close(); };
-            Shown += async delegate { await Run("Проверяем локальный комплект", false, _ => { }); };
+            Shown += async delegate { await Run("Проверяем локальный комплект…", false, _ => { }); };
             if (localFolder == null)
                 Activated += async delegate
                 {
@@ -285,7 +285,7 @@ namespace ServiceTool
                     archiveCache.Clear();
                     downloadErrors.Clear();
                     grid.Rows.Clear();
-                    await Run("Проверяем локальный комплект", false, _ => { });
+                    await Run("Проверяем локальный комплект…", false, _ => { });
                 };
             FormClosing += (sender, args) =>
             {
@@ -322,6 +322,64 @@ namespace ServiceTool
                     if (await ModuleNavigation.ShowOwnedAsync(this, dialog, false) == DialogResult.OK && !IsDisposed)
                         Log("Настройки подключения SQL сохранены для " + packageName + ".");
                 }
+            }
+            catch (Exception error) { if (!IsDisposed && !Disposing) BrandMessageBox.Show(this, error.Message, Text); }
+            finally { sqlOpen = false; if (!IsDisposed && !Disposing) UpdateActions(); }
+        }
+
+        private async Task ShowServiceSqlSettings(Package package)
+        {
+            if (IsDisposed || Disposing || ModuleNavigation.ExitConfirmed || sqlOpen || operation != null) return;
+            sqlOpen = true;
+            UpdateActions();
+            try
+            {
+                string name = ServiceSqlConfiguration.ExecutableForPackage(package.Name), deployed;
+                deployedFolders.TryGetValue(package.Name, out deployed);
+                var candidates = await Task.Run(() => ServiceSqlConfiguration.FindPackageExecutables(name, deployed, package.Path,
+                    new[] { @"C:\DataKrat", @"C:\Bars", @"C:\Program Files (x86)\DataKrat", @"C:\Program Files\DataKrat" }));
+                if (IsDisposed || Disposing) return;
+                string executable;
+                if (candidates.Length == 0)
+                {
+                    if (String.IsNullOrEmpty(package.Path) || !File.Exists(package.Path))
+                        throw new InvalidOperationException("Скачай выбранный архив для сверки версии либо настрой установленную службу через «Менеджер служб».");
+
+                    using (var picker = new OpenFileDialog
+                    {
+                        Title = "Выбери службу из распакованного архива",
+                        FileName = name,
+                        Filter = "Файл службы (" + name + ")|" + name
+                    })
+                    {
+                        if (ScopedDialogs.Show(this, picker) != DialogResult.OK) return;
+                        executable = picker.FileName;
+                    }
+                    if (!await Task.Run(() => ServiceSqlConfiguration.IsExecutableFromPackage(executable, name, package.Path)))
+                        throw new InvalidOperationException("Выбранный EXE не совпадает с версией из архива. Проверь путь к распакованной службе.");
+                    if (IsDisposed || Disposing) return;
+                }
+                else if (candidates.Length == 1 && !String.IsNullOrEmpty(deployed) &&
+                    candidates[0].StartsWith(Path.GetFullPath(deployed).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
+                        StringComparison.OrdinalIgnoreCase))
+                    executable = candidates[0];
+                else
+                {
+                    using (var picker = new BundleChoiceDialog(Colors, Icon, candidates))
+                    {
+                        picker.Text = "Выбери копию службы для настройки SQL";
+                        if (await ModuleNavigation.ShowOwnedAsync(this, picker) != DialogResult.OK || IsDisposed) return;
+                        executable = picker.SelectedRoot;
+                    }
+                }
+                var configuration = await Task.Run(() =>
+                {
+                    var matches = ServiceCatalog.FindMatches(ServiceCatalog.ReadSnapshot().Entries, executable);
+                    return ServiceSqlConfiguration.OpenForService(executable, matches.Count == 1 ? matches[0].Name : null);
+                });
+                if (IsDisposed || Disposing) return;
+                using (var dialog = new ServiceSqlDialog(Colors, Icon, executable, configuration))
+                    await ModuleNavigation.ShowOwnedAsync(this, dialog, centerOnDisplay: true);
             }
             catch (Exception error) { if (!IsDisposed && !Disposing) BrandMessageBox.Show(this, error.Message, Text); }
             finally { sqlOpen = false; if (!IsDisposed && !Disposing) UpdateActions(); }
@@ -379,7 +437,7 @@ namespace ServiceTool
             grid.GridColor = Colors.Border;
             grid.DefaultCellStyle.BackColor = Colors.Surface;
             grid.DefaultCellStyle.ForeColor = Colors.Text;
-            grid.DefaultCellStyle.SelectionBackColor = Colors.Selection;
+            grid.DefaultCellStyle.SelectionBackColor = Colors.RowSelection;
             grid.DefaultCellStyle.SelectionForeColor = Colors.Text;
             grid.ColumnHeadersDefaultCellStyle.BackColor = Colors.SurfaceAlt;
             grid.ColumnHeadersDefaultCellStyle.ForeColor = Colors.Text;
@@ -391,6 +449,7 @@ namespace ServiceTool
             progress.Palette = Colors;
             foreach (DataGridViewRow row in grid.Rows)
                 if (row.Tag is VersionGroup) ApplyGroupStyle(row, (VersionGroup)row.Tag);
+                else if (row.Tag is Package) StylePackageStatus(row, (Package)row.Tag);
         }
 
         private void Toggle(int index, int column)
@@ -403,7 +462,7 @@ namespace ServiceTool
                 return;
             }
             var item = grid.Rows[index].Tag as Package;
-            if (item == null) return;
+            if (item == null || (!item.Local && !item.CanDownload)) return;
             var row = grid.Rows[index];
             bool wasSelected = markedPackages.Contains(item);
             if (column == 5 && !CanCreateShortcut(item)) return;
@@ -430,12 +489,18 @@ namespace ServiceTool
 
         private void PaintCheck(object sender, DataGridViewCellPaintingEventArgs args)
         {
-            if (args.RowIndex < 0 || (args.ColumnIndex != 0 && args.ColumnIndex != 5)) return;
+            if (args.RowIndex < 0) return;
+            var group = grid.Rows[args.RowIndex].Tag as VersionGroup;
+            if (args.ColumnIndex == 1 && group != null && group.SelectedCount > 0 && !expandedGroups.Contains(group.Key))
+            {
+                PaintGroupSelection(args, group);
+                return;
+            }
+            if (args.ColumnIndex != 0 && args.ColumnIndex != 5) return;
             args.Paint(args.CellBounds, DataGridViewPaintParts.Background | DataGridViewPaintParts.SelectionBackground);
             var item = grid.Rows[args.RowIndex].Tag as Package;
             if (item == null || (args.ColumnIndex == 5 && !CanCreateShortcut(item)))
             {
-                var group = grid.Rows[args.RowIndex].Tag as VersionGroup;
                 if (group != null && args.ColumnIndex == 0)
                 {
                     bool collapsed = !expandedGroups.Contains(group.Key);
@@ -446,22 +511,39 @@ namespace ServiceTool
                 args.Handled = true;
                 return;
             }
-            int size = Math.Max(9, (int)Math.Round(18 * args.Graphics.DpiX / 96));
-            var circle = new Rectangle(args.CellBounds.Left + (args.CellBounds.Width - size) / 2,
-                args.CellBounds.Top + (args.CellBounds.Height - size) / 2, size, size);
-            bool selected = Equals(args.Value, true);
-            var state = args.Graphics.Save();
-            try
-            {
-                args.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                using (var brush = new SolidBrush(selected ? Colors.Accent : Colors.Surface)) args.Graphics.FillEllipse(brush, circle);
-                using (var pen = new Pen(selected ? Colors.Accent : Colors.Border)) args.Graphics.DrawEllipse(pen, circle);
-                if (selected)
-                    using (var dot = new SolidBrush(Colors.AccentText))
-                        args.Graphics.FillEllipse(dot, Rectangle.Inflate(circle, -size / 3, -size / 3));
-            }
-            finally { args.Graphics.Restore(state); }
+            if (item.Local || item.CanDownload)
+                ChoiceMark.DrawCell(args.Graphics, args.CellBounds, Colors, Equals(args.Value, true));
+            else if (args.ColumnIndex == 0)
+                ChoiceMark.DrawUnavailable(args.Graphics, args.CellBounds, Colors);
+            else
+                ChoiceMark.DrawDash(args.Graphics, args.CellBounds, grid.Font, Colors.Muted);
             args.Paint(args.CellBounds, DataGridViewPaintParts.Border);
+            args.Handled = true;
+        }
+
+        private void PaintGroupSelection(DataGridViewCellPaintingEventArgs args, VersionGroup group)
+        {
+            args.Paint(args.ClipBounds, args.PaintParts & ~DataGridViewPaintParts.ContentForeground);
+            var style = args.CellStyle;
+            var content = Rectangle.FromLTRB(args.CellBounds.Left + style.Padding.Left + 2, args.CellBounds.Top,
+                Math.Max(args.CellBounds.Left + style.Padding.Left + 2, args.CellBounds.Right - style.Padding.Right - 2),
+                args.CellBounds.Bottom);
+            const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
+            string badge = SelectedGroupCaption(group.SelectedCount);
+            int gap = Math.Max(5, (int)Math.Round(8 * args.Graphics.DpiX / 96F));
+            int badgeWidth = Math.Min(content.Width, TextRenderer.MeasureText(args.Graphics, badge, groupFont, Size.Empty, flags).Width);
+            int labelWidth = Math.Min(Math.Max(0, content.Width - badgeWidth - gap),
+                TextRenderer.MeasureText(args.Graphics, group.Label, groupFont, Size.Empty, flags).Width);
+            bool selected = (args.State & DataGridViewElementStates.Selected) != 0;
+            if (labelWidth > 0)
+                TextRenderer.DrawText(args.Graphics, group.Label, groupFont,
+                    new Rectangle(content.X, content.Y, labelWidth, content.Height),
+                    selected ? style.SelectionForeColor : style.ForeColor, flags);
+            if (badgeWidth > 0)
+                TextRenderer.DrawText(args.Graphics, badge, groupFont,
+                    new Rectangle(content.X + (labelWidth == 0 ? 0 : labelWidth + gap), content.Y, badgeWidth, content.Height),
+                    Colors.Danger, flags);
             args.Handled = true;
         }
 
@@ -470,13 +552,26 @@ namespace ServiceTool
             return markedPackages.ToArray();
         }
 
+        private Package SqlSelection()
+        {
+            var row = grid.CurrentRow;
+            var package = row != null && row.Selected ? row.Tag as Package : null;
+            return package != null && !package.IsAndroid &&
+                (services || BarsSqlConfiguration.SupportsPackage(package.Name)) ? package : null;
+        }
+
+        private void UpdateSqlAction()
+        {
+            sql.Enabled = operation == null && !sqlOpen && SqlSelection() != null;
+        }
+
         private void UpdateActions()
         {
             bool idle = operation == null && !sqlOpen;
             var selected = Selected();
             bool android = selected.Length > 0 && selected.All(item => item.IsAndroid);
             scan.Enabled = menu.Enabled = sourcePicker.Enabled = idle;
-            sql.Enabled = idle && !selected.Any(item => item.IsAndroid);
+            UpdateSqlAction();
             download.Enabled = idle && selected.Any(item => !item.IsAndroid && item.CanDownload);
             if (!services) apply.Text = android ? "Копировать APK" : "Установить";
             apply.Enabled = idle && (android ? selected.All(item => item.Local || item.YandexFile != null) :
@@ -486,13 +581,47 @@ namespace ServiceTool
             cancel.Enabled = !idle;
         }
 
+        private static string CheckServiceArchive(string path, CancellationToken token,
+            Dictionary<string, ArchiveStamp> previous, ConcurrentDictionary<string, ArchiveStamp> next)
+        {
+            if (!ToolArchives.IsZip(path))
+            {
+                string[] entries;
+                return ToolArchives.ReadStatus(ToolArchives.Inspect(path, token, out entries));
+            }
+            using (var input = File.OpenRead(WindowsFilePath.ForIo(path)))
+            {
+                ZipInspectionBatch.FileIdentity identity;
+                bool identified = ZipInspectionBatch.ReadIdentity(input, out identity);
+                var file = new FileInfo(path);
+                var stamp = new ArchiveStamp { Length = input.Length, LastWrite = file.LastWriteTimeUtc,
+                    Created = file.CreationTimeUtc, Identity = identity };
+                ArchiveStamp cached;
+                if (identified && previous.TryGetValue(path, out cached) && cached.Identity.Equals(identity) &&
+                    cached.Length == stamp.Length && cached.LastWrite == stamp.LastWrite && cached.Created == stamp.Created)
+                    stamp = cached;
+                else
+                {
+                    try
+                    {
+                        stamp.Error = ToolArchives.ReadStatus(ToolArchives.ValidateOpenZip(input, path, token).Length == 0 ?
+                            ToolArchives.ReadState.Damaged : ToolArchives.ReadState.Ready);
+                    }
+                    catch (InvalidDataException) { stamp.Error = ToolArchives.ReadStatus(ToolArchives.ReadState.Damaged); }
+                }
+                if (identified) next[path] = stamp;
+                return stamp.Error;
+            }
+        }
+
         private async Task RefreshRows(CancellationToken token)
         {
             var files = new Dictionary<string, Package>(StringComparer.OrdinalIgnoreCase);
             var marked = new HashSet<string>(Selected().Select(item => item.RelativePath), StringComparer.OrdinalIgnoreCase);
             var shortcuts = new HashSet<string>(loadedPackages.Where(item => item.Shortcut)
                 .Select(item => item.RelativePath), StringComparer.OrdinalIgnoreCase);
-            var nextCache = new Dictionary<string, ArchiveStamp>(StringComparer.OrdinalIgnoreCase);
+            var previousCache = new Dictionary<string, ArchiveStamp>(archiveCache, StringComparer.OrdinalIgnoreCase);
+            var nextCache = new ConcurrentDictionary<string, ArchiveStamp>(StringComparer.OrdinalIgnoreCase);
             await Task.Run(() =>
             {
                 foreach (string relative in BarsPackagePaths.LocalFiles(folder, services, token))
@@ -533,11 +662,11 @@ namespace ServiceTool
                         package.YandexFile = file;
                     }
                 }
-                foreach (var item in files.Values.ToArray())
+                ZipCheckBatch.Run(files.Values.ToArray(), item => services && ToolArchives.IsZip(item.Path), (item, checkToken) =>
                 {
-                    token.ThrowIfCancellationRequested();
+                    checkToken.ThrowIfCancellationRequested();
                     item.Exists = File.Exists(item.Path);
-                    if (!item.Exists) continue;
+                    if (!item.Exists) return item;
                     try
                     {
                         ToolsDeployment.SafePath(item.Path);
@@ -545,22 +674,7 @@ namespace ServiceTool
                             BarsAndroidPackages.Validate(item.Path);
                         else if (services)
                         {
-                            var file = new FileInfo(item.Path);
-                            long length = file.Length;
-                            DateTime lastWrite = file.LastWriteTimeUtc;
-                            DateTime created = file.CreationTimeUtc;
-                            ArchiveStamp stamp;
-                            if (!archiveCache.TryGetValue(item.Path, out stamp) || stamp.Length != length || stamp.LastWrite != lastWrite || stamp.Created != created)
-                            {
-                                string[] entries;
-                                var status = ToolArchives.Inspect(item.Path, token, out entries);
-                                stamp = new ArchiveStamp { Length = length, LastWrite = lastWrite, Created = created,
-                                    Error = ToolArchives.ReadStatus(status) };
-                                if (status == ToolArchives.ReadState.Ready || status == ToolArchives.ReadState.Damaged)
-                                    nextCache[item.Path] = stamp;
-                            }
-                            else nextCache[item.Path] = stamp;
-                            item.LocalError = stamp.Error;
+                            item.LocalError = CheckServiceArchive(item.Path, checkToken, previousCache, nextCache);
                         }
                         else
                         {
@@ -568,7 +682,7 @@ namespace ServiceTool
                             {
                                 if (!item.CanDownload) files.Remove(item.RelativePath);
                                 else item.LocalError = "Локальный установщик меньше 2 МБ. Скачай пакет заново";
-                                continue;
+                                return item;
                             }
                             BarsReleaseCatalog.ValidateExecutable(item.Path);
                         }
@@ -577,11 +691,12 @@ namespace ServiceTool
                     catch (InvalidDataException error) { item.LocalError = error.Message; }
                     catch (IOException) { item.LocalError = "Локальный файл недоступен"; }
                     catch (UnauthorizedAccessException) { item.LocalError = "Локальный файл недоступен"; }
-                }
+                    return item;
+                }, token);
             }, token);
             token.ThrowIfCancellationRequested();
             if (IsDisposed) return;
-            archiveCache = nextCache;
+            archiveCache = new Dictionary<string, ArchiveStamp>(nextCache, StringComparer.OrdinalIgnoreCase);
             foreach (var package in files.Values)
                 package.Version = BarsPackagePaths.PackageVersion(package.Name, package.Remote == null ? null : package.Remote.Version);
 
@@ -674,7 +789,6 @@ namespace ServiceTool
             var row = (DataGridViewRow)grid.RowTemplate.Clone();
             row.CreateCells(grid);
             row.Tag = item;
-            row.Cells[1].Style.Padding = new Padding(16 + 10 * item.Group.Depth, 3, 6, 3);
             UpdatePackageRow(row, item);
             return row;
         }
@@ -687,7 +801,7 @@ namespace ServiceTool
             if (source.Length == 0) source = "—";
 
             string state = item.IsAndroid && (item.Local || item.YandexFile != null) ? "Можно копировать" :
-                item.Local ? (services || BarsReleaseCatalog.HasSilentProfile(item.Name) ? "Готов к работе" : "Нет профиля тихой установки") : "Можно скачать";
+                item.Local ? (services || BarsReleaseCatalog.HasSilentProfile(item.Name) ? "Готов к работе" : "Нет профиля тихой установки") : item.CanDownload ? "Можно скачать" : "Файл недоступен для скачивания";
             string failure;
             if (downloadErrors.TryGetValue(item.RelativePath, out failure)) state = failure;
             if (!String.IsNullOrEmpty(item.LocalError)) state = item.LocalError;
@@ -700,8 +814,17 @@ namespace ServiceTool
             row.Cells[3].ToolTipText = hasBothSources
                 ? source + "\r\nСовпадение содержимого с сетевой копией не подтверждено."
                 : source;
+            row.Cells[4].Tag = (!item.Local && !item.CanDownload) || !String.IsNullOrEmpty(item.LocalError) || !String.IsNullOrEmpty(failure);
+            StylePackageStatus(row, item);
             row.Cells[4].ToolTipText = state;
             if (services) row.Cells[5].ToolTipText = "Ярлык на папку распаковки";
+        }
+
+        private void StylePackageStatus(DataGridViewRow row, Package item)
+        {
+            bool failed = Equals(row.Cells[4].Tag, true);
+            TableRowStatus.Apply(row, 4, Colors, failed ? RowStatusTone.Unavailable :
+                item.Local && !item.CanDownload ? RowStatusTone.Ready : RowStatusTone.Neutral);
         }
 
         private VersionGroup AddGroup(string key, string label, VersionGroup parent)
@@ -714,8 +837,10 @@ namespace ServiceTool
         private string GroupLabel(VersionGroup group)
         {
             return group.SelectedCount == 0 || expandedGroups.Contains(group.Key) ? group.Label :
-                group.Label + "  Выбрано: " + group.SelectedCount;
+                group.Label + "  " + SelectedGroupCaption(group.SelectedCount);
         }
+
+        private static string SelectedGroupCaption(int count) { return "Выбрано: " + count; }
 
         private void CountSelection(VersionGroup group, int change)
         {
@@ -764,8 +889,6 @@ namespace ServiceTool
             row.DefaultCellStyle.Font = groupFont;
             row.DefaultCellStyle.BackColor = background;
             row.DefaultCellStyle.ForeColor = Colors.Text;
-            row.DefaultCellStyle.SelectionBackColor = BrandMotion.Mix(background, Colors.Selection, 0.55F);
-            row.DefaultCellStyle.SelectionForeColor = Colors.SelectionText;
         }
 
         private static bool DescendsFrom(VersionGroup group, VersionGroup ancestor)
@@ -835,13 +958,15 @@ namespace ServiceTool
             yandexFiles.Clear();
             catalog = null;
             downloadErrors.Clear();
-            await Run("Проверяем локальный комплект", false, token => { });
+            await Run("Проверяем локальный комплект…", false, token => { });
         }
 
         private async void Scan(object sender, EventArgs args)
         {
+            if (operation != null) return;
+            archiveCache.Clear();
             bool useYandex = sourcePicker.SelectedIndex == 1;
-            await Run(useYandex ? "Проверяем Яндекс Диск..." : "Проверяем официальный репозиторий Барс...", false, token =>
+            await Run(useYandex ? "Проверяем Яндекс Диск…" : "Проверяем официальный репозиторий Барс…", false, token =>
             {
                 if (useYandex)
                 {
@@ -1129,6 +1254,7 @@ namespace ServiceTool
                             progress.Report(update);
                         });
                         if (items[i].Shortcut) CreateServiceShortcut(targets[i]);
+                        deployedFolders[packageName] = targets[i];
                     }
                     else
                     {
@@ -1259,9 +1385,9 @@ namespace ServiceTool
                     await RefreshRows(cancellation.Token);
                     refreshed = true;
                     progress.Stage("Готово", complete:true);
-                    Log("Готово");
+                    Log("Готово.");
                 }
-                catch (OperationCanceledException) { progress.Stage("Действие отменено", cancelled:true); Log("Действие отменено"); }
+                catch (OperationCanceledException) { progress.Stage("Действие отменено.", cancelled:true); Log("Действие отменено."); }
                 catch (Exception error) { progress.Stage(error.Message, failed:true); Log(error.Message); }
                 {
                     BundleSession.CleanIdle(bundleRoot, Log);

@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -73,7 +72,7 @@ namespace ServiceTool
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             const int titleHeight = 32, monitorRowHeight = 28, sourceRowHeight = 33, cardBottom = 7, cardGap = 9;
             int statusHeight = titleHeight + monitorRowHeight + sourceRowHeight + ModuleHeadingStyle.Top + cardBottom + cardGap;
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, statusHeight)); body.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); body.RowStyles.Add(progressRow); body.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, statusHeight)); body.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); body.RowStyles.Add(progressRow); body.RowStyles.Add(new RowStyle(SizeType.Absolute, 94));
             var status = new Card { Dock = DockStyle.Fill, Padding = new Padding(ModuleHeadingStyle.Left,ModuleHeadingStyle.Top,12,cardBottom), Margin = new Padding(0, 0, 0, cardGap) };
             statusLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 4, Margin = Padding.Empty };
             statusLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -102,7 +101,7 @@ namespace ServiceTool
             statusLayout.SetColumnSpan(summary, 2);
             sourceLabel = new FlushLabel {Text="",Tag="muted",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,Margin=Padding.Empty,AutoEllipsis=true,InkLeft=g=>TextInkMetrics.Left(summary.Text,summary.Font,g,false)}; sourceLabel.Font = new Font("Segoe UI", 9); statusLayout.Controls.Add(sourceLabel, 0, 3);
             statusLayout.SetColumnSpan(sourceLabel, 2);
-            var chooseSource = Button("Выбрать папку…", false);
+            var chooseSource = Button("Выбрать папку", false);
             chooseSource.Margin = new Padding(0, 1, 0, 0);
             chooseSource.Click += async delegate
             {
@@ -152,15 +151,26 @@ namespace ServiceTool
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 2, Padding = new Padding(0, 10, 0, 0), Margin = Padding.Empty };
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190)); footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150)); footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150)); footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140)); footer.RowStyles.Add(new RowStyle(SizeType.Absolute, 0)); footer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             restart = Button("Перезагрузка", false); ModuleNavigation.Configure(restart); restart.Margin = new Padding(0, 0, 10, 0); restart.Click += async delegate { if (!installing && !checking) await RestartOffer.Show(this); }; footer.Controls.Add(restart, 3, 1);
-            activity = Label("Папка установщиков не нужна для проверки системы", true); activity.Font = new Font("Segoe UI", 9); footer.Controls.Add(activity, 0, 0); footer.SetColumnSpan(activity, 1);footer.SetRow(activity,1);
-            report = Button("Показать журнал", false); ModuleNavigation.Configure(report); report.Width=180; report.Margin=new Padding(0,0,10,0); report.Click += delegate { liveJournal.Show(); }; footer.Controls.Add(report, 1, 1);
+            activity = Label("Папка установщиков не нужна для проверки системы", true);
+            activity.Font = new Font("Segoe UI", 9);
+            activity.AutoEllipsis = false;
+            activity.Margin = new Padding(0, 0, 0, ModuleNavigation.ActionGap);
+            report = Button("Журнал", false); ModuleNavigation.Configure(report); report.Width=180; report.Margin=new Padding(0,0,10,0); report.Click += delegate { liveJournal.Show(); }; footer.Controls.Add(report, 1, 1);
             BrandButton back = Button("В меню", false); ModuleNavigation.Configure(back); back.Click += delegate { if (ModuleNavigation.ReturnToHub()) return; MenuRequested = true; Close(); }; footer.Controls.Add(back, 4, 1);
             windowsComponents = Button("Компоненты", false); ModuleNavigation.Configure(windowsComponents); windowsComponents.Margin=new Padding(0,0,10,0); windowsComponents.Click += async delegate { await OpenWindowsComponents(); }; footer.Controls.Add(windowsComponents, 2, 1);
-            ModuleNavigation.AddCloseButton(footer, back, Button("Закрыть", false), 1);
-            body.Controls.Add(footer, 0, 3);
+            var close = Button("Закрыть", false);
+            close.Click += delegate { Close(); };
+            ModuleNavigation.RightAlignedFooter(footer, report, windowsComponents, restart, back, close);
+            var footerStack = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
+            footerStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            footerStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+            footerStack.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            footerStack.Controls.Add(activity, 0, 0);
+            footerStack.Controls.Add(footer, 0, 1);
+            body.Controls.Add(footerStack, 0, 3);
             Root.AutoScroll = false;
             TableWorkspace.CompactColumns(grid, Button("Сведения о строке", false), 4, 2, 3, 6);
-            Root.Controls.Add(TableWorkspace.WithFooter(body, grid, footer), 0, 1); SetTheme(Colors.Dark, false); UpdateSource();
+            Root.Controls.Add(TableWorkspace.WithFooter(body, grid, footerStack), 0, 1); SetTheme(Colors.Dark, false); UpdateSource();
             ClientSizeChanged += delegate { UpdateBannerHeight(); };
             VisibleChanged += delegate { timer.Enabled = Visible && monitor.Checked && !preview && !installing && !checking; };
             timer.Tick += async delegate { if (!installing && !checking && Visible) await RefreshAsync(false); };
@@ -300,6 +310,7 @@ namespace ServiceTool
             grid.Columns[2].DefaultCellStyle.WrapMode = DataGridViewTriState.False;
             foreach (DataGridViewColumn column in grid.Columns) column.SortMode = DataGridViewColumnSortMode.NotSortable;
             grid.EditMode = DataGridViewEditMode.EditProgrammatically; grid.TouchScrollingEnabled=true;
+            TableIcons.Attach(grid, 1, row => TableIcons.Library(row.Tag as LibraryPackage));
             grid.CurrentCellChanged += delegate { if (!binding && grid.Focused && grid.CurrentCell != null && grid.CurrentCell.ColumnIndex > 0) { useFocusedRow = true; UpdateAction(); } };
             grid.CellMouseDown += delegate(object sender, DataGridViewCellMouseEventArgs e)
             { if (e.Button == MouseButtons.Left && e.RowIndex >= 0 && e.ColumnIndex >= 0) ToggleSelection(e.RowIndex); };
@@ -317,20 +328,13 @@ namespace ServiceTool
             {
                 if (e.RowIndex < 0 || e.ColumnIndex != 0) return;
                 e.Paint(e.CellBounds, DataGridViewPaintParts.Background | DataGridViewPaintParts.SelectionBackground);
-                var graphicsState = e.Graphics.Save();
-                try
-                {
-                e.Graphics.SetClip(e.CellBounds, CombineMode.Intersect);
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                int diameter = (int)Math.Round(18 * e.Graphics.DpiX / 96F);
-                var circle = new Rectangle(e.CellBounds.Left + (e.CellBounds.Width - diameter) / 2, e.CellBounds.Top + (e.CellBounds.Height - diameter) / 2, diameter, diameter);
-                bool chosen = Convert.ToBoolean(e.Value);
-                using (var fill = new SolidBrush(chosen ? Colors.Accent : Colors.Surface)) e.Graphics.FillEllipse(fill, circle);
-                using (var edge = new Pen(chosen ? Colors.Accent : Colors.Border)) e.Graphics.DrawEllipse(edge, circle);
-                if (chosen) using (var point = new SolidBrush(Colors.AccentText)) e.Graphics.FillEllipse(point, Rectangle.Inflate(circle, -diameter / 3, -diameter / 3));
-                }
-                finally { e.Graphics.Restore(graphicsState); }
-                e.Paint(e.CellBounds, DataGridViewPaintParts.Border | DataGridViewPaintParts.Focus);
+                var package = grid.Rows[e.RowIndex].Tag as LibraryPackage;
+                LibraryCheck state;
+                if (package != null && checks.TryGetValue(package.Id, out state) && state.State != LibraryState.NotApplicable)
+                    ChoiceMark.DrawCell(e.Graphics, e.CellBounds, Colors, Convert.ToBoolean(e.Value));
+                else
+                    ChoiceMark.DrawUnavailable(e.Graphics, e.CellBounds, Colors);
+                e.Paint(e.CellBounds, DataGridViewPaintParts.Border);
                 e.Handled = true;
             };
         }
@@ -347,10 +351,11 @@ namespace ServiceTool
             if (grid == null) return;
             grid.BackgroundColor = Colors.Surface; grid.GridColor = Colors.Border;
             grid.DefaultCellStyle.BackColor = Colors.Surface; grid.DefaultCellStyle.ForeColor = Colors.Text;
-            grid.DefaultCellStyle.SelectionBackColor = Colors.Selection; grid.DefaultCellStyle.SelectionForeColor = Colors.SelectionText;
+            grid.DefaultCellStyle.SelectionBackColor = Colors.RowSelection; grid.DefaultCellStyle.SelectionForeColor = Colors.Text;
             grid.ColumnHeadersDefaultCellStyle.BackColor = Colors.SurfaceAlt; grid.ColumnHeadersDefaultCellStyle.ForeColor = Colors.Text;
             grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Colors.SurfaceAlt; grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = Colors.Text;
             gridScroll.Palette = Colors; gridScroll.BackColor = Colors.Surface;
+            foreach (DataGridViewRow row in grid.Rows) StyleLibraryStatus(row);
             if (liveJournal != null) liveJournal.ApplyTheme();
         }
         private void UpdateSource()
@@ -434,12 +439,22 @@ namespace ServiceTool
                         cell.ToolTipText = String.IsNullOrEmpty(value) ? detail : value + Environment.NewLine + detail;
                     }
                     grid.Rows[index].Tag = package; grid.Rows[index].Cells[0].ReadOnly = true;
-                    if (check.State == LibraryState.NotApplicable) grid.Rows[index].DefaultCellStyle.ForeColor = Colors.Muted;
+                    StyleLibraryStatus(grid.Rows[index]);
                     if (package.Id == active) grid.CurrentCell = grid.Rows[index].Cells[1];
                 }
                 if (scroll >= 0 && scroll < grid.Rows.Count) grid.FirstDisplayedScrollingRowIndex = scroll;
             }
             finally { binding = false; } UpdateSummary();
+        }
+        private void StyleLibraryStatus(DataGridViewRow row)
+        {
+            var package = row.Tag as LibraryPackage;
+            LibraryCheck check;
+            if (package == null || !checks.TryGetValue(package.Id, out check)) return;
+            row.DefaultCellStyle.ForeColor = check.State == LibraryState.NotApplicable ? Colors.Muted : Color.Empty;
+            TableRowStatus.Apply(row, 5, Colors, check.State == LibraryState.Installed
+                ? (check.Relation == LibraryRelation.Newer ? RowStatusTone.Newer : RowStatusTone.Ready) :
+                check.State == LibraryState.Missing || check.State == LibraryState.NotApplicable ? RowStatusTone.Unavailable : RowStatusTone.Neutral);
         }
         private async Task OpenDotNetUpdates()
         {

@@ -58,7 +58,7 @@ namespace ServiceTool
                     var grid = (DataGridView)type.GetField("grid", instance).GetValue(form);
                     var transfer = (DownloadProgressView)type.GetField("transfer", instance).GetValue(form);
                     var height = grid.Height;
-                    Check(report.Text == "Показать журнал" && form.OwnedForms.Length == 0, "Journal is hidden initially");
+                    Check(report.Text == "Журнал" && form.OwnedForms.Length == 0, "Journal is hidden initially");
                     var visible = grid.RectangleToScreen(grid.ClientRectangle);
                     for (Control parent = grid.Parent; parent != null; parent = parent.Parent)
                         visible.Intersect(parent.RectangleToScreen(parent.ClientRectangle));
@@ -96,7 +96,7 @@ namespace ServiceTool
                     form.ClientSize = new Size(1024, 620);
                     for (int i = 0; i < 12; i++) Application.DoEvents();
                     var button = Children(form).OfType<Button>().Single(item =>
-                        item.Text == "Показать журнал" || item.AccessibleName == "Показать журнал");
+                        item.Text == "Журнал" || item.AccessibleName == "Журнал");
                     var grid = Children(form).OfType<ServiceGrid>().Single();
                     int height = grid.Height;
                     if (!form.RectangleToScreen(form.ClientRectangle).Contains(button.RectangleToScreen(button.ClientRectangle)))

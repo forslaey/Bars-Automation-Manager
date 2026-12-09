@@ -10,7 +10,8 @@ namespace ServiceTool
 {
     internal static class VcArchivePackage
     {
-        internal static readonly string Password = ReadArchivePassword();
+        private static readonly string LegacyArchivePassword = ReadArchivePassword();
+        internal static string Password { get { return LegacyArchivePassword.Length == 0 ? WorkstationMasterPassword.Read() ?? "" : LegacyArchivePassword; } }
         private static readonly Regex ArchivePattern = new Regex(
             @"^0\.Microsoft Visual C\+\+ 2005-20\d{2} Redistributable (?<version>\d+(?:\.\d+){1,3})\.7z$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);

@@ -66,9 +66,9 @@ namespace ServiceTool
             scope.DrawItem += delegate(object sender, DrawItemEventArgs e)
             {
                 bool highlight = (e.State & DrawItemState.Selected) != 0;
-                using (Brush brush = new SolidBrush(highlight ? palette.Selection : palette.Surface)) e.Graphics.FillRectangle(brush, e.Bounds);
+                using (Brush brush = new SolidBrush(highlight ? palette.RowSelection : palette.Surface)) e.Graphics.FillRectangle(brush, e.Bounds);
                 if (e.Index >= 0) TextRenderer.DrawText(e.Graphics, Convert.ToString(scope.Items[e.Index]), scope.Font, e.Bounds,
-                    highlight ? palette.SelectionText : palette.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsTranslateTransform);
+                    highlight ? palette.Text : palette.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.PreserveGraphicsTranslateTransform);
             };
             scope.SelectedIndexChanged += delegate { UpdateScope(); };
             content.Controls.Add(scope, 0, 1);
@@ -110,11 +110,10 @@ namespace ServiceTool
             content.Controls.Add(paging, 0, 4);
             var actions=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,Padding=new Padding(0,10,0,6),Margin=Padding.Empty};
             actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,12));actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));actions.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-            Button save=Button("Выбрать путь...");save.Margin=Padding.Empty;((BrandButton)save).Primary=true;
+            Button save=Button("Выбрать путь…");save.Margin=Padding.Empty;((BrandButton)save).Primary=true;
             save.Click+=delegate{ConfirmSelection();};
             Button cancel=Button("Отмена");cancel.Margin=Padding.Empty;cancel.DialogResult=DialogResult.Cancel;
-            actions.Controls.Add(cancel,0,0);actions.Controls.Add(save,2,0);
-            ModuleNavigation.StandardFooterWithGap(actions,12,cancel,save);
+            ModuleNavigation.StandardFooter(actions, save, cancel);
             content.Controls.Add(actions, 0, 5);
             Controls.Add(content);
             AcceptButton = save;

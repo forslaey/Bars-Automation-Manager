@@ -167,7 +167,10 @@ namespace ServiceTool
             var readTargets = Task.Run(() => BroadcastTargets(), token);
             if (await Task.WhenAny(readTargets, stopped).ConfigureAwait(false) != readTargets || token.IsCancellationRequested) return;
             var targets = await readTargets.ConfigureAwait(false);
-            await Task.WhenAll(targets.Select(pair => Probe(new IPEndPoint(pair.Value, BrowserPort), pair.Key, null, report, token)))
+            var lookups = new ConcurrentDictionary<string, Lazy<Task<IPAddress[]>>>(StringComparer.OrdinalIgnoreCase);
+            await Task.WhenAll(targets.Select(pair => Probe(new IPEndPoint(pair.Value, BrowserPort), pair.Key, null, report, token,
+                (name, source) => MatchesBroadcastSource(name, source,
+                    host => lookups.GetOrAdd(host, key => new Lazy<Task<IPAddress[]>>(() => Resolve(key))).Value, stopped, token))))
                 .ConfigureAwait(false);
         }
 
@@ -230,11 +233,28 @@ namespace ServiceTool
             catch (ArgumentException) { return new IPAddress[0]; }
         }
 
+        internal static async Task<bool> MatchesBroadcastSource(string address, IPAddress source,
+            Func<string, Task<IPAddress[]>> resolve, Task stopped, CancellationToken token)
+        {
+            string host = address.Split('\\')[0];
+            var lookup = resolve(host);
+            return await Task.WhenAny(lookup, stopped).ConfigureAwait(false) == lookup && !token.IsCancellationRequested &&
+                (await lookup.ConfigureAwait(false)).Contains(source);
+        }
+
+        private static async Task ReportVerified(string name, IPAddress source, Func<string, IPAddress, Task<bool>> verify,
+            Action<string> report)
+        {
+            if (await verify(name, source).ConfigureAwait(false)) report(name);
+        }
+
         internal static async Task Probe(IPEndPoint endpoint, IPAddress broadcastSource, string knownHost, Action<string> report,
-            CancellationToken token)
+            CancellationToken token, Func<string, IPAddress, Task<bool>> verify = null)
         {
             bool broadcast = broadcastSource != null;
             if (token.IsCancellationRequested) return;
+            var pending = new List<Task>();
+            var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
                 using (var socket = broadcast ? new UdpClient(new IPEndPoint(broadcastSource, 0)) : new UdpClient(endpoint.AddressFamily))
@@ -249,7 +269,12 @@ namespace ServiceTool
                         var reply = await socket.ReceiveAsync().ConfigureAwait(false);
                         if (token.IsCancellationRequested || reply.RemoteEndPoint.Port != endpoint.Port) continue;
                         var names = ParseReply(reply.Buffer, knownHost);
-                        foreach (string name in names) report(name);
+                        foreach (string name in names)
+                        {
+                            if (verify == null) report(name);
+                            else if (candidates.Count < 512 && candidates.Add(reply.RemoteEndPoint.Address + "|" + name))
+                                pending.Add(ReportVerified(name, reply.RemoteEndPoint.Address, verify, report));
+                        }
                         if (!broadcast && names.Length != 0) return;
                     }
                 }
@@ -260,6 +285,7 @@ namespace ServiceTool
                 if (!token.IsCancellationRequested && error.SocketErrorCode != SocketError.ConnectionReset)
                     Trace.TraceWarning("Запрос SQL Browser завершился кодом " + error.SocketErrorCode + ".");
             }
+            await Task.WhenAll(pending).ConfigureAwait(false);
         }
 
         internal static string[] ParseReply(byte[] packet, string knownHost)

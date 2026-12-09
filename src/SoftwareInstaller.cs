@@ -254,6 +254,12 @@ namespace ServiceTool
 
         private static int UpdateRunningAnyDesk(ProcessStartInfo command,string executable,Action<string> progress)
         {
+            return WithAnyDeskStopped(executable, progress, "обновления", () => LibraryProcess.Run(command, progress));
+        }
+
+        internal static T WithAnyDeskStopped<T>(string executable, Action<string> progress, string reason, Func<T> action, bool resettingProfile = false)
+        {
+            ToolsDeployment.SafePath(executable);
             SoftwareTrust.Signature(executable,SoftwareCatalog.Find("anydesk").Publisher);
             string imagePath;
             using (var config=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\AnyDesk"))
@@ -269,7 +275,7 @@ namespace ServiceTool
                 {
                     if (restart)
                     {
-                        progress("Останавливаем службу AnyDesk для обновления");
+                        progress("Останавливаем службу AnyDesk для " + reason);
                         if(service.Status!=ServiceControllerStatus.StopPending)service.Stop();
                         service.WaitForStatus(ServiceControllerStatus.Stopped,TimeSpan.FromSeconds(15));
                     }
@@ -277,14 +283,20 @@ namespace ServiceTool
                     {
                         try
                         {
-                            if(process.HasExited || !String.Equals(process.MainModule.FileName,executable,StringComparison.OrdinalIgnoreCase))continue;
+                            if (process.HasExited) continue;
+                            if (!String.Equals(process.MainModule.FileName, executable, StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (resettingProfile) throw new IOException("Закрой другие открытые копии AnyDesk и повтори сброс.");
+                                continue;
+                            }
+                            if (resettingProfile && process.CloseMainWindow() && process.WaitForExit(2000)) continue;
                             process.Kill();
                             if(!process.WaitForExit(5000))throw new IOException("Процесс установленного AnyDesk не завершился.");
                         }
                         catch(InvalidOperationException) { if(!process.HasExited)throw; }
                     }
                     LibraryCancellation.Check();
-                    return LibraryProcess.Run(command,progress);
+                    return action();
                 }
                 finally
                 {
@@ -382,7 +394,8 @@ namespace ServiceTool
         {
             return check != null && package != null &&
                 (check.State == LibraryState.Missing || check.State == LibraryState.Installed &&
-                    (SoftwareDetection.ShouldReplaceInstalled(check.Version,package) ||
+                    (check.UpdateAvailable && check.Id == package.Id ||
+                        SoftwareDetection.ShouldReplaceInstalled(check.Version,package) ||
                         package.Version=="0.0" && package.YandexFile!=null &&
                         SoftwareCatalog.Find(package.Id).IsServicePackage));
         }
@@ -396,10 +409,10 @@ namespace ServiceTool
             }
             return new ProcessStartInfo(id=="anydesk"?exe:Path.Combine(Path.GetDirectoryName(exe),"uninstall.exe"),id=="anydesk"?"--remove":"/S"){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(exe)};
         }
-        private static List<LibraryRegisteredProduct> Registrations(string id)
+        private static List<LibraryRegisteredProduct> Registrations(string id, bool currentUser = false)
         {
             var result=new List<LibraryRegisteredProduct>();
-            foreach(var view in LibraryDetection.Views())using(var machine=RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,view))using(var root=machine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"))
+            foreach(var view in LibraryDetection.Views())using(var hive=RegistryKey.OpenBaseKey(currentUser ? RegistryHive.CurrentUser : RegistryHive.LocalMachine,view))using(var root=hive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"))
             {
                 if(root==null)continue;
                 foreach(string name in root.GetSubKeyNames())
@@ -422,34 +435,44 @@ namespace ServiceTool
             SoftwareInstaller.ConfigureRemote(request.Id,request.Password,(args,input)=>SoftwareInstaller.Configure(check.Executable,args,input));
             return new LibraryInstallResult{ExitCode=0,State=LibraryState.Installed,Message="Команды настройки постоянного пароля выполнены. Проверь подключение с другого компьютера"};
         }
-        internal static LibraryInstallResult Remove(string id,Action<string> progress)
+        internal static LibraryInstallResult Remove(string id,Action<string> progress,string expectedExecutable = null,bool currentUser = false)
         {
             var app=SoftwareCatalog.Find(id);
-            if(app.IsServicePackage)throw new InvalidOperationException("Для этого пакета ещё не подтверждён сценарий тихого удаления.");
-            var check=SoftwareDetection.Check(id,true,true);
-            if(check.State!=LibraryState.Installed)throw new IOException("Установленная программа не подтверждена; удаление не запускалось");
-            var records=Registrations(id).Where(v=>{Version parsed;return Version.TryParse(v.Version,out parsed)&&SoftwareCatalog.Compare(v.Version,check.Version)==0;}).ToArray();
+            if(app.IsServicePackage)
+            {
+                if(id==Win10Tweaker.Id || String.IsNullOrEmpty(expectedExecutable))
+                    throw new InvalidOperationException("Путь установленной программы для удаления не подтверждён.");
+                return RemoveServicePackage(id,expectedExecutable,currentUser,progress);
+            }
+            var check=SoftwareDetection.Check(id,true,machineOnly:!currentUser,currentUserOnly:currentUser);
+            if(check.State!=LibraryState.Installed || (!String.IsNullOrEmpty(expectedExecutable) &&
+                !String.Equals(check.Executable, expectedExecutable, StringComparison.OrdinalIgnoreCase)))
+                throw new IOException("Установленная программа не подтверждена; удаление не запускалось");
+            var records=Registrations(id,currentUser).Where(v=>{Version parsed;return Version.TryParse(v.Version,out parsed)&&SoftwareCatalog.Compare(v.Version,check.Version)==0;}).ToArray();
             if(records.Length!=1)throw new IOException("Неоднозначная регистрация удаления; нужна ручная проверка");var record=records[0];
             string directory=Path.GetDirectoryName(check.Executable);ToolsDeployment.SafePath(directory);
             if(id!="anydesk"&&id!="rudesktop")foreach(string name in id=="notepad"?new[]{"notepad++"}:id=="chrome"?new[]{"chrome"}:new[]{"7zFM","7z"})foreach(var process in Process.GetProcessesByName(name))using(process)if(!process.HasExited)throw new IOException("Закрой "+app.Name+" перед удалением");
-            string logs=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),@"BARS\Manager\SoftwareLogs");Directory.CreateDirectory(logs);string log=Path.Combine(logs,id+"-remove-"+Guid.NewGuid().ToString("N")+".log");
-            var start=RemovalCommand(id,check.Executable,record.Msi?record.Key:null,log);
-            if((id=="rudesktop"||id=="chrome")&&!LibraryMaintenance.ExactMsiInstalled(record.Key))throw new IOException("Регистрация Windows Installer не подтверждена; удаление не запускалось");
+            var logRoot=currentUser ? Environment.SpecialFolder.LocalApplicationData : Environment.SpecialFolder.CommonApplicationData;
+            string logs=Path.Combine(Environment.GetFolderPath(logRoot),@"BARS\Manager\SoftwareLogs");Directory.CreateDirectory(logs);string log=Path.Combine(logs,id+"-remove-"+Guid.NewGuid().ToString("N")+".log");
+            bool chromeSetup=id=="chrome"&&!record.Msi;
+            var start=chromeSetup ? ChromeRemoval(check.Executable,record,currentUser) : RemovalCommand(id,check.Executable,record.Msi?record.Key:null,log);
+            if((id=="rudesktop"||id=="chrome"&&!chromeSetup)&&!LibraryMaintenance.ExactMsiInstalled(record.Key))throw new IOException("Регистрация Windows Installer не подтверждена; удаление не запускалось");
             if(id=="notepad"||id=="7zip")
             {
                 var registered=LibraryMaintenance.Command(record,log);
                 if(!Path.GetFullPath(registered.FileName).Equals(Path.GetFullPath(start.FileName),StringComparison.OrdinalIgnoreCase))throw new IOException("Деинсталлятор не соответствует установленной программе");
             }
             if(id!="7zip")SoftwareTrust.Signature(check.Executable,app.Publisher);
+            if(chromeSetup)SoftwareTrust.Signature(start.FileName,app.Publisher);
             if(id!="rudesktop"&&id!="chrome"){ToolsDeployment.SafePath(start.FileName);if(!File.Exists(start.FileName))throw new FileNotFoundException("Деинсталлятор не найден");if(id=="notepad")SoftwareTrust.Signature(start.FileName,app.Publisher);}
             progress("Удаляем "+app.Name);int code=RunRemoval(start,progress,id=="anydesk"?(Func<bool>)(()=>
             {
-                if(File.Exists(check.Executable)||Registrations(id).Count>0)return false;
+                if(File.Exists(check.Executable)||Registrations(id,currentUser).Count>0)return false;
                 using(var service=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\AnyDesk"))return service==null;
             }):null);
             if(!LibraryPlan.Success(code)||LibraryPlan.NeedsReboot(code))return new LibraryInstallResult{ExitCode=code,State=LibraryState.Unknown,Message="Удаление требует проверки"+(LibraryPlan.NeedsReboot(code)?" после перезагрузки":". Код "+code),LogPath=File.Exists(log)?log:""};
-            for(int i=0;i<20&&Registrations(id).Count>0;i++){LibraryCancellation.Check();Thread.Sleep(150);}
-            if(Registrations(id).Count>0)throw new IOException("Программа ещё зарегистрирована. Настройки не очищались");
+            for(int i=0;i<20&&Registrations(id,currentUser).Count>0;i++){LibraryCancellation.Check();Thread.Sleep(150);}
+            if(Registrations(id,currentUser).Count>0)throw new IOException("Программа ещё зарегистрирована. Настройки не очищались");
             foreach(var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(check.Executable)))using(process)
             {
                 try{if(!process.HasExited&&String.Equals(process.MainModule.FileName,check.Executable,StringComparison.OrdinalIgnoreCase))throw new IOException("Процесс программы ещё работает. Настройки не очищались; проверь завершение удаления");}
@@ -457,9 +480,100 @@ namespace ServiceTool
                 catch(InvalidOperationException){}
             }
             // Vendor uninstall must complete before any settings are touched.
-            foreach(string path in MachineSettings(id))DeleteSettings(path,Path.GetDirectoryName(path));
-            return new LibraryInstallResult{ExitCode=0,State=LibraryState.Missing,Message="Программа удалена, общие настройки очищены",LogPath=File.Exists(log)?log:""};
+            if(!currentUser)foreach(string path in MachineSettings(id))DeleteSettings(path,Path.GetDirectoryName(path));
+            return new LibraryInstallResult{ExitCode=0,State=LibraryState.Missing,Message=currentUser ? "Программа удалена." : "Программа удалена, общие настройки очищены",LogPath=File.Exists(log)?log:""};
         }
+
+        internal static ProcessStartInfo ChromeRemoval(string installedExecutable, LibraryRegisteredProduct record, bool currentUser)
+        {
+            string installed=Path.GetDirectoryName(Path.GetFullPath(installedExecutable));
+            string setup=Path.GetFullPath(LibraryMaintenance.Command(record, "").FileName);
+            string installer=Path.GetDirectoryName(setup), versionDirectory=Path.GetDirectoryName(installer);
+            Version version;
+            if(!Path.GetFileName(setup).Equals("setup.exe",StringComparison.OrdinalIgnoreCase) ||
+                !Path.GetFileName(installer).Equals("Installer",StringComparison.OrdinalIgnoreCase) ||
+                !Version.TryParse(Path.GetFileName(versionDirectory),out version) ||
+                !String.Equals(Path.GetDirectoryName(versionDirectory),installed,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Путь деинсталлятора Chrome не совпадает с зарегистрированной установкой.");
+            ToolsDeployment.SafePath(setup);
+            return new ProcessStartInfo(setup,"--uninstall --force-uninstall"+(currentUser?"":" --system-level"))
+                { UseShellExecute=false, WorkingDirectory=installer };
+        }
+        internal static ProcessStartInfo ServiceRemovalCommand(string id, string installedExecutable, LibraryRegisteredProduct record)
+        {
+            var app = SoftwareCatalog.Find(id);
+            if (!app.IsServicePackage || id == Win10Tweaker.Id || record.Msi ||
+                !String.Equals(Path.GetFileName(installedExecutable), app.Exe, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Сценарий удаления для этой регистрации не подтверждён.");
+            string directory = Path.GetDirectoryName(Path.GetFullPath(installedExecutable));
+            string executable = Path.GetFullPath(LibraryMaintenance.Command(record, "").FileName);
+            string fileName = Path.GetFileName(executable);
+            if (!String.Equals(Path.GetDirectoryName(executable), directory, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Деинсталлятор должен находиться рядом с установленной программой.");
+            ToolsDeployment.SafePath(executable);
+            string arguments;
+            if (id == "startallback" && String.Equals(executable, installedExecutable, StringComparison.OrdinalIgnoreCase))
+                arguments = "/uninstall /silent";
+            else if (id != "startallback" && Regex.IsMatch(fileName, @"^unins\d{3}\.exe$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART";
+            else if ((id == "winrar" || id == "bandicam") && fileName.Equals("uninstall.exe", StringComparison.OrdinalIgnoreCase))
+                arguments = "";
+            else throw new InvalidDataException("Имя деинсталлятора не соответствует установленной программе.");
+            return new ProcessStartInfo(executable, arguments) { UseShellExecute = false, WorkingDirectory = directory };
+        }
+
+        internal static LibraryInstallResult RemoveServicePackage(string id, string expectedExecutable, bool currentUser, Action<string> progress)
+        {
+            var check = SoftwareDetection.Check(id, true, machineOnly: !currentUser, currentUserOnly: currentUser);
+            if (check.State != LibraryState.Installed || !String.Equals(check.Executable, expectedExecutable, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Расположение установленной программы изменилось. Повтори проверку.");
+            var commands = new List<ProcessStartInfo>();
+            foreach (var record in Registrations(id, currentUser))
+            {
+                Version version;
+                if (!Version.TryParse(record.Version, out version) || SoftwareCatalog.Compare(record.Version, check.Version) != 0) continue;
+                try { commands.Add(ServiceRemovalCommand(id, check.Executable, record)); }
+                catch (IOException) { }
+            }
+            var start = commands.GroupBy(command => command.FileName, StringComparer.OrdinalIgnoreCase).Select(group => group.First()).ToArray();
+            if (start.Length != 1)
+                throw new IOException("Не найден однозначный деинсталлятор установленной версии программы.");
+
+            var app = SoftwareCatalog.Find(id);
+            if (id != "startallback") EnsureProgramClosed(check.Executable, app.Name);
+            progress("Удаляем " + app.Name);
+            int code = LibraryProcess.Run(start[0], progress);
+            if (!LibraryPlan.Success(code) || LibraryPlan.NeedsReboot(code))
+                return new LibraryInstallResult { ExitCode = code, State = LibraryState.Unknown,
+                    Message = LibraryPlan.NeedsReboot(code) ? "Нужна перезагрузка для завершения удаления." : "Деинсталлятор завершился с кодом " + code + "." };
+            for (int attempt = 0; attempt < 20 && File.Exists(check.Executable); attempt++)
+            {
+                LibraryCancellation.Check();
+                Thread.Sleep(150);
+            }
+            if (File.Exists(check.Executable)) throw new IOException("Исполняемый файл ещё на месте. Удаление не подтверждено.");
+            var after = SoftwareDetection.Check(id, true);
+            return new LibraryInstallResult { ExitCode = 0, State = LibraryState.Missing,
+                Message = after.State == LibraryState.Installed ? "Выбранная копия удалена. Обнаружена другая установка."
+                    : after.State == LibraryState.Unknown ? "Программа удалена. Осталась неподтверждённая запись в реестре."
+                    : "Программа удалена." };
+        }
+
+        internal static void EnsureProgramClosed(string executable, string name)
+        {
+            foreach (var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(executable)))
+            using (process)
+            {
+                if (process.HasExited) continue;
+                try
+                {
+                    if (String.Equals(process.MainModule.FileName, executable, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Закрой " + name + " перед удалением.");
+                }
+                catch (InvalidOperationException) { if (!process.HasExited) throw; }
+            }
+        }
+
         internal static string[] MachineSettings(string id)
         {
             SoftwareCatalog.Find(id);

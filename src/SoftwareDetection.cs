@@ -39,10 +39,12 @@ namespace ServiceTool
         }
         private static RegistryKey ReadKey(RegistryKey root,string name,ref bool partial)
         {try{return root.OpenSubKey(name);}catch(UnauthorizedAccessException){partial=true;return null;}catch(SecurityException){partial=true;return null;}}
-        internal static SoftwareCheck Check(string id, bool allowAnyDesk32, bool machineOnly=false)
+        internal static SoftwareCheck Check(string id, bool allowAnyDesk32, bool machineOnly=false, bool currentUserOnly=false)
         {
+            if (id == Win10Tweaker.Id) return Win10Tweaker.Detect();
             var app=SoftwareCatalog.Find(id); var valid=new List<SoftwareCheck>(); bool registered=false,partial=false;
-            foreach (RegistryHive hive in machineOnly ? new[] { RegistryHive.LocalMachine } : new[] { RegistryHive.LocalMachine,RegistryHive.CurrentUser })
+            foreach (RegistryHive hive in machineOnly ? new[] { RegistryHive.LocalMachine } :
+                currentUserOnly ? new[] { RegistryHive.CurrentUser } : new[] { RegistryHive.LocalMachine,RegistryHive.CurrentUser })
             foreach (RegistryView view in LibraryDetection.Views())
             using (var baseKey=RegistryKey.OpenBaseKey(hive,view)) using (var root=baseKey.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall"))
             {
@@ -135,8 +137,7 @@ namespace ServiceTool
         internal static bool ShouldReplaceInstalled(string installedVersion, SoftwarePackage package)
         {
             if(package.Version=="0.0")return package.Id=="startallback";
-            int comparison=SoftwareCatalog.Compare(package.Version,installedVersion);
-            return comparison>0 || package.Id=="telegram" && comparison==0;
+            return SoftwareCatalog.Compare(package.Version,installedVersion)>0;
         }
     }
 }

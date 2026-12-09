@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -44,20 +43,21 @@ namespace ServiceTool
             if(versions==null)throw new ArgumentNullException("versions");latestSource=versions;
             this.serviceInstaller=serviceInstaller;
             apps=serviceInstaller ? SoftwareCatalog.ServiceApps : SoftwareCatalog.Apps;
-            FormBorderStyle=FormBorderStyle.Sizable; MaximizeBox=true; preview=previewMode; MinimumSize=new Size(840,500); Root.AutoScroll=false; Root.RowStyles[0].Height=76;
+            FormBorderStyle=FormBorderStyle.Sizable; preview=previewMode; MinimumSize=new Size(840,500); Root.AutoScroll=false; Root.RowStyles[0].Height=76;
             EnableCompactBanner(76);
             var body=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Margin=Padding.Empty,MinimumSize=Size.Empty}; body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             body.RowStyles.Add(new RowStyle(SizeType.Absolute,96));
             body.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             body.RowStyles.Add(new RowStyle(SizeType.Absolute,serviceInstaller ? 0 : 44));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute,80));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, serviceInstaller ? 80 :
+                2 * ModuleNavigation.FooterButtonHeight + 2 * ModuleNavigation.ActionGap));
             var heading=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=3,Margin=new Padding(0,0,0,12),Padding=new Padding(0,8,0,0)};
             heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,520));
             heading.RowStyles.Add(new RowStyle(SizeType.Absolute,8));heading.RowStyles.Add(new RowStyle(SizeType.Absolute,32));heading.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             var title=ModuleHeading(serviceInstaller ? "Установка программ" : "Программы для рабочего места пользователя");((FlushLabel)title).WrapLines=true;title.AutoEllipsis=false;title.Margin=new Padding(0,0,12,0);heading.Controls.Add(title,0,1);
             var folderCaption=Caption("Папка установщиков:",true);heading.Controls.Add(folderCaption,1,1);
             sourceLabel=new BrandTextBox {Text="Папка не выбрана",ReadOnly=true,AutoSize=false,Palette=Colors};
-            folderButton=Button("Выбрать папку...",false);folderButton.Click+=async delegate {if(!busy&&ChooseSource())await RefreshPackages();};
+            folderButton=Button("Выбрать папку",false);folderButton.Click+=async delegate {if(!busy&&ChooseSource())await RefreshPackages();};
             var sourceRow=new PathPickerRow(sourceLabel,folderButton,176){Dock=DockStyle.Fill};heading.Controls.Add(sourceRow,1,2);
             heading.Layout+=delegate
             {
@@ -99,14 +99,36 @@ namespace ServiceTool
                 actions.ColumnCount=1;
                 actions.ColumnStyles.Clear();
                 actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-                actions.Controls.Add(ServiceActionRow(0,6,install,remove),0,0);
-                actions.Controls.Add(ServiceActionRow(2,0,refresh,cancel),0,1);
+                actions.Controls.Add(ServiceActionRow(0,ModuleNavigation.ActionGap / 2,install,remove),0,0);
+                actions.Controls.Add(ServiceActionRow(ModuleNavigation.ActionGap / 2,0,refresh,cancel),0,1);
             }
             else
             {
-                actions.Controls.Add(install,0,0);actions.Controls.Add(remove,1,0);actions.Controls.Add(access,2,0);
-                actions.Controls.Add(refresh,0,1);actions.Controls.Add(associations,1,1);actions.Controls.Add(cancel,2,1);
-                UniformActionButtons.Bind(actions);
+                actions.ColumnCount = 1;
+                actions.ColumnStyles.Clear();
+                actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                actions.RowCount = 3;
+                actions.RowStyles.Insert(1, new RowStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
+                var selectedActions = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+                var generalActions = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+                ModuleNavigation.StandardFooter(selectedActions, install, remove, access);
+                ModuleNavigation.StandardFooter(generalActions, refresh, associations, cancel);
+                actions.Controls.Add(selectedActions, 0, 0);
+                actions.Controls.Add(generalActions, 0, 2);
+
+                // Center the option between the table and the painted button, including footer rounding.
+                EventHandler alignOptions = delegate
+                {
+                    if (!options.IsHandleCreated || !install.IsHandleCreated) return;
+                    int halfPadding = options.Padding.Vertical / 2;
+                    int extra = install.PointToScreen(Point.Empty).Y - options.PointToScreen(new Point(0, options.Height)).Y;
+                    int offset = Math.Max(0, Math.Min(halfPadding, (extra + 1) / 2));
+                    var padding = new Padding(0, halfPadding + offset, 0, halfPadding - offset);
+                    if (options.Padding != padding) options.Padding = padding;
+                };
+                install.LocationChanged += alignOptions;
+                selectedActions.Layout += delegate { alignOptions(null, EventArgs.Empty); };
+                Shown += alignOptions;
             }
             body.Controls.Add(actions,0,3);
             var footer=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=Padding.Empty,Padding=new Padding(0,10,0,0)};footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,140));footer.RowStyles.Add(new RowStyle(SizeType.Percent,100));
@@ -121,17 +143,21 @@ namespace ServiceTool
             };
             footer.Controls.Add(back,1,0);
             var liveJournal = new ModuleJournalPopup(this,journal,()=>Colors);
-            var showJournal = Button("Показать журнал", false); showJournal.Click += delegate { liveJournal.Show(); };
+            var showJournal = Button("Журнал", false); showJournal.Click += delegate { liveJournal.Show(); };
             var close = Button("Закрыть", false); close.Click += delegate { Close(); };
             ModuleNavigation.StandardFooter(footer,showJournal,back,close);
             var outer=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=3,Margin=Padding.Empty};
             outer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             outer.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             transfer.InlineDetails = true;
+            transfer.PauseUpperButton = cancel;
+            transfer.Margin = new Padding(0, 0, 0, 8);
             outer.RowStyles.Add(new RowStyle(SizeType.Absolute,60));
             outer.RowStyles.Add(new RowStyle(SizeType.Absolute,54));
             TableWorkspace.FitWholeRows(grid, gridScroll);
-            outer.Controls.Add(TableWorkspace.Scroll(body, grid),0,0); outer.Controls.Add(transfer,0,1); outer.Controls.Add(footer,0,2);
+            var workspace = TableWorkspace.Scroll(body, grid);
+            workspace.Scroll += delegate { transfer.RefreshPauseLayout(); };
+            outer.Controls.Add(workspace,0,0); outer.Controls.Add(transfer,0,1); outer.Controls.Add(footer,0,2);
             Root.Controls.Add(outer,0,1);
             try
             {
@@ -159,14 +185,15 @@ namespace ServiceTool
 
         private static TableLayoutPanel ServiceActionRow(int top,int bottom,params BrandButton[] buttons)
         {
-            var row=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=buttons.Length,RowCount=1,Margin=Padding.Empty};
+            var row=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2*buttons.Length-1,RowCount=1,Margin=Padding.Empty};
             row.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             for(int index=0;index<buttons.Length;index++)
             {
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100F/buttons.Length));
-                buttons[index].Dock=DockStyle.Fill;
-                buttons[index].Margin=new Padding(index==0 ? 0 : 5,top,index==buttons.Length-1 ? 0 : 5,bottom);
-                row.Controls.Add(buttons[index],index,0);
+                if (index > 0) row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
+                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F / buttons.Length));
+                buttons[index].Dock = DockStyle.Fill;
+                buttons[index].Margin = new Padding(0, top, 0, bottom);
+                row.Controls.Add(buttons[index], 2 * index, 0);
             }
             return row;
         }
@@ -185,24 +212,22 @@ namespace ServiceTool
             for(int i=0;i<names.Length;i++){int column=grid.Columns.Add("c"+i,names[i]);grid.Columns[column].FillWeight=weights[i];grid.Columns[column].MinimumWidth=130;}
             foreach(DataGridViewColumn column in grid.Columns)column.SortMode=DataGridViewColumnSortMode.NotSortable;
             grid.EditMode=DataGridViewEditMode.EditProgrammatically;
+            TableIcons.Attach(grid, 1, row => TableIcons.Software(row.Tag as string));
             grid.CellMouseDown+=delegate(object sender,DataGridViewCellMouseEventArgs e){if(e.Button==MouseButtons.Left&&e.RowIndex>=0&&e.ColumnIndex>=0)ToggleSelection(e.RowIndex);};
             grid.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Space&&!e.Alt&&!e.Control&&grid.CurrentRow!=null){ToggleSelection(grid.CurrentRow.Index);e.Handled=e.SuppressKeyPress=true;}};
             grid.CellMouseEnter+=delegate(object sender,DataGridViewCellEventArgs e){grid.Cursor=e.RowIndex>=0?Cursors.Hand:Cursors.Default;};
             grid.CellPainting+=delegate(object sender,DataGridViewCellPaintingEventArgs e)
             {
                 if(e.RowIndex<0||e.ColumnIndex!=0)return;
-                e.Paint(e.CellBounds,DataGridViewPaintParts.Background|DataGridViewPaintParts.SelectionBackground);var saved=e.Graphics.Save();
-                try
-                {
-                    e.Graphics.SetClip(e.CellBounds,CombineMode.Intersect);e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
-                    int diameter=(int)Math.Round(18*e.Graphics.DpiX/96F);var circle=new Rectangle(e.CellBounds.Left+(e.CellBounds.Width-diameter)/2,e.CellBounds.Top+(e.CellBounds.Height-diameter)/2,diameter,diameter);
-                    bool chosen=Convert.ToBoolean(e.Value);
-                    using(var fill=new SolidBrush(chosen?Colors.Accent:Colors.Surface))e.Graphics.FillEllipse(fill,circle);
-                    using(var edge=new Pen(chosen?Colors.Accent:Colors.Border))e.Graphics.DrawEllipse(edge,circle);
-                    if(chosen)using(var point=new SolidBrush(Colors.AccentText))e.Graphics.FillEllipse(point,Rectangle.Inflate(circle,-diameter/3,-diameter/3));
-                }
-                finally{e.Graphics.Restore(saved);}
-                e.Paint(e.CellBounds,DataGridViewPaintParts.Border|DataGridViewPaintParts.Focus);e.Handled=true;
+                e.Paint(e.CellBounds,DataGridViewPaintParts.Background|DataGridViewPaintParts.SelectionBackground);
+                string id = Convert.ToString(grid.Rows[e.RowIndex].Tag);
+                if (selectable.Contains(id))
+                    ChoiceMark.DrawCell(e.Graphics, e.CellBounds, Colors, Convert.ToBoolean(e.Value));
+                else if (checking || !checks.ContainsKey(id))
+                    ChoiceMark.DrawCell(e.Graphics, e.CellBounds, Colors, false, false);
+                else
+                    ChoiceMark.DrawUnavailable(e.Graphics, e.CellBounds, Colors);
+                e.Paint(e.CellBounds,DataGridViewPaintParts.Border);e.Handled=true;
             };
         }
         private void QueueFitRows()
@@ -234,8 +259,9 @@ namespace ServiceTool
         {
             transfer.Palette=Colors;transfer.Invalidate();remote.Palette=Colors;journal.BackColor=Colors.Surface;journal.ForeColor=Colors.Text;
             gridScroll.Palette=Colors;gridScroll.BackColor=Colors.Canvas;grid.BackgroundColor=Colors.Canvas;grid.GridColor=Colors.Border;
-            grid.DefaultCellStyle.BackColor=Colors.Surface;grid.DefaultCellStyle.ForeColor=Colors.Text;grid.DefaultCellStyle.SelectionBackColor=Colors.Selection;grid.DefaultCellStyle.SelectionForeColor=Colors.SelectionText;
+            grid.DefaultCellStyle.BackColor=Colors.Surface;grid.DefaultCellStyle.ForeColor=Colors.Text;grid.DefaultCellStyle.SelectionBackColor=Colors.RowSelection;grid.DefaultCellStyle.SelectionForeColor=Colors.Text;
             grid.ColumnHeadersDefaultCellStyle.BackColor=Colors.SurfaceAlt;grid.ColumnHeadersDefaultCellStyle.ForeColor=Colors.Text;grid.ColumnHeadersDefaultCellStyle.SelectionBackColor=Colors.SurfaceAlt;grid.ColumnHeadersDefaultCellStyle.SelectionForeColor=Colors.Text;
+            foreach(DataGridViewRow row in grid.Rows) StyleProgramStatus(row);
             grid.Invalidate();
         }
         private void Log(string text){if(IsDisposed)return;journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);}
@@ -311,10 +337,10 @@ namespace ServiceTool
                 var installed=await Task.Run(()=>PerformanceTrace.Measure("software.installed.worker",()=>apps.Select(app=>{var found=SoftwareDetection.Check(app.Id,allowAny);if(resolveUnknownVersion)transfer.CompleteStep();return found;}).ToArray()));
                 if(cancelled||IsDisposed)return;foreach(var check in installed)checks[check.Id]=check;
                 UpdateRows();
-                if(checks.Values.Any(c=>c.State==LibraryState.Unknown && c.Detail.Contains("доступ")))
+                if(checks.Values.Any(c=>c.Id!=Win10Tweaker.Id && c.State==LibraryState.Unknown && c.Detail.Contains("доступ")))
                 {
                     Progress("Уточняем регистрацию с правами администратора");
-                    using(var elevated=await Task.Run(()=>LibrarySession.Start(()=>cancelled))){session=elevated;var snapshot=await Task.Run(()=>elevated.ExecuteSystem("software-query",serviceInstaller?"service-local":allowAny?"allow-anydesk32":"x64-only","",Progress));if(snapshot.ExitCode!=0)throw new InvalidOperationException(snapshot.Message);if(cancelled||IsDisposed)return;foreach(var check in SoftwareDetection.ParseQuery(snapshot.Message,serviceInstaller))checks[check.Id]=check;session=null;}
+                    using(var elevated=await Task.Run(()=>LibrarySession.Start(()=>cancelled))){session=elevated;var snapshot=await Task.Run(()=>elevated.ExecuteSystem("software-query",serviceInstaller?"service-local":allowAny?"allow-anydesk32":"x64-only","",Progress));if(snapshot.ExitCode!=0)throw new InvalidOperationException(snapshot.Message);if(cancelled||IsDisposed)return;foreach(var check in SoftwareDetection.ParseQuery(snapshot.Message,serviceInstaller))if(check.Id!=Win10Tweaker.Id)checks[check.Id]=check;session=null;}
                 }
                 var local = await Task.Run(() => PerformanceTrace.Measure("software.local-packages.worker", () => ReadLocalPackages(resolveUnknownVersion)));
                 if(resolveUnknownVersion)transfer.CompleteStep();if(cancelled||IsDisposed)return;foreach(var app in apps){var candidate=SoftwareSources.Best(local,app.Id);if(candidate!=null){offline[app.Id]=candidate;packages[app.Id]=candidate;}}
@@ -371,18 +397,46 @@ namespace ServiceTool
             foreach(DataGridViewRow row in grid.Rows)
             {
                 string id=Convert.ToString(row.Tag);SoftwareCheck check;SoftwarePackage package;checks.TryGetValue(id,out check);packages.TryGetValue(id,out package);
-                row.Cells[2].Value=check==null?"Не проверено":check.State==LibraryState.Installed?"Установлена, "+(check.Detail.Contains("x86")?"x86":check.Detail.Contains("x64")?"x64":"разрядность уточняется")+"\r\nВерсия "+(String.IsNullOrEmpty(check.VersionLabel)?check.Version:check.VersionLabel):check.State==LibraryState.Missing?"Не установлена":"Требуется проверка";
                 SoftwarePackage local, network;
                 offline.TryGetValue(id, out local);
                 networkPackages.TryGetValue(id, out network);
                 row.Cells[3].Value = package == null ? "Пакет не найден\r\nВыбери _soft или проверь доступ к сайту" :
                     FormatAvailability(package, local, network);
                 row.Cells[3].ToolTipText = (string)row.Cells[3].Value;
-                bool allowed=check!=null&&check.State==LibraryState.Installed||package!=null&&check!=null&&check.State==LibraryState.Missing&&(package.Architecture=="x64"||id=="anydesk");
+                bool allowed=check!=null&&check.State==LibraryState.Installed||package!=null&&check!=null&&check.State==LibraryState.Missing&&(package.Architecture=="x64"||id=="anydesk"||id==Win10Tweaker.Id);
                 if(allowed)selectable.Add(id);else selection.Remove(id);row.Cells[0].Value=selection.Contains(id);
                 row.Cells[0].ToolTipText=allowed?"Щёлкни, чтобы выбрать или снять отметку":"Сначала проверь установленную программу и пакет";
+                StyleProgramStatus(row);
             }
+            grid.InvalidateColumn(0);
             FitRows();UpdateActions();
+        }
+
+        private void StyleProgramStatus(DataGridViewRow row)
+        {
+            string id = Convert.ToString(row.Tag);
+            SoftwareCheck check;
+            bool known = checks.TryGetValue(id, out check);
+            SoftwarePackage package;
+            bool newer = packages.TryGetValue(id, out package) && InstalledAheadOfPackage(check, package);
+            string detail = known ? check.Detail ?? "" : "";
+            row.Cells[2].Value = !known ? "Не проверено" : check.State == LibraryState.Installed
+                ? (newer ? "В системе версия новее" : "Установлена") + ", " +
+                    (detail.Contains("x86") ? "x86" : detail.Contains("x64") ? "x64" : "разрядность уточняется") +
+                    "\r\nВерсия " + (String.IsNullOrEmpty(check.VersionLabel) ? check.Version : check.VersionLabel)
+                : check.State == LibraryState.Missing ? "Не установлена" : "Требуется проверка";
+            TableRowStatus.Apply(row, 2, Colors, newer ? RowStatusTone.Newer :
+                known && check.State == LibraryState.Installed ? RowStatusTone.Ready :
+                known && !checking && !selectable.Contains(id) ? RowStatusTone.Unavailable : RowStatusTone.Neutral);
+        }
+
+        internal static bool InstalledAheadOfPackage(SoftwareCheck check, SoftwarePackage package)
+        {
+            Version installed, available;
+            return package != null && check != null && check.State == LibraryState.Installed && !check.UpdateAvailable &&
+                Version.TryParse(check.Version, out installed) && Version.TryParse(package.Version, out available) &&
+                installed > new Version(0, 0) && available > new Version(0, 0) &&
+                SoftwareCatalog.Compare(check.Version, package.Version) > 0;
         }
 
         internal static string FormatAvailability(SoftwarePackage selected, SoftwarePackage local, SoftwarePackage network)
@@ -428,13 +482,24 @@ namespace ServiceTool
             bool remoteSelected=apps.Any(app=>app.Remote&&selection.Contains(app.Id));
             remote.Enabled=!serviceInstaller&&!busy&&remoteSelected;
             if(!remoteSelected)remote.Checked=false;
-            install.Enabled=!busy&&ChosenInstallable().Length>0;remove.Enabled=!serviceInstaller&&!busy&&ChosenInstalled().Length>0;access.Enabled=!serviceInstaller&&!busy&&ChosenInstalled(true).Length>0;
+            install.Enabled=!busy&&ChosenInstallable().Length>0;remove.Enabled=!busy&&ChosenInstalled().Length>0;access.Enabled=!serviceInstaller&&!busy&&ChosenInstalled(true).Length>0;
         }
         private async Task ConfigureSelected()
         {
             if(serviceInstaller)return;
             if(busy||preview)return;string[] ids=ChosenInstalled(true);if(ids.Length==0)return;var secrets=new Dictionary<string,string>();
-            foreach(string id in ids)using(var dialog=new SoftwareRemoteDialog(Colors,Icon,id)){if(await ModuleNavigation.ShowOwnedAsync(this, dialog)!=DialogResult.OK)return;secrets[id]=dialog.Password;}
+            foreach (string id in ids)
+            using (var dialog = new SoftwareRemoteDialog(Colors, Icon, id, ids.Length == 1 && id == "anydesk"))
+            {
+                var response = await ModuleNavigation.ShowOwnedAsync(this, dialog);
+                if (response == DialogResult.Retry)
+                {
+                    await ResetAnyDeskProfile();
+                    return;
+                }
+                if (response != DialogResult.OK) return;
+                secrets[id] = dialog.Password;
+            }
             cancelled=false;Lock(true);int completed=0;transfer.SetWork(ids.Length);
             try
             {
@@ -446,26 +511,84 @@ namespace ServiceTool
                 }
             }catch(OperationCanceledException){transfer.FinishOperation("Настройка отменена",cancelled:true);Log("Настройка отменена");}catch(Exception ex){transfer.FinishOperation("Настройка прервана: "+ex.Message,failed:true);Log("Настройка прервана: "+ex.Message);}finally{if(!cancelled&&!transfer.Snapshot.Failed&&completed==ids.Length)transfer.FinishOperation("Настройка доступа завершена.",success:true);session=null;secrets.Clear();Lock(false);}
         }
+        private async Task ResetAnyDeskProfile()
+        {
+            if (busy || preview || serviceInstaller || !ChosenInstalled(true).Contains("anydesk")) return;
+            if (BrandMessageBox.Show(this, AnyDeskProfileReset.Warning, AnyDeskProfileReset.Caption,
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
+            cancelled = false;
+            Lock(true);
+            try
+            {
+                using (await WindowsOperationQueue.EnterAsync(
+                    () => Progress(WindowsOperationQueue.WaitingFor(WindowsOperationQueue.Resource.RemoteAccess)),
+                    () => cancelled, WindowsOperationQueue.Resource.RemoteAccess, "сброс профиля AnyDesk"))
+                using (var active = await Task.Run(() => LibrarySession.Start(() => cancelled)))
+                {
+                    session = active;
+                    string sid = AnyDeskProfileReset.CurrentUserSid();
+                    var result = await Task.Run(() => active.ExecuteSystem("anydesk-reset-profile", sid, "", LogProgress));
+                    Log("AnyDesk: " + result.Message);
+                    transfer.FinishOperation(result.Message, success: result.ExitCode == 0,
+                        failed: result.ExitCode != 0 && result.ExitCode != 1602, cancelled: result.ExitCode == 1602);
+                }
+            }
+            catch (OperationCanceledException) { transfer.FinishOperation("Сброс профиля AnyDesk отменён.", cancelled: true); }
+            catch (Exception ex)
+            {
+                Log("AnyDesk: " + ex.Message);
+                transfer.FinishOperation("Сброс профиля не завершён: " + ex.Message, failed: true);
+            }
+            finally { session = null; Lock(false); }
+        }
+
         private async Task RemoveSelected()
         {
             if(busy||preview)return;string[] ids=ChosenInstalled();if(ids.Length==0)return;
-            if(BrandMessageBox.Show(this,"Удалить программы и их настройки?\r\n"+String.Join("\r\n",ids.Select(id=>SoftwareCatalog.Find(id).Name))+"\r\n\r\nНастройки текущего пользователя и общие настройки будут очищены. Параметры удалённого доступа и ID могут сброситься. Текущий удалённый сеанс может прерваться. Документы не удаляются.","Удаление программ",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+            string note=serviceInstaller ? "Для установленных программ используется зарегистрированный деинсталлятор. Переносимый Win 10 Tweaker удаляется из своей папки установки." :
+                "Настройки текущего пользователя и общие настройки могут быть очищены. Параметры удалённого доступа и ID могут сброситься. Текущий удалённый сеанс может прерваться.";
+            if(BrandMessageBox.Show(this,"Удалить выбранные программы?\r\n"+String.Join("\r\n",ids.Select(id=>SoftwareCatalog.Find(id).Name))+"\r\n\r\n"+note,"Удаление программ",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
             cancelled=false;Lock(true);transfer.Report(new TransferProgress{Stage="Подготавливаем удаление выбранных программ…"});bool reboot=false;int completed=0;transfer.SetWork(ids.Length);
+            LibrarySession active=null;
             try
             {
                 using (await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingMessage), () => cancelled))
-                using(var active=await Task.Run(()=>LibrarySession.Start(()=>cancelled)))
                 {
-                    session=active;
                     foreach(string id in ids)
                     {
-                        if(cancelled)throw new OperationCanceledException();SoftwareMaintenance.PreserveUserDocuments(id,Log);var result=await Task.Run(()=>active.ExecuteSystem("software-remove",id,"",Progress));Log(SoftwareCatalog.Find(id).Name+": "+result.Message);
+                        if(cancelled)throw new OperationCanceledException();
+                        string executable=checks[id].Executable;
+                        var machine=id==Win10Tweaker.Id ? null : await Task.Run(()=>SoftwareDetection.Check(id,true,machineOnly:true));
+                        bool useMachine=machine!=null&&machine.State==LibraryState.Installed&&
+                            String.Equals(machine.Executable,executable,StringComparison.OrdinalIgnoreCase);
+                        if(useMachine&&active==null)session=active=await Task.Run(()=>LibrarySession.Start(()=>cancelled));
+                        SoftwareMaintenance.PreserveUserDocuments(id,Log);
+                        var result=await Task.Run(()=>useMachine ? active.ExecuteSystem("software-remove",id,executable,Progress) :
+                            RemoveForCurrentUser(id,executable));
+                        Log(SoftwareCatalog.Find(id).Name+": "+result.Message);
                         if(result.Reboot){transfer.FinishOperation("Для продолжения нужна перезагрузка.");reboot=true;break;}if(result.ExitCode!=0||result.State!=LibraryState.Missing){transfer.FinishOperation(result.Message,failed:true);break;}
-                        try{SoftwareMaintenance.CleanupUser(id,Log);}finally{checks[id]=new SoftwareCheck {Id=id,Version="",Executable="",State=LibraryState.Missing,Detail="Не установлена"};selection.Remove(id);UpdateRows();}completed++;transfer.CompleteStep();
+                        var remaining=await Task.Run(()=>SoftwareDetection.Check(id,true));
+                        try
+                        {
+                            if(serviceInstaller)
+                                ToolsDeployment.RemoveShortcuts(new[]{executable},Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+                            else if(remaining.State!=LibraryState.Installed)SoftwareMaintenance.CleanupUser(id,Log);
+                        }
+                        finally{checks[id]=remaining;selection.Remove(id);UpdateRows();}
+                        completed++;transfer.CompleteStep();
                     }
                 }
-            }catch(OperationCanceledException){transfer.FinishOperation("Удаление отменено. Проверь состояние программ",cancelled:true);Log("Удаление отменено. Проверь состояние программ");}catch(Exception ex){transfer.FinishOperation("Удаление не завершено: "+ex.Message,failed:true);Log("Удаление или очистка настроек не завершены: "+ex.Message);}finally{if(!cancelled&&completed==ids.Length)transfer.FinishOperation("Удаление подтверждено.",success:true);session=null;Lock(false);}
+            }catch(OperationCanceledException){transfer.FinishOperation("Удаление отменено. Проверь состояние программ.",cancelled:true);Log("Удаление отменено. Проверь состояние программ.");}catch(Exception ex){transfer.FinishOperation("Удаление не завершено: "+ex.Message,failed:true);Log("Удаление или очистка настроек не завершены: "+ex.Message);}finally{if(active!=null)active.Dispose();if(!cancelled&&completed==ids.Length)transfer.FinishOperation("Удаление подтверждено.",success:true);session=null;Lock(false);}
             if(reboot&&!closeAfter)await RestartOffer.Show(this);
+        }
+
+        private LibraryInstallResult RemoveForCurrentUser(string id,string executable)
+        {
+            LibraryCancellation.Current=()=>cancelled;
+            try { return id==Win10Tweaker.Id ? Win10Tweaker.Remove(executable) :
+                SoftwareMaintenance.Remove(id,Progress,executable,currentUser:true); }
+            finally { LibraryCancellation.Current=null; }
         }
         internal string InstallConfirmation(string[] ids)
         {
@@ -474,7 +597,7 @@ namespace ServiceTool
             if(remoteUpdates.Length>0)text+="\r\n\r\nОбновление "+String.Join(" / ",remoteUpdates)+" может прервать текущий удалённый сеанс.";
             if(!serviceInstaller&&remote.Checked&&ids.Any(id=>SoftwareCatalog.Find(id).Remote))text+="\r\n\r\nДля выбранных AnyDesk и RuDesktop будет настроен постоянный пароль.";
             if(serviceInstaller && ids.Any(id=>id!="telegram"))
-                text+="\r\n\r\nУстановщики Bandicam, StartAllBack и WinRAR могут быть без подписи издателя. Подтверди, что доверяешь выбранным пакетам.";
+                text+="\r\n\r\nНекоторые выбранные пакеты могут быть без подписи издателя. Подтверди, что доверяешь им.";
             return text;
         }
         private async Task Install()
@@ -503,7 +626,7 @@ namespace ServiceTool
                             Action<TransferProgress> report=p=>
                             {
                                 if(IsDisposed||cancelled)return;
-                                p.Stage+=" · файл "+(Array.IndexOf(ids,id)+1)+" из "+ids.Length;
+                                p.Stage=OperationMessage.FinishSentence(p.Stage)+" Файл "+(Array.IndexOf(ids,id)+1)+" из "+ids.Length+".";
                                 transfer.Report(p);
                             };
                             package=await DownloadPackageAsync(package,report);
@@ -550,7 +673,7 @@ namespace ServiceTool
                     return;
                 }
                 using (await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingMessage), () => cancelled))
-                using(var active=ready.All(package=>package.Id=="telegram") ? null :
+                using(var active=ready.All(package=>package.Id=="telegram"||package.Id==Win10Tweaker.Id) ? null :
                     await Task.Run(()=>LibrarySession.Start(()=>cancelled)))
                 {
                     session=active;
@@ -559,8 +682,9 @@ namespace ServiceTool
                         if(cancelled){break;}string id=package.Id;
                         var request=new SoftwareInstallRequest {Id=id,Version=package.Version,Sha256=package.Sha256,AllowAnyDesk32=true,
                             StopAnyDesk=id=="anydesk"&&stopAnyDesk,ConfigureRemote=secrets.ContainsKey(id),Password=secrets.ContainsKey(id)?secrets[id]:""};
-                        transfer.Report(new TransferProgress{Stage="Устанавливаем "+SoftwareCatalog.Find(id).Name+"…",File=Path.GetFileName(package.File)});
-                        var result=await Task.Run(()=>id=="telegram" ? InstallForCurrentUser(request,package) :
+                        string stage = id == Win10Tweaker.Id ? "Распаковываем " : "Устанавливаем ";
+                        transfer.Report(new TransferProgress{Stage=stage+SoftwareCatalog.Find(id).Name+"…",File=Path.GetFileName(package.File)});
+                        var result=await Task.Run(()=>id=="telegram"||id==Win10Tweaker.Id ? InstallForCurrentUser(request,package) :
                             active.ExecuteSystem("software-install",request.Serialize(),package.File,Progress));
                         transfer.CompleteStep();
                         Log(SoftwareCatalog.Find(id).Name+": "+result.Message);
@@ -568,7 +692,7 @@ namespace ServiceTool
                         checks[id]=await Task.Run(()=>SoftwareDetection.Check(id,true));UpdateRows();
                         if(result.Reboot){reboot=true;break;}
                         if(!LibraryPlan.Success(result.ExitCode)||result.State!=LibraryState.Installed)installationFailures++;
-                        else if(serviceInstaller && (id=="bandicam" || id=="telegram"))
+                        else if(serviceInstaller && (id=="bandicam" || id=="telegram" || id==Win10Tweaker.Id))
                         {
                             if(!await PublishServiceDesktopItems(checks[id],package)) installationFailures++;
                         }
@@ -579,7 +703,7 @@ namespace ServiceTool
             }
             catch(OperationCanceledException)
             {
-                if(!IsDisposed){transfer.Stage("Операция отменена",cancelled:true);Log("Отменено. Проверь программы перед повтором");}
+                if(!IsDisposed){transfer.Stage("Операция отменена.",cancelled:true);Log("Операция отменена. Проверь программы перед повтором.");}
             }
             catch(Exception ex)
             {
@@ -626,7 +750,8 @@ namespace ServiceTool
         private LibraryInstallResult InstallForCurrentUser(SoftwareInstallRequest request, SoftwarePackage package)
         {
             LibraryCancellation.Current=()=>cancelled;
-            try { return SoftwareInstaller.Install(request.Serialize(),package.File,Progress); }
+            try { return package.Id==Win10Tweaker.Id ? Win10Tweaker.Deploy(package, () => cancelled) :
+                SoftwareInstaller.Install(request.Serialize(),package.File,Progress); }
             finally { LibraryCancellation.Current=null; }
         }
 
@@ -662,7 +787,7 @@ namespace ServiceTool
 
         internal static bool CreateServiceShortcut(SoftwareCheck check,string desktop)
         {
-            if(check==null || (check.Id!="bandicam" && check.Id!="telegram") || check.State!=LibraryState.Installed)return false;
+            if(check==null || (check.Id!="bandicam" && check.Id!="telegram" && check.Id!=Win10Tweaker.Id) || check.State!=LibraryState.Installed)return false;
             var app=SoftwareCatalog.Find(check.Id);
             if(!String.Equals(Path.GetFileName(check.Executable),app.Exe,StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Проверка "+app.Name+" вернула неожиданный исполняемый файл.");
@@ -692,7 +817,7 @@ namespace ServiceTool
         private readonly BrandButton ok;private readonly Label validation;private readonly Image logo;
         internal string Password { get; private set; }
         internal static bool PasswordsMatch(string password,string repeated){return password!=null&&password.Length>=8&&password.Length<=128&&!password.Any(Char.IsControl)&&String.Equals(password,repeated,StringComparison.Ordinal);}
-        internal SoftwareRemoteDialog(ThemePalette colors,Icon icon,string appId)
+        internal SoftwareRemoteDialog(ThemePalette colors,Icon icon,string appId,bool allowProfileReset = false,Func<string> initialPassword = null)
         {
             NativeWindowTheme.Bind(this,()=>colors.Dark);
             SuspendLayout();id=appId;Text="Неконтролируемый доступ к "+SoftwareCatalog.Find(id).Name;Icon=icon==null?BrandAssets.LoadIcon():(Icon)icon.Clone();AutoScaleDimensions=new SizeF(96,96);AutoScaleMode=AutoScaleMode.None;ClientSize=new Size(660,450);Font=new Font("Segoe UI",10);BackColor=colors.Canvas;ForeColor=colors.Text;StartPosition=FormStartPosition.CenterParent;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=MinimizeBox=false;
@@ -711,7 +836,7 @@ namespace ServiceTool
             var languageRow=new BufferedLayoutPanel{Dock=DockStyle.Fill,ColumnCount=4,RowCount=1,Margin=Padding.Empty};
             languageRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));foreach(int width in new[]{10,40,28})languageRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,width));languageRow.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             var language=new KeyboardLanguageLabel{Name="keyboardLanguage",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleRight,Padding=new Padding(0,0,1,0),ForeColor=colors.Dark?colors.Warning:Color.FromArgb(190,35,35),Font=new Font("Segoe UI",10F,FontStyle.Bold),Margin=Padding.Empty};languages.Add(language);languageRow.Controls.Add(language,0,0);layout.Controls.Add(languageRow,0,5);
-            standardPassword = BarsWorkstationSettings.Read(BarsWorkstationSettings.RemotePassword);
+            standardPassword = initialPassword == null ? BarsWorkstationSettings.Read(BarsWorkstationSettings.RemotePassword) : initialPassword();
             standard.Text = "Стандартный пароль Барса";
             standard.Palette = colors;
             standard.Dock = DockStyle.Fill;
@@ -722,6 +847,19 @@ namespace ServiceTool
             var actions=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,Margin=Padding.Empty};actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,12));actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));actions.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             var cancel=new BrandButton {Text="Отмена",Palette=colors,Dock=DockStyle.Fill,DialogResult=DialogResult.Cancel,Margin=Padding.Empty};actions.Controls.Add(cancel,2,0);
             ok=new BrandButton {Text="Продолжить",Palette=colors,Primary=true,Dock=DockStyle.Fill,Margin=Padding.Empty,Enabled=false};
+            if (allowProfileReset && id == "anydesk")
+            {
+                for (int column = 0; column < 3; column++)
+                {
+                    actions.ColumnStyles[column].SizeType = SizeType.Percent;
+                    actions.ColumnStyles[column].Width = 100F / 3F;
+                }
+                ok.Margin = new Padding(0, 0, 4, 0);
+                cancel.Margin = new Padding(4, 0, 0, 0);
+                var reset = new BrandButton { Text = AnyDeskProfileReset.Caption, Palette = colors,
+                    Dock = DockStyle.Fill, Margin = new Padding(4, 0, 4, 0), DialogResult = DialogResult.Retry };
+                actions.Controls.Add(reset, 1, 0);
+            }
             Action validate = delegate
             {
                 if (standard.Checked)

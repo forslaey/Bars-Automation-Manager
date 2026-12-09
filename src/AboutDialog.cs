@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -10,24 +11,27 @@ namespace ServiceTool
     {
         private readonly Font bodyFont = new Font("Segoe UI", 10F);
         private readonly Font titleFont = new Font("Segoe UI", 20F, FontStyle.Bold);
+        private readonly Font greetingFont = new Font("Segoe UI Semibold", 11.5F);
+        private readonly Font productTitleFont = new Font("Segoe UI", 16F, FontStyle.Bold);
         private readonly Font subtitleFont = new Font("Segoe UI", 11F);
         private readonly Font detailFont = new Font("Segoe UI", 9.5F);
+        private readonly Font versionFont = new Font("Segoe UI", 14.25F, FontStyle.Bold);
         private readonly Icon ownedIcon;
         private readonly Bitmap portrait;
 
         public AboutDialog(ThemePalette palette, Icon applicationIcon, string moduleName = null, string moduleDescription = null)
         {
             SuspendLayout();
-            ThemePalette colors = palette ?? ThemePalette.Create(false);
-            if (moduleName == null && moduleDescription == null)
-                portrait = LoadPortrait();
+            ThemePalette colors = palette ?? ThemePalette.Create(true);
+            bool isProduct = moduleName == null && moduleDescription == null;
+            if (isProduct) portrait = LoadPortrait();
             NativeWindowTheme.Bind(this,()=>colors.Dark);
             if(applicationIcon==null)Icon=BrandAssets.LoadIcon();
             Text = "О программе";
             Font = bodyFont;
             BackColor = colors.Canvas;
             ForeColor = colors.Text;
-            ClientSize = portrait == null ? new Size(900, 370) : new Size(900, 506);
+            ClientSize = isProduct ? new Size(770, 531) : new Size(900, 370);
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -41,55 +45,93 @@ namespace ServiceTool
                 Icon = ownedIcon;
             }
 
-            int textRow = portrait == null ? 0 : 1;
+            int textRow = isProduct ? 2 : 0;
             TableLayoutPanel content = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = portrait == null ? 1 : 2,
-                RowCount = 6 + textRow,
-                Padding = new Padding(24, 20, 24, 18),
+                RowCount = 6,
+                Padding = isProduct ? new Padding(28, 0, 28, 17) : new Padding(24, 20, 24, 18),
                 BackColor = colors.Canvas,
                 Margin = Padding.Empty
             };
             int textColumn = 0;
+            if (isProduct)
+            {
+                content.RowStyles.Add(new RowStyle(SizeType.Absolute, 104F));
+                content.RowStyles.Add(new RowStyle(SizeType.Absolute, 16F));
+            }
             if (portrait != null)
             {
-                content.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 246F));
-                content.RowStyles.Add(new RowStyle(SizeType.Absolute, 81F));
+                content.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 240F));
                 var photo = new PictureBox
                 {
                     Image = portrait,
                     SizeMode = PictureBoxSizeMode.Zoom,
                     Dock = DockStyle.Fill,
                     Margin = new Padding(0, 0, 20, 0),
-                    AccessibleName = "Портрет Леи"
+                    AccessibleName = "Портрет Полины"
                 };
-                content.Controls.Add(photo, 0, 0);
-                content.SetRowSpan(photo, 6);
+                content.Controls.Add(photo, 0, 1);
+                content.SetRowSpan(photo, 4);
                 textColumn = 1;
             }
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             content.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
-            content.RowStyles.Add(new RowStyle(SizeType.Absolute, portrait == null ? 28F : 44F));
-            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 26F));
-            content.RowStyles.Add(new RowStyle(SizeType.Absolute, moduleName == null && moduleDescription == null ? 112F : 32F));
+            if (!isProduct)
+            {
+                content.RowStyles.Add(new RowStyle(SizeType.Absolute, 28F));
+                content.RowStyles.Add(new RowStyle(SizeType.Absolute, 26F));
+                content.RowStyles.Add(new RowStyle(SizeType.Absolute, 32F));
+                content.Controls.Add(MakeLabel(moduleName ?? "Менеджер автоматизации Барс", titleFont, colors.Text), 0, 0);
+                content.Controls.Add(MakeLabel("Автоматизированная установка, обслуживание и настройка программного обеспечения",
+                    subtitleFont, colors.Muted), 0, 1);
+            }
+            else
+            {
+                var title = MakeLabel("МЕНЕДЖЕР АВТОМАТИЗАЦИИ БАРС", productTitleFont, colors.Text);
+                content.Controls.Add(title, textColumn, textRow);
+                content.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
+                var technologies = CreateTechnologyRow(colors);
+                content.Controls.Add(technologies, 0, 0);
+                content.SetColumnSpan(technologies, content.ColumnCount);
+            }
             content.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             content.RowStyles.Add(new RowStyle(SizeType.Absolute, 104F));
 
-            content.Controls.Add(MakeLabel(moduleName ?? "Менеджер автоматизации Барс", titleFont, colors.Text), textColumn, textRow);
-            content.Controls.Add(MakeLabel("Автоматизированная установка, обслуживание и настройка программного обеспечения", subtitleFont, colors.Muted), textColumn, textRow + 1);
-            string version = typeof(AboutDialog).Assembly.GetName().Version.ToString(3);
-            var versionLink = new LinkLabel
+            Version version = typeof(AboutDialog).Assembly.GetName().Version;
+            if (isProduct)
             {
-                Text = "Версия " + version, Font = detailFont, Dock = DockStyle.Fill,
-                Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleCenter, BackColor = colors.Canvas,
-                LinkColor = colors.Good, ActiveLinkColor = colors.Text, VisitedLinkColor = colors.Good
-            };
-            versionLink.Links.Add(0, versionLink.Text.Length, ManagerUpdates.RepositoryUrl);
-            versionLink.LinkClicked += (sender, args) => System.Diagnostics.Process.Start(
-                new System.Diagnostics.ProcessStartInfo((string)args.Link.LinkData) { UseShellExecute = true });
-            content.Controls.Add(versionLink, textColumn, textRow + 2);
-            content.Controls.Add(MakeLabel(moduleDescription ?? (moduleName == null ? "Привет, меня зовут Лея, я написала программу для всех коллег из компании ДатаКрат по Указу одного из ваших. Присылайте предложения для добавления новых функций и обязательно сообщайте об ошибках, сами знаете кому. Тогда программа будет полезной." : "Проверка и установка компонентов BARS"), bodyFont, colors.Text), textColumn, textRow + 3);
+                var versionLink = new LauncherTitleButton
+                {
+                    Text = "Версия " + version.ToString(3), Font = versionFont, BackColor = colors.Canvas,
+                    RestingInk = colors.Text, SideLines = true,
+                    AccessibleDescription = "Показать изменения установленной версии",
+                    Dock = DockStyle.Fill, Margin = Padding.Empty
+                };
+                versionLink.Click += delegate { ManagerUpdates.ShowInstalledReleaseNotes(this, colors, version); };
+                content.Controls.Add(versionLink, textColumn, textRow + 1);
+            }
+            else
+            {
+                var versionLink = new LinkLabel
+                {
+                    Text = "Версия " + version.ToString(3), Font = detailFont, Dock = DockStyle.Fill,
+                    Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleCenter, BackColor = colors.Canvas,
+                    LinkColor = colors.Good, ActiveLinkColor = colors.Text, VisitedLinkColor = colors.Good
+                };
+                versionLink.LinkClicked += (sender, args) => ManagerUpdates.ShowInstalledReleaseNotes(this, colors, version);
+                content.Controls.Add(versionLink, 0, 2);
+            }
+            const string greeting = "Привет, меня зовут Полина, я написала программу для всех коллег из компании ДатаКрат по Указу одного из ваших. Присылайте предложения для добавления новых функций и обязательно сообщайте об ошибках, сами знаете кому. Тогда программа будет полезной.";
+            if (isProduct)
+            {
+                var address = Prose(greeting, greetingFont, colors.Text);
+                address.Margin = new Padding(0, 12, 0, 0);
+                content.Controls.Add(address, textColumn, textRow + 2);
+            }
+            else content.Controls.Add(MakeLabel(moduleDescription ?? (moduleName == null ? greeting :
+                "Проверка и установка компонентов BARS"), bodyFont, colors.Text), 0, 3);
             TableLayoutPanel actions = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -108,7 +150,7 @@ namespace ServiceTool
             {
                 Text = "Ясненько всё",
                 Palette = colors,
-                Primary = true,
+                Primary = !isProduct,
                 Size = new Size(156, 40),
                 Anchor = AnchorStyles.Right,
                 Margin = Padding.Empty,
@@ -125,11 +167,27 @@ namespace ServiceTool
                 Margin = Padding.Empty, BackColor = colors.Canvas, LinkArea = new LinkArea(0, websiteLabel.Length) };
             website.LinkClicked += delegate { System.Diagnostics.Process.Start(BrandAssets.WebsiteStartInfo()); };
             actions.Controls.Add(website, 0, 0);
-            if (moduleName == null && moduleDescription == null)
+            if (isProduct)
             {
+                var workstation = new LinkLabel { Text = "Настройки объекта", AccessibleName = "Настройки объекта",
+                    Font = detailFont, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
+                    LinkColor = colors.Good, ActiveLinkColor = colors.Text, VisitedLinkColor = colors.Good,
+                    BackColor = colors.Canvas, Margin = Padding.Empty };
+                workstation.LinkClicked += delegate
+                {
+                    using (var settings = new WorkstationPasswordDialog(colors)) settings.ShowDialog(this);
+                };
+                var links = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1, Margin = Padding.Empty };
+                links.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+                links.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+                links.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                actions.Controls.Remove(website);
+                links.Controls.Add(website, 0, 0);
+                links.Controls.Add(workstation, 0, 1);
+                actions.Controls.Add(links, 0, 0);
                 var check = new BrandButton { Text = "Проверить обновления", AccessibleName = "Проверить обновления",
                     Palette = colors, Font = bodyFont, Anchor = AnchorStyles.Left | AnchorStyles.Right,
-                    Height = ModuleNavigation.FooterButtonHeight, Margin = new Padding(0, 0, 10, 0) };
+                    Height = ModuleNavigation.FooterButtonHeight, Margin = new Padding(0, 0, ModuleNavigation.ActionGap, 0) };
                 check.Click += delegate { ManagerUpdates.Check(this, true); };
                 actions.ColumnCount = 3;
                 actions.ColumnStyles.Insert(1, new ColumnStyle(SizeType.Absolute, 230F));
@@ -144,50 +202,121 @@ namespace ServiceTool
             bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
             bottom.Controls.Add(joke, 0, 0);
             bottom.Controls.Add(actions, 0, 1);
-            content.Controls.Add(bottom, 0, textRow + 5);
+            content.Controls.Add(bottom, 0, content.RowCount - 1);
             content.SetColumnSpan(bottom, content.ColumnCount);
             Controls.Add(content);
             AcceptButton = close;
             CancelButton = close;
+            if (isProduct) ActiveControl = close;
             ResumeLayout(true);
+        }
+
+        private static Control CreateTechnologyRow(ThemePalette colors)
+        {
+            string theme = colors.Dark ? "dark" : "light";
+            string[] assets = { "rust-" + theme, "CSharp-Microsoft", "powershell", "bat", "openai-" + theme };
+            string[] labels = { "Rust", "C#", "PowerShell", "Batch", "OpenAI" };
+            int[] heights = { 51, 47, 52, 36, 49 };
+            var row = new Panel
+            {
+                Name = "AboutTechnologies", Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 22),
+                BackColor = colors.Canvas
+            };
+            var credits = new ToolTip();
+            row.Disposed += delegate { credits.Dispose(); };
+            for (int i = 0; i < assets.Length; i++)
+            {
+                var image = BrandAssets.LoadLogoResource("BARS.About." + assets[i] + ".png");
+                int width = image == null ? heights[i] : (int)Math.Ceiling(heights[i] * (double)image.Width / image.Height);
+                var logo = new PictureBox
+                {
+                    Image = image, SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(width, heights[i]),
+                    Margin = Padding.Empty, Anchor = AnchorStyles.Top | AnchorStyles.Left, AccessibleName = labels[i]
+                };
+                logo.Disposed += delegate { if (image != null) image.Dispose(); };
+                credits.SetToolTip(logo, i == 0 ? "Rust Foundation, CC BY 4.0" : labels[i]);
+                row.Controls.Add(logo);
+            }
+            row.Layout += delegate
+            {
+                var logos = row.Controls;
+                int totalWidth = 0;
+                foreach (Control logo in logos) totalWidth += logo.Width;
+                int available = row.ClientSize.Width - totalWidth;
+                if (available < 0) return;
+                int consumed = 0;
+                for (int i = 0; i < logos.Count; i++)
+                {
+                    var logo = logos[i];
+                    logo.Location = new Point(i == 1 ? logo.Left : consumed + (int)Math.Round(i * available / 4.0),
+                        Math.Max(0, (row.ClientSize.Height - logo.Height) / 2));
+                    consumed += logo.Width;
+                }
+                var rust = logos[0];
+                var sharp = logos[1];
+                var powershell = logos[2];
+                sharp.Left = (int)Math.Round((rust.Left + rust.Width / 2.0 + powershell.Left + powershell.Width / 2.0 - sharp.Width) / 2.0);
+            };
+            return row;
         }
 
         private static Bitmap LoadPortrait()
         {
-            using (var stream = typeof(AboutDialog).Assembly.GetManifestResourceStream("BARS.Leya.png"))
+            using (var stream = typeof(AboutDialog).Assembly.GetManifestResourceStream("BARS.PolinaPortrait.png"))
             {
                 if (stream == null) return null;
                 using (var image = Image.FromStream(stream))
                 {
-                    const int width = 624, height = 768;
-                    const double radius = 104, feather = 58;
+                    const int width = 430, radius = 74;
+                    int trimTop = (int)Math.Round(image.Height * .022);
+                    int trimBottom = (int)Math.Round(image.Height * .116);
+                    int cropHeight = image.Height - trimTop - trimBottom;
+                    int height = (int)Math.Round(width * (double)cropHeight / image.Width);
                     var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-                    float cropWidth = image.Width * 0.73F;
                     using (var graphics = Graphics.FromImage(bitmap))
+                    using (var edges = new ImageAttributes())
                     {
                         graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        edges.SetWrapMode(WrapMode.TileFlipXY);
                         graphics.DrawImage(image, new Rectangle(0, 0, width, height),
-                            new RectangleF(image.Width * 0.20F, image.Height * 0.095F, cropWidth,
-                                cropWidth * height / width), GraphicsUnit.Pixel);
+                            0, trimTop, image.Width, cropHeight, GraphicsUnit.Pixel, edges);
                     }
-                    // Fade inward from a rounded rectangle so the same alpha works in both themes.
+
                     for (int y = 0; y < height; y++)
-                    for (int x = 0; x < width; x++)
                     {
-                        double dx = Math.Min(x, width - 1 - x), dy = Math.Min(y, height - 1 - y);
-                        if (Math.Min(dx, dy) >= radius + feather) continue;
-                        double cornerX = Math.Max(0, radius - dx), cornerY = Math.Max(0, radius - dy);
-                        double distance = Math.Min(dx, dy) >= radius ? Math.Min(dx, dy) :
-                            radius - Math.Sqrt(cornerX * cornerX + cornerY * cornerY);
-                        if (distance >= feather) continue;
-                        double opacity = Math.Max(0, distance / feather);
-                        opacity = opacity * opacity * (3 - 2 * opacity);
-                        Color pixel = bitmap.GetPixel(x, y);
-                        bitmap.SetPixel(x, y, Color.FromArgb((int)Math.Round(pixel.A * opacity), pixel));
+                        int vertical = Math.Min(y, height - 1 - y);
+                        double feather = y < height / 2 ? 34 : 60;
+                        for (int x = 0; x < width; x++)
+                        {
+                            int side = Math.Min(x, width - 1 - x);
+                            double opacity = PortraitFade(side / 47.0) * PortraitFade(vertical / feather);
+                            if (side < radius && vertical < radius)
+                            {
+                                int cornerX = radius - side, cornerY = radius - vertical;
+                                double distance = radius - Math.Sqrt(cornerX * cornerX + cornerY * cornerY);
+                                double cornerFeather = (cornerX * 47 + cornerY * feather) / (cornerX + cornerY);
+                                opacity = PortraitFade(distance / cornerFeather);
+                            }
+                            if (opacity >= 1) continue;
+                            Color pixel = bitmap.GetPixel(x, y);
+                            bitmap.SetPixel(x, y, Color.FromArgb((int)Math.Round(pixel.A * opacity), pixel));
+                        }
                     }
                     return bitmap;
                 }
             }
+        }
+
+        private static double PortraitFade(double amount)
+        {
+            amount = Math.Max(0, Math.Min(1, amount));
+            return amount * amount * (3 - 2 * amount);
+        }
+
+        private static Label Prose(string text, Font font, Color ink)
+        {
+            return new JustifiedText { Text = text, Font = font, ForeColor = ink, AccessibleName = text,
+                Dock = DockStyle.Fill, Margin = Padding.Empty };
         }
 
         private static Label MakeLabel(string text, Font font, Color color)
@@ -210,8 +339,11 @@ namespace ServiceTool
             if (!disposing) return;
             bodyFont.Dispose();
             titleFont.Dispose();
+            productTitleFont.Dispose();
+            greetingFont.Dispose();
             subtitleFont.Dispose();
             detailFont.Dispose();
+            versionFont.Dispose();
             if (portrait != null) portrait.Dispose();
             if (ownedIcon != null) ownedIcon.Dispose();
         }

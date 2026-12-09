@@ -160,7 +160,7 @@ namespace ServiceTool
                     "The newest verified Bandicam build wins when both versions are available");
                 cloud.Sha256=new string('a',64);
                 Check(ServiceSoftwareSource.Packages(new[]{cloud},_=>{}).Length==0,"A different installer with the same name is not approved");
-                foreach (var app in SoftwareCatalog.ServiceApps.Where(definition => definition.Installers != null))
+                foreach (var app in SoftwareCatalog.ServiceApps.Where(definition => definition.Installers != null && definition.Id != Win10Tweaker.Id))
                 {
                     var archive = app.Installers.Single(profile => profile.PayloadName != null);
                     var executable = app.FindInstaller(archive.PayloadName);
@@ -178,15 +178,29 @@ namespace ServiceTool
                 var newTelegram = new BundleRemoteFile {Path=ServiceSoftwareSource.Branch+"/Telegram.7z",Sha256=new string('b',64)};
                 Check(ServiceSoftwareSource.Packages(new[]{newTelegram},_=>{}).Single().Version=="0.0",
                     "A new universal cloud archive is listed before its inner version is known");
+                var renamed = new BundleRemoteFile {Path=ServiceSoftwareSource.Branch+"/Telegram-v19.9.4.7z",Sha256=new string('a',64)};
+                var renamedOlder = new BundleRemoteFile {Path=ServiceSoftwareSource.Branch+"/Telegram_19.8.12.7z",Sha256=new string('c',64)};
+                var chosen = ServiceSoftwareSource.Packages(new[]{renamedOlder,renamed},_=>{}).Single();
+                Check(chosen.YandexFile == renamed && chosen.File == "Telegram-v19.9.4.7z" && chosen.Version == "0.0",
+                    "Versioned archives use their real path, and the payload remains the source of the actual installed version");
+                renamed.Sha256 = new string('z', 64);
+                Check(ServiceSoftwareSource.Packages(new[]{renamed},_=>{}).Length==0,
+                    "Dynamic archive still requires a valid published digest");
+                Check(SoftwareCatalog.FindServicePackage("Bandicam-99.20.4.7z").Id=="bandicam" &&
+                    SoftwareCatalog.FindServicePackage("Bandicam-99.20.4.exe")==null,
+                    "New versioned archives use the archive workflow; standalone legacy installers retain their profile");
                 Check(ServiceSoftwareArchive.SelectInstaller(telegram,new[]{"td-setup-win-x64-9.2.1.exe",ServiceSoftwareArchive.DesktopFile}).Groups["version"].Value=="9.2.1",
                     "The Telegram archive recognizes a different installer version and ignores the extra file");
                 Reject(()=>ServiceSoftwareArchive.SelectInstaller(telegram,new[]{"td-setup-win-x64-7.5.1.exe","td-setup-win-x64-8.0.0.exe"}),
                     "An ambiguous Telegram archive must not run an installer");
                 var installedTelegram=new SoftwareCheck {Id="telegram",State=LibraryState.Installed,Version="7.5.1"};
                 var telegramPackage=new SoftwarePackage {Id="telegram",Version="7.5.1"};
+                Check(!SoftwareMaintenance.CanInstall(installedTelegram,telegramPackage) &&
+                    !SoftwareDetection.ShouldInstall(installedTelegram,telegramPackage),
+                    "Selecting the same Telegram version never launches the installer");
+                telegramPackage.Version="7.5.2";
                 Check(SoftwareMaintenance.CanInstall(installedTelegram,telegramPackage) &&
-                    SoftwareDetection.ShouldInstall(installedTelegram,telegramPackage),
-                    "Selecting the same Telegram version still runs the installer and desktop post-install actions");
+                    SoftwareDetection.ShouldInstall(installedTelegram,telegramPackage),"Telegram accepts a newer version");
                 telegramPackage.Version="7.5.0";
                 Check(!SoftwareMaintenance.CanInstall(installedTelegram,telegramPackage) &&
                     !SoftwareDetection.ShouldInstall(installedTelegram,telegramPackage),
@@ -244,7 +258,7 @@ namespace ServiceTool
                 foreach(bool dark in new[]{false,true})foreach(float scale in new[]{1F,1.25F,1.5F,2F})using(var form=new SoftwareManagerForm(true))
                 {
                     form.SetTheme(dark,false);Show(form);if(scale!=1){form.Scale(new SizeF(scale,scale));Application.DoEvents();}
-                    var controls=Children(form).ToArray();Check(!controls.OfType<Button>().Any(b=>b.Text=="О программе"),"About exists only in launcher");Check(controls.OfType<Button>().Any(b=>b.Text=="Выбрать папку..."),"Short source picker caption");var boxes=controls.OfType<BrandCheckBox>().ToArray();Check(boxes.Length==1,"Only remote access option; no automatic defaults");var grid=controls.OfType<ServiceGrid>().Single();Check(grid.Rows.Count==5&&grid.Columns.Count==4,"Programs use a bordered five-row grid");Check(grid.CellBorderStyle==DataGridViewCellBorderStyle.Single&&grid.ColumnHeadersDefaultCellStyle.Font.Bold,"Grid matches library borders and bold headers");
+                    var controls=Children(form).ToArray();Check(!controls.OfType<Button>().Any(b=>b.Text=="О программе"),"About exists only in launcher");Check(controls.OfType<Button>().Any(b=>b.Text=="Выбрать папку"),"Short source picker caption");var boxes=controls.OfType<BrandCheckBox>().ToArray();Check(boxes.Length==1,"Only remote access option; no automatic defaults");var grid=controls.OfType<ServiceGrid>().Single();Check(grid.Rows.Count==5&&grid.Columns.Count==4,"Programs use a bordered five-row grid");Check(grid.CellBorderStyle==DataGridViewCellBorderStyle.Single&&grid.ColumnHeadersDefaultCellStyle.Font.Bold,"Grid matches library borders and bold headers");
                     foreach(var button in controls.OfType<BrandButton>()){Check(button.Parent.ClientRectangle.Contains(button.Bounds),"Buttons remain inside slots at all scales");Check(button.Height>=button.Font.Height+6,"Useful action button height: "+button.Text+" height="+button.Height+" scale="+scale);foreach(string line in button.Text.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries))Check(TextRenderer.MeasureText(line,button.Font).Width<button.Width-6,"Button text fits");}
                     foreach(var checkbox in boxes)Check(checkbox.Width>250*scale,"Large checkbox click area");using(var image=new Bitmap(form.Width,form.Height))form.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));
                     controls.OfType<Button>().Single(b=>b.Text=="В меню").PerformClick();Check(form.MenuRequested&&!form.Visible,"New module returns to menu");

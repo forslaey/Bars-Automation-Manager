@@ -197,6 +197,10 @@ impl StartupTrace {
 }
 
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preview-framework-ui")) {
+        setup::preview(env::args_os().nth(2).as_deref() != Some(std::ffi::OsStr::new("light")));
+        return;
+    }
     let mut trace = StartupTrace::new();
     trace.mark("native.entry");
     let (version, status) = release();

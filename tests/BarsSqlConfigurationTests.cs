@@ -1,6 +1,7 @@
 using System;
 using System.Data.SqlClient;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -244,7 +245,11 @@ namespace ServiceTool
             string folder = Path.Combine(root, "Services");
             Directory.CreateDirectory(folder);
             string[] archives = { "Bars.Sample.Agent.zip", "Bars.Sample.Service.zip" };
-            foreach (string archive in archives) File.WriteAllText(Path.Combine(folder, archive), "fixture");
+            foreach (string archive in archives)
+                using (var stream = File.Create(Path.Combine(folder, archive)))
+                using (var zip = new ZipArchive(stream, ZipArchiveMode.Create))
+                using (var payload = new StreamWriter(zip.CreateEntry("fixture.txt").Open()))
+                    payload.Write("fixture");
             const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
             var module = typeof(BarsPackagesForm);
             foreach (bool dark in new[] { false, true })
@@ -257,16 +262,25 @@ namespace ServiceTool
                 var button = (BrandButton)module.GetField("sql", flags).GetValue(form);
                 var source = (BrandComboBox)module.GetField("sourcePicker", flags).GetValue(form);
                 var toggle = module.GetMethod("Toggle", flags);
-                WaitFor(() => grid.Rows.Count > 0 && button.Enabled, "Services SQL button is available once the catalog is loaded");
-                Check(button.Text == "Подключение к базе данных" && button.Palette.Dark == dark &&
-                    source.PointToScreen(System.Drawing.Point.Empty).Y == button.PointToScreen(System.Drawing.Point.Empty).Y &&
-                    source.Height == button.Height, "Services SQL button follows the source field and active theme");
-                toggle.Invoke(form, new object[] { 0, 1 });
+                WaitFor(() => grid.Rows.Count > 0, "Services catalog is loaded");
+                Check(!button.Enabled && button.Text == "Подключение к базе данных" && button.Palette.Dark == dark &&
+                    Math.Abs(source.PointToScreen(System.Drawing.Point.Empty).Y + source.Height / 2 -
+                        button.PointToScreen(System.Drawing.Point.Empty).Y - button.Height / 2) <= 1 &&
+                    button.Height >= source.Height, "A group cannot open SQL and the standard button is centered on the source field");
+                if (!grid.Rows.Cast<DataGridViewRow>().Any(row => Equals(row.Cells[1].Value, archives[0])))
+                    toggle.Invoke(form, new object[] { 0, 1 });
                 foreach (string archive in archives)
                 {
                     var row = grid.Rows.Cast<DataGridViewRow>().Single(item => Equals(item.Cells[1].Value, archive));
                     toggle.Invoke(form, new object[] { row.Index, 1 });
                 }
+                Check(!button.Enabled, "Checked packages do not replace an explicit selected service");
+                var selected = grid.Rows.Cast<DataGridViewRow>().Single(row => Equals(row.Cells[1].Value, archives[0]));
+                grid.CurrentCell = selected.Cells[1];
+                Check(button.Enabled, "Selecting a concrete service enables SQL");
+                grid.ClearSelection();
+                Check(!button.Enabled, "Clearing selection disables SQL");
+                selected.Selected = true;
                 string unexpected = null;
                 using (var watchdog = new System.Windows.Forms.Timer { Interval = 100 })
                 {
@@ -288,9 +302,9 @@ namespace ServiceTool
                 var layout = Workspace(dialog);
                 var packages = layout.GetControlFromPosition(0, 5).Controls.OfType<ServiceGrid>().Single();
                 Check(packages.Columns[0].HeaderText == "Служба или агент" &&
-                    packages.Rows.Cast<DataGridViewRow>().Select(row => (string)row.Cells[0].Value).SequenceEqual(archives) &&
+                    packages.Rows.Cast<DataGridViewRow>().Select(row => (string)row.Cells[0].Value).SequenceEqual(new[] { archives[0] }) &&
                     packages.Rows.Cast<DataGridViewRow>().All(row => Equals(row.Cells[1].Value, "Нет профиля SQL")),
-                    "Services dialog lists all selected archives without assigning config locations");
+                    "Services dialog uses the focused archive without assigning a config location");
                 Check(!FooterButton(dialog, "Сохранить").Enabled && FooterButton(dialog, "Проверить вход").Enabled &&
                     dialog.BackColor == ThemePalette.Create(dark).Canvas, "Services dialog keeps shared connection testing active while saving is unavailable");
                 FooterButton(dialog, "Закрыть").PerformClick();
@@ -315,6 +329,43 @@ namespace ServiceTool
                 Check(connected, "Services can test the same SQL connection with no writable profiles");
             }
             Check(Directory.GetFiles(folder).Length == archives.Length, "Preview never creates SQL configurations for service packages");
+        }
+
+        private static void CheckConnectionStatusColors(BarsSqlConfiguration configuration)
+        {
+            foreach (bool dark in new[] { false, true })
+            foreach (bool services in new[] { false, true })
+            {
+                var colors = ThemePalette.Create(dark);
+                var target = services ? BarsSqlConfiguration.Target.ConnectionTest("Служба") :
+                    new BarsSqlConfiguration.Target("Программа", configuration.Path, () => configuration);
+                var connection = new TaskCompletionSource<string[]>();
+                using (var dialog = new BarsSqlDialog(colors, null, new[] { target }, services ? null : configuration,
+                    (settings, list, token) => connection.Task, services))
+                {
+                    dialog.Show();
+                    var layout = Workspace(dialog);
+                    layout.GetControlFromPosition(1, 0).Controls.OfType<SqlChoiceField>().Single().Text = "fixture-server";
+                    layout.GetControlFromPosition(1, 4).Controls.OfType<SqlChoiceField>().Single().Text = "fixture-db";
+                    layout.GetControlFromPosition(1, 1).Controls.OfType<BrandTextBox>().Single().Text = "fixture";
+                    var check = FooterButton(dialog, "Проверить вход");
+                    var status = layout.GetControlFromPosition(0, 6).Controls.OfType<JournalTextBox>().Single();
+                    check.PerformClick();
+                    Check(status.ForeColor.ToArgb() == colors.Text.ToArgb() && status.Text.Contains("Проверяем подключение"),
+                        "A pending connection has neutral ink.");
+                    connection.SetResult(Empty);
+                    WaitFor(() => check.Enabled, "The connection check finishes.");
+                    Check(status.ForeColor.ToArgb() == colors.Good.ToArgb() && status.Text.Contains("подтверждено"),
+                        "Successful confirmation is green in both SQL dialogs and themes.");
+                    connection = new TaskCompletionSource<string[]>();
+                    check.PerformClick();
+                    Check(status.ForeColor.ToArgb() == colors.Text.ToArgb(), "A retry clears the previous result color.");
+                    connection.SetException(new InvalidOperationException("Проверка отклонена."));
+                    WaitFor(() => check.Enabled, "The failed connection check finishes.");
+                    Check(status.ForeColor.ToArgb() == colors.Danger.ToArgb() && status.Text.Contains("Проверка отклонена"),
+                        "Failed confirmation is red in both SQL dialogs and themes.");
+                }
+            }
         }
 
         private static void CheckQueueLayout(string root)
@@ -343,6 +394,7 @@ namespace ServiceTool
                     "Queue displays theme borders without the system header highlight");
                 var serverButton = layout.GetControlFromPosition(1, 0).Controls.OfType<BrandButton>().Single();
                 var basesButton = layout.GetControlFromPosition(1, 4).Controls.OfType<BrandButton>().Single();
+                Check(serverButton.Palette.Accent == ThemePalette.Create(dark).Accent && basesButton.Palette.Accent == serverButton.Palette.Accent, "Editor actions use the common palette");
                 Check(serverButton.Height == basesButton.Height && serverButton.Height >= serverButton.Font.Height &&
                     basesButton.Parent.ClientRectangle.Contains(basesButton.Bounds) &&
                     TextRenderer.MeasureText(serverButton.Text, serverButton.Font).Width + 16 <= serverButton.Width &&
@@ -352,6 +404,7 @@ namespace ServiceTool
                 foreach (string caption in new[] { "Проверить вход", "Сохранить", "Закрыть" })
                 {
                     var button = FooterButton(dialog, caption);
+                    Check(((BrandButton)button).Palette.Accent == ThemePalette.Create(dark).Accent, "Editor footer uses the app palette: " + caption);
                     var bounds = dialog.RectangleToClient(button.RectangleToScreen(button.ClientRectangle));
                     Check(button.Visible && dialog.ClientRectangle.Contains(bounds), "Footer button is pinned inside the visible dialog");
                 }
@@ -395,9 +448,6 @@ namespace ServiceTool
             Check(offers == 1, "The post-install flow opens one dialog for all completed packages");
 
             const string testPassword = "fixture-standard";
-            string previous = Environment.GetEnvironmentVariable(BarsWorkstationSettings.RemotePassword);
-            Environment.SetEnvironmentVariable(BarsWorkstationSettings.RemotePassword, testPassword);
-            try
             {
                 using (var owner = new Form())
                 {
@@ -407,7 +457,7 @@ namespace ServiceTool
                     {
                         checks++;
                         return Task.FromResult(Empty);
-                    }))
+                    }, initialPassword: () => testPassword))
                     {
                         var layout = Workspace(dialog);
                         var standard = (BrandCheckBox)layout.GetControlFromPosition(0, 3);
@@ -455,7 +505,6 @@ namespace ServiceTool
                     }
                 }
             }
-            finally { Environment.SetEnvironmentVariable(BarsWorkstationSettings.RemotePassword, previous); }
 
             Check(Directory.GetFiles(lease, "*.bak").Length == 1 && Directory.GetFiles(cashier, "*.bak").Length == 1,
                 "Retry updates only the pending config and backs up each previous file once");
@@ -656,6 +705,7 @@ namespace ServiceTool
                 CheckServicesSql(root);
                 CheckPrefilledAddress(local, find);
                 var discoveryFixture = find("Bars.NewProgram", null).Single();
+                CheckConnectionStatusColors(discoveryFixture);
                 CheckDiscoveryDialog(discoveryFixture, false);
                 CheckDiscoveryDialog(discoveryFixture, true);
                 Console.WriteLine("PASS: SQL storage, one batch dialog, hidden credentials, scrollable lists, 100–200% layout, address positioning and targeted retry.");

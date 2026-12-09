@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -6,9 +6,23 @@ using System.Windows.Forms;
 
 namespace ServiceTool
 {
+    internal interface IScrollBarViewport
+    {
+        bool IsDisposed { get; }
+        event EventHandler Disposed;
+        event EventHandler ViewportChanged;
+        int Position { get; }
+        int Maximum { get; }
+        int LineStep { get; }
+        int PageStep { get; }
+        void ScrollTo(int position);
+        void ScrollBy(int delta);
+        void ScrollWheel(int delta);
+    }
+
     // Keep the native edit control for its reliable selection and copy behavior.
     // Only its scrolling chrome is replaced; scrolling never changes selection.
-    internal sealed class JournalTextBox : TextBox
+    internal sealed class JournalTextBox : TextBox, IScrollBarViewport
     {
         private const int EM_GETRECT = 0x00B2;
         private const int EM_GETLINECOUNT = 0x00BA;
@@ -32,6 +46,14 @@ namespace ServiceTool
         private static extern IntPtr SendMessage(IntPtr handle, int message, IntPtr wParam, ref NativeRectangle rectangle);
 
         public event EventHandler ViewportChanged;
+
+        int IScrollBarViewport.Position { get { return FirstVisibleLine; } }
+        int IScrollBarViewport.Maximum { get { return MaximumFirstLine; } }
+        int IScrollBarViewport.LineStep { get { return 1; } }
+        int IScrollBarViewport.PageStep { get { return Math.Max(1, VisibleLineCount - 1); } }
+        void IScrollBarViewport.ScrollTo(int position) { ScrollToLine(position); }
+        void IScrollBarViewport.ScrollBy(int delta) { ScrollByLines(delta); }
+        void IScrollBarViewport.ScrollWheel(int delta) { ScrollWheel(delta); }
 
         public JournalTextBox()
         {
@@ -202,11 +224,12 @@ namespace ServiceTool
 
     internal sealed class JournalScrollBar : Control
     {
-        private JournalTextBox textBox;
+        private IScrollBarViewport viewport;
         private ThemePalette palette;
         private bool hovered, dragging, updating, updatePending;
         private int dragOffset;
         internal bool AlwaysVisible {get;set;}
+        internal bool TrackOnCanvas { get; set; }
 
         public JournalScrollBar()
         {
@@ -243,29 +266,29 @@ namespace ServiceTool
             get
             {
                 Rectangle track = TrackBounds;
-                if (textBox == null || textBox.IsDisposed || (!AlwaysVisible && textBox.MaximumFirstLine <= 0) || track.Height <= 0 || track.Width <= 0)
+                if (viewport == null || viewport.IsDisposed || (!AlwaysVisible && viewport.Maximum <= 0) || track.Height <= 0 || track.Width <= 0)
                     return Rectangle.Empty;
                 int height = Math.Min(track.Height, Math.Max(1,(int)Math.Round(28F * DpiScale)));
                 int travel = track.Height - height;
-                int top = track.Top + (int)Math.Round(travel * Math.Min(1D, (double)textBox.FirstVisibleLine / Math.Max(1,textBox.MaximumFirstLine)));
+                int top = track.Top + (int)Math.Round(travel * Math.Min(1D, (double)viewport.Position / Math.Max(1,viewport.Maximum)));
                 int width = Math.Min(track.Width, Math.Max(2, (int)Math.Round(6F * DpiScale)));
                 return new Rectangle(track.Left + (track.Width - width) / 2, top, width, height);
             }
         }
 
-        public void Bind(JournalTextBox target)
+        public void Bind(IScrollBarViewport target)
         {
-            if (textBox == target) { UpdateViewport(); return; }
-            if (textBox != null)
+            if (viewport == target) { UpdateViewport(); return; }
+            if (viewport != null)
             {
-                textBox.ViewportChanged -= BoundViewportChanged;
-                textBox.Disposed -= BoundDisposed;
+                viewport.ViewportChanged -= BoundViewportChanged;
+                viewport.Disposed -= BoundDisposed;
             }
-            textBox = target;
-            if (textBox != null)
+            viewport = target;
+            if (viewport != null)
             {
-                textBox.ViewportChanged += BoundViewportChanged;
-                textBox.Disposed += BoundDisposed;
+                viewport.ViewportChanged += BoundViewportChanged;
+                viewport.Disposed += BoundDisposed;
             }
             UpdateViewport();
         }
@@ -283,7 +306,7 @@ namespace ServiceTool
                 do
                 {
                     updatePending = false;
-                    bool needed = textBox != null && !textBox.IsDisposed && textBox.MaximumFirstLine > 0;
+                    bool needed = viewport != null && !viewport.IsDisposed && viewport.Maximum > 0;
                     if (Visible != (AlwaysVisible || needed)) Visible = AlwaysVisible || needed;
                     if (!needed && dragging) { dragging = false; Capture = false; }
                     Invalidate();
@@ -296,18 +319,19 @@ namespace ServiceTool
         protected override void OnPaint(PaintEventArgs e)
         {
             ThemePalette p = CurrentPalette;
-            e.Graphics.Clear(p.Surface);
+            Color background = TrackOnCanvas ? p.Canvas : p.Surface;
+            e.Graphics.Clear(background);
             Rectangle thumb = ThumbBounds;
             if (thumb.IsEmpty) return;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            Color fill = dragging ? p.Accent : Blend(p.Surface, p.Muted, hovered || Focused ? 0.72F : 0.48F);
+            Color fill = dragging ? p.Accent : Blend(background, p.Muted, hovered || Focused ? 0.72F : 0.48F);
             using (GraphicsPath path = BrandButton.RoundRect(thumb, thumb.Width / 2F))
             using (Brush brush = new SolidBrush(fill)) e.Graphics.FillPath(brush, path);
             if (Focused && ShowFocusCues)
             {
                 Rectangle focus = Rectangle.Inflate(thumb, 2, 1);
                 focus.Intersect(ClientRectangle);
-                ControlPaint.DrawFocusRectangle(e.Graphics, focus, p.Text, p.Surface);
+                ThemePalette.DrawFocusOutline(e.Graphics, focus, p.Dark);
             }
         }
 
@@ -319,7 +343,7 @@ namespace ServiceTool
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left || textBox == null || !Enabled || textBox.MaximumFirstLine <= 0) return;
+            if (e.Button != MouseButtons.Left || viewport == null || !Enabled || viewport.Maximum <= 0) return;
             Focus();
             Rectangle thumb = ThumbBounds;
             if (thumb.IsEmpty) return;
@@ -331,18 +355,18 @@ namespace ServiceTool
                 Capture = true;
                 Invalidate();
             }
-            else textBox.ScrollByLines((e.Y < thumb.Top ? -1 : 1) * Math.Max(1, textBox.VisibleLineCount - 1));
+            else viewport.ScrollBy((e.Y < thumb.Top ? -1 : 1) * viewport.PageStep);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            if (!dragging || textBox == null) return;
+            if (!dragging || viewport == null) return;
             Rectangle track = TrackBounds, thumb = ThumbBounds;
             int travel = track.Height - thumb.Height;
             if (travel <= 0) return;
             int offset = Math.Max(0, Math.Min(travel, e.Y - dragOffset - track.Top));
-            textBox.ScrollToLine((int)Math.Round((double)offset * textBox.MaximumFirstLine / travel));
+            viewport.ScrollTo((int)Math.Round((double)offset * viewport.Maximum / travel));
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -359,7 +383,7 @@ namespace ServiceTool
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
-            if (textBox != null && !textBox.IsDisposed) textBox.ScrollWheel(e.Delta);
+            if (viewport != null && !viewport.IsDisposed) viewport.ScrollWheel(e.Delta);
             HandledMouseEventArgs handled = e as HandledMouseEventArgs;
             if (handled != null) handled.Handled = true;
             base.OnMouseWheel(e);
@@ -374,17 +398,17 @@ namespace ServiceTool
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
-            if (textBox != null && !textBox.IsDisposed)
+            if (viewport != null && !viewport.IsDisposed)
             {
-                int page = Math.Max(1, textBox.VisibleLineCount - 1);
+                int page = viewport.PageStep;
                 switch (e.KeyCode)
                 {
-                    case Keys.Up: textBox.ScrollByLines(-1); break;
-                    case Keys.Down: textBox.ScrollByLines(1); break;
-                    case Keys.PageUp: textBox.ScrollByLines(-page); break;
-                    case Keys.PageDown: textBox.ScrollByLines(page); break;
-                    case Keys.Home: textBox.ScrollToLine(0); break;
-                    case Keys.End: textBox.ScrollToLine(textBox.MaximumFirstLine); break;
+                    case Keys.Up: viewport.ScrollBy(-viewport.LineStep); break;
+                    case Keys.Down: viewport.ScrollBy(viewport.LineStep); break;
+                    case Keys.PageUp: viewport.ScrollBy(-page); break;
+                    case Keys.PageDown: viewport.ScrollBy(page); break;
+                    case Keys.Home: viewport.ScrollTo(0); break;
+                    case Keys.End: viewport.ScrollTo(viewport.Maximum); break;
                     default: base.OnKeyDown(e); return;
                 }
                 e.Handled = true;
@@ -395,11 +419,11 @@ namespace ServiceTool
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && textBox != null)
+            if (disposing && viewport != null)
             {
-                textBox.ViewportChanged -= BoundViewportChanged;
-                textBox.Disposed -= BoundDisposed;
-                textBox = null;
+                viewport.ViewportChanged -= BoundViewportChanged;
+                viewport.Disposed -= BoundDisposed;
+                viewport = null;
             }
             base.Dispose(disposing);
         }

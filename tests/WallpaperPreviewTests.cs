@@ -56,7 +56,7 @@ namespace ServiceTool
                     {
                         var row = picker.Controls.OfType<TableLayoutPanel>().Single();
                         Check(row.GetControlFromPosition(0,0).Text == "КОМПЬЮТЕР" &&
-                            row.GetControlFromPosition(1,0).Text == "КСО", "Device buttons have new names and reversed positions.");
+                            row.GetControlFromPosition(2,0).Text == "КСО", "Device buttons have new names and reversed positions.");
                     }
                     Exercise(colors, files, root, false);
                     Exercise(colors, files, root, true);
@@ -89,7 +89,7 @@ namespace ServiceTool
                 form.FormClosed += delegate { closed = true; };
                 var buttons = form.Controls.OfType<TableLayoutPanel>().Single();
                 var more = (BrandButton)buttons.GetControlFromPosition(0,0);
-                var save = (BrandButton)buttons.GetControlFromPosition(1,0);
+                var save = (BrandButton)buttons.GetControlFromPosition(2,0);
                 Exception failure = null;
                 using (var watchdog = new System.Windows.Forms.Timer { Interval = 20000 })
                 {
@@ -106,7 +106,8 @@ namespace ServiceTool
                             try
                             {
                                 Check(more.Text == "ЕЩЁ" && save.Text == "КРУТО" && area.Contains(form.Bounds) &&
-                                    more.Width == save.Width && more.Height == save.Height, "Preview buttons and window align.");
+                                    Math.Abs(more.Width - save.Width) <= 1 && more.Height == save.Height &&
+                                    save.Left - more.Right == (int)buttons.ColumnStyles[1].Width, "Preview buttons and window align.");
                                 WaitFor(() => displayed.Count == 1 && more.Enabled, "first readable image");
                                 more.PerformClick();
                                 WaitFor(() => displayed.Count == 2 && more.Enabled, "next image");

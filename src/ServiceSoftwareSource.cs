@@ -25,18 +25,24 @@ namespace ServiceTool
                 string name = Path.GetFileName(file.Path);
                 var app = SoftwareCatalog.FindServicePackage(name);
                 var profile = app==null ? null : app.FindInstaller(name);
-                bool universal = app != null && String.Equals(name, app.ArchiveName, StringComparison.OrdinalIgnoreCase);
+                bool universal = app != null && app.IsVersionedArchive(name);
                 if (universal)
                 {
-                    if (String.IsNullOrEmpty(file.Sha256) || file.Sha256.Length != 64)
+                    if (String.IsNullOrEmpty(file.Sha256) || file.Sha256.Length != 64 || !file.Sha256.All(Uri.IsHexDigit))
                     {
                         log(name + ": на Яндекс Диске отсутствует SHA-256 архива.");
                         continue;
                     }
                     var known = (app.Installers ?? new SoftwareInstallerProfile[0]).FirstOrDefault(candidate =>
                         candidate.PayloadName != null && String.Equals(candidate.Sha256, file.Sha256, StringComparison.OrdinalIgnoreCase));
+                    if (app.Id == Win10Tweaker.Id && known == null)
+                    {
+                        log(name + ": контрольная сумма отличается от принятой версии.");
+                        continue;
+                    }
                     result.Add(new SoftwarePackage { Id=app.Id, Version=known==null ? "0.0" : known.Version,
-                        Architecture="x64", File=app.ArchiveName, Sha256=file.Sha256, Source=Label, YandexFile=file });
+                        Architecture=app.Id==Win10Tweaker.Id ? "x86" : "x64", File=name,
+                        Sha256=file.Sha256, Source=Label, YandexFile=file });
                     continue;
                 }
                 if (profile == null || !String.Equals(profile.Sha256, file.Sha256, StringComparison.OrdinalIgnoreCase))
@@ -49,8 +55,13 @@ namespace ServiceTool
                     File = name, Sha256 = profile.Sha256, Source = Label, YandexFile = file });
             }
             return result.GroupBy(package=>package.Id).Select(group =>
-                group.FirstOrDefault(package => String.Equals(package.File, SoftwareCatalog.Find(group.Key).ArchiveName,
-                    StringComparison.OrdinalIgnoreCase)) ?? SoftwareSources.Best(group,group.Key)).ToArray();
+            {
+                var app = SoftwareCatalog.Find(group.Key);
+                return group.FirstOrDefault(package => String.Equals(package.File, app.ArchiveName, StringComparison.OrdinalIgnoreCase)) ??
+                    group.Where(package => app.IsVersionedArchive(package.File))
+                        .OrderByDescending(package => app.ArchiveVersion(package.File)).FirstOrDefault() ??
+                    SoftwareSources.Best(group,group.Key);
+            }).ToArray();
         }
 
         internal static SoftwarePackage Download(SoftwarePackage remote, string folder, Action<string> log,

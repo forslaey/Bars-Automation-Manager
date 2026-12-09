@@ -22,6 +22,17 @@ namespace ServiceTool
             Check(LibraryVersions.Compare("11.0.0-rc.10.1", "11.0.0-rc.2.99") > 0, "Prerelease identifiers use numeric ordering");
             Check(LibraryVersions.Compare("11.0.0", "11.0.0-rc.1.123") > 0, "Stable follows prerelease");
             Check(LibraryVersions.Compare("8.0.31+commitA", "8.0.31+commitB") == 0, "Informational commit is not runtime version");
+            var future = new LibraryPackage { Id="future", Kind=LibraryKind.DotNet, Version="15.2.0-preview.2",
+                Architecture="x64", RuntimeFamily="Microsoft.NETCore.App", Preview=true };
+            const string newer = "15.2.0-rc.3.12345.6";
+            string release = "{\"runtime\":{\"version\":\"" + newer + "\",\"files\":[{\"rid\":\"win-x64\"," +
+                "\"name\":\"dotnet-runtime-win-x64.exe\",\"url\":\"https://builds.dotnet.microsoft.com/example.exe\"," +
+                "\"hash\":\"" + new string('a', 128) + "\"}]}}";
+            var updates = DotNetUpdates.Parse("{\"channel-version\":\"15.2\",\"releases\":[" + release + "]}", new[] { future });
+            Check(updates.Single().Version == newer && updates.Single().Newer, "Future preview channels read verified RC metadata");
+            Check(DotNetUpdates.MissingVersion(future) == "15.2.0-preview.0", "A missing preview keeps the correct channel");
+            future.Version = "16.3.8"; future.Preview = false;
+            Check(DotNetUpdates.MissingVersion(future) == "16.3.0", "A missing stable runtime keeps its minor channel");
             var runtime = new LibraryPackage { Name = "Runtime", Kind = LibraryKind.DotNet, Version = "8.0.31", Architecture = "x64", RuntimeFamily = "Microsoft.NETCore.App" };
             foreach (string version in new[] { "8.0.30", "8.0.31", "8.0.32" })
             {

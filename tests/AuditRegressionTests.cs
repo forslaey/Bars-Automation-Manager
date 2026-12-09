@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Reflection;
@@ -40,10 +41,16 @@ namespace ServiceTool
                 using (var form = new DotNetUpdatesForm(() => null))
                 {
                     var grid = Get<ServiceGrid>(form, "grid");
+                    var names = grid.Rows.Cast<DataGridViewRow>().ToDictionary(row => (DotNetUpdate)row.Tag,
+                        row => (string)row.Cells[1].Value);
                     grid.Sort(grid.Columns[1], ListSortDirection.Descending);
                     var selected = (DotNetUpdate)grid.Rows[0].Tag;
-                    Check((string)grid.Rows[0].Cells[1].Value == selected.Local.Name, "Runtime row identity after sorting.");
+                    Check((string)grid.Rows[0].Cells[1].Value == names[selected], "Runtime row identity after sorting.");
+                    PressSpace(grid);
+                    Check(!(bool)grid.Rows[0].Cells[0].Value, "Unverified runtime must not be selectable.");
                     selected.Version = "999.0.0";
+                    typeof(DotNetUpdatesForm).GetMethod("ApplyVersionResults", Fields)
+                        .Invoke(form, new object[] { new List<DotNetUpdate> { selected } });
                     PressSpace(grid);
                     Check((bool)grid.Rows[0].Cells[0].Value, "Runtime selection must follow sorted row.");
                 }

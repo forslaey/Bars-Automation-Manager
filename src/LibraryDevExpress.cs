@@ -12,8 +12,8 @@ namespace ServiceTool
     internal static partial class LibraryDevExpress
     {
         internal const string FileName = "12.devexpress.7z";
-        internal const string Removing = "Удаляем регистрацию библиотек...";
-        private const string Installing = "Устанавливаем библиотеки...";
+        internal const string Removing = "Удаляем регистрацию библиотек…";
+        private const string Installing = "Устанавливаем библиотеки…";
         private const string RegistryPath = @"SOFTWARE\BARS\Manager\DevExpress";
         private const string UninstallPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
         private const string InstallRoot = @"C:\Program Files (x86)\DataKrat";
@@ -139,7 +139,7 @@ namespace ServiceTool
         private static bool UsesLegacyGac(Profile profile, AssemblyName name)
         {
             // The 13.2.7 Silverlight Interactivity assembly is installed in the CLR 2.0 cache.
-            return profile.LegacyRuntime || (profile.Version == "13.2.7" && name.Name == "System.Windows.Interactivity" &&
+            return profile.LegacyRuntime || (profile.InventoryVersion == "13.2.7" && name.Name == "System.Windows.Interactivity" &&
                 name.Version.Equals(new Version(4, 0, 5, 0)));
         }
 
@@ -271,7 +271,8 @@ namespace ServiceTool
                 var assembly = AssemblyName.GetAssemblyName(file);
                 if (!ExpectedIdentity(profile, assembly, file) || (IdentityComparer.Equals(assembly.Name, core) &&
                     (assembly.Version.Major != version.Major || assembly.Version.Minor != version.Minor ||
-                     (version.Build >= 0 && assembly.Version.Build != version.Build))))
+                     (version.Build >= 0 && assembly.Version.Build != version.Build) ||
+                     (version.Revision >= 0 && assembly.Version.Revision != version.Revision))))
                     throw new InvalidDataException("В " + profile.Display + " найдена библиотека другой версии или с другим именем: " + relative + ".");
                 string identity = Identity(assembly);
                 string first;
@@ -279,7 +280,7 @@ namespace ServiceTool
                 else
                 {
                     // The original 13.2.7 installer registers its Silverlight translations last.
-                    if (profile.Version == "13.2.7" && IdentityComparer.Equals(relative, @"Silverlight\ru\" + assembly.Name + ".dll") &&
+                    if (profile.InventoryVersion == "13.2.7" && IdentityComparer.Equals(relative, @"Silverlight\ru\" + assembly.Name + ".dll") &&
                         IdentityComparer.Equals(first, Path.Combine(folder, @"Framework\ru", assembly.Name + ".dll")))
                     {
                         files[identity] = file;
@@ -337,7 +338,7 @@ namespace ServiceTool
                         if (legacy != null && !legacy.MissingUninstaller)
                             throw new IOException("Сначала выполни переустановку " + profile.Display + " из менеджера библиотек.");
                     }
-                    var peerOwnership = new HashSet<string>(Peers(profile).Select(peer => Read(key, peer.Version))
+                    var peerOwnership = new HashSet<string>(Peers(profile, key).Select(peer => Read(key, peer.Version))
                         .Where(other => other != null).SelectMany(other => other.Owned), IdentityComparer);
                     var previous = Read(key, package.Version);
                     var receipt = new Receipt { Required = files.Keys.ToArray(), Owned = new HashSet<string>(IdentityComparer) };
@@ -445,8 +446,29 @@ namespace ServiceTool
         private static IEnumerable<string> InstalledFolders(Profile profile)
         { return new[] { profile.Folder, profile.Display }.Distinct(IdentityComparer).Select(name => Path.Combine(InstallRoot, name)); }
 
-        private static IEnumerable<Profile> Peers(Profile profile)
-        { return Profiles.Where(peer => !Object.ReferenceEquals(profile, peer) && peer.LegacyRuntime == profile.LegacyRuntime); }
+        internal static IEnumerable<LibraryPackage> AdditionalManagedPackages()
+        {
+            try
+            {
+                using (var machine = Machine())
+                using (var key = machine.OpenSubKey(RegistryPath))
+                    return AdditionalProfiles(key).Select(profile => profile.Package(profile.Archive)).ToArray();
+            }
+            catch (UnauthorizedAccessException) { return Enumerable.Empty<LibraryPackage>(); }
+            catch (System.Security.SecurityException) { return Enumerable.Empty<LibraryPackage>(); }
+        }
+
+        private static IEnumerable<Profile> AdditionalProfiles(RegistryKey key)
+        {
+            return key == null ? Enumerable.Empty<Profile>() :
+                key.GetValueNames().Where(IsAdditionalVersion).Select(ForVersion);
+        }
+
+        private static IEnumerable<Profile> Peers(Profile profile, RegistryKey key)
+        {
+            return Profiles.Concat(AdditionalProfiles(key))
+                .Where(peer => profile.Version != peer.Version && peer.LegacyRuntime == profile.LegacyRuntime);
+        }
 
         private static void DeleteTree(string folder)
         {
@@ -504,7 +526,7 @@ namespace ServiceTool
                 if (legacy != null && !legacy.MissingUninstaller)
                     throw new IOException("Старый деинсталлятор снова доступен. Требуется повторная проверка.");
                 var keep = new HashSet<string>(IdentityComparer);
-                var peers = Peers(profile).ToDictionary(peer => peer, peer => Read(key, peer.Version));
+                var peers = Peers(profile, key).ToDictionary(peer => peer, peer => Read(key, peer.Version));
                 var names = new HashSet<string>(receipt.Owned.Select(id => new AssemblyName(id).Name), IdentityComparer);
                 foreach (var peer in peers)
                 {

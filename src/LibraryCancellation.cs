@@ -15,11 +15,15 @@ namespace ServiceTool
         { Check(); if (requested != null && requested()) throw new OperationCanceledException("Подготовка файлов отменена; установщик не запускался"); }
         internal static string Hash(Stream input, Func<bool> requested = null)
         {
+            return Hash(input, requested, new byte[65536]);
+        }
+        internal static string Hash(Stream input, Func<bool> requested, byte[] buffer)
+        {
             using (var sha = SHA256.Create())
             {
-                byte[] buffer = new byte[65536]; int count;
+                int count;
                 while (true) { Check(requested); count = input.Read(buffer, 0, buffer.Length); if (count == 0) break; sha.TransformBlock(buffer, 0, count, buffer, 0); }
-                Check(requested); sha.TransformFinalBlock(new byte[0], 0, 0); return BitConverter.ToString(sha.Hash).Replace("-", "");
+                Check(requested); sha.TransformFinalBlock(buffer, 0, 0); return BitConverter.ToString(sha.Hash).Replace("-", "");
             }
         }
         internal static void Copy(Stream input, Stream output)

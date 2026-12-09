@@ -36,8 +36,14 @@ namespace ServiceTool
       Directory.CreateDirectory(source);
       string package = services ? "Bars.Agent.zip" : "Bars.Administrator_v2.12.2.168.exe";
       string packagePath = Path.Combine(source, package);
-      if (services) File.WriteAllText(packagePath, "fixture");
-      else using (var stream = File.Create(packagePath)) stream.SetLength(BarsReleaseCatalog.MinimumProgramBytes);
+      if (services)
+      {
+        using (var stream = File.Create(packagePath))
+        using (var archive = new ZipArchive(stream, ZipArchiveMode.Create))
+          archive.CreateEntry("fixture.txt");
+      }
+      else
+        File.Copy(Assembly.GetExecutingAssembly().Location, packagePath);
       if (!services)
       {
         string android = Directory.CreateDirectory(Path.Combine(root,"_Android")).FullName;
@@ -227,12 +233,14 @@ namespace ServiceTool
         progress.Report(new TransferProgress { Stage = "[1/2] Выполняется тихая установка…", File = "Administrator.exe" });
         var first = progress.Snapshot;
         Check(first.StartedAt >= 0 && DownloadProgressView.StatusText(first, 8) ==
-            "[1/2] Выполняется тихая установка… · Прошло 00:00:08 · Administrator.exe", "Live installation status includes package, index and elapsed time");
+            "[1/2] Выполняется тихая установка… Прошло 00:00:08. Файл: Administrator.exe", "Live installation status includes package, index and elapsed time");
         progress.CompleteStep();
         progress.Report(new TransferProgress { Stage = "[2/2] Выполняется распаковка…", File = "Agent.zip", Bytes = 25, Total = 100 });
         var second = progress.Snapshot;
         Check(second.StartedAt == first.StartedAt && Math.Abs(second.Overall - .625) < .001 &&
-            DownloadProgressView.StatusText(second, 12).Contains("00:00:12 · Agent.zip"), "The elapsed clock and item count survive another step and byte reports");
+            DownloadProgressView.StatusText(second, 12).Contains("00:00:12. Файл: Agent.zip"), "The elapsed clock and item count survive another step and byte reports");
+        Check(DownloadProgressView.StatusText(second, 12, inlineDetails: true).Contains("Выполнено задач: 1 из 2. Прошло"),
+            "Inline task count reads as a separate phrase");
         progress.Stage("Готово", complete: true);
         Check(progress.Snapshot.Complete && progress.Snapshot.StartedAt < 0, "Finish stops the elapsed indicator");
     }

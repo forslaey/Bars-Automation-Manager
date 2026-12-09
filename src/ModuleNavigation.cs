@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Linq;
 using System.Threading.Tasks;
@@ -17,7 +17,7 @@ namespace ServiceTool
     }
     internal static class ModuleNavigation
     {
-        internal const int FooterButtonWidth = 164, FooterButtonHeight = 40;
+        internal const int FooterButtonWidth = 164, FooterButtonHeight = 40, ActionGap = 10;
         internal static bool ReturnToHub()
         {
             var context = ManagerApplicationContext.ActiveContext;
@@ -32,7 +32,7 @@ namespace ServiceTool
             try { ScopedDialogs.Show(owner, form); return form; }
             finally { if(context==null)form.Dispose(); }
         }
-        internal static Task<DialogResult> ShowOwnedAsync(Form owner, Form dialog, bool lockOwner = true)
+        internal static Task<DialogResult> ShowOwnedAsync(Form owner, Form dialog, bool lockOwner = true, bool centerOnDisplay = false)
         {
             if (owner.IsDisposed || ExitConfirmed) return Task.FromResult(DialogResult.Cancel);
             var completion = new TaskCompletionSource<DialogResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -50,7 +50,8 @@ namespace ServiceTool
             };
             dialog.Disposed += delegate { completion.TrySetResult(DialogResult.Cancel); };
             if (lockOwner) owner.Enabled = false;
-            CenterOwned(owner, dialog);
+            if (centerOnDisplay) dialog.Load += delegate { WindowPlacement.Center(dialog, Screen.FromControl(owner).WorkingArea); };
+            else CenterOwned(owner, dialog);
             try { dialog.Show(owner); }
             catch { if (lockOwner && !owner.IsDisposed) owner.Enabled = wasEnabled; throw; }
             return completion.Task;
@@ -82,15 +83,36 @@ namespace ServiceTool
             }
         }
 
-        internal static void EqualButtons(TableLayoutPanel row,Control scroll)
+        internal static void EqualButtons(TableLayoutPanel row, Control scroll)
         {
-            bool arranging=false;
-            row.Layout+=delegate{if(arranging||row.Width<1)return;arranging=true;try{
-                int n=row.ColumnCount,gap=System.Math.Max(1,(int)System.Math.Round(10F*row.Font.Height/16F)),inset=scroll.Visible?scroll.Width:0;
-                int available=System.Math.Max(n,row.ClientSize.Width-inset),width=System.Math.Max(1,(available-gap*(n-1))/n),extra=available-width*n-gap*(n-1);
-                row.Padding=new Padding(0,0,inset,0);
-                for(int i=0;i<n;i++){int spacing=i==n-1?0:gap+extra/(n-1)+(i<extra%(n-1)?1:0);var control=row.GetControlFromPosition(i,0);if(control!=null)control.Margin=new Padding(0,0,spacing,0);float wanted=width+spacing;if(row.ColumnStyles[i].SizeType!=SizeType.Absolute||System.Math.Abs(row.ColumnStyles[i].Width-wanted)>.1){row.ColumnStyles[i].SizeType=SizeType.Absolute;row.ColumnStyles[i].Width=wanted;}}
-}finally{arranging=false;}};
+            bool arranging = false;
+            row.Layout += delegate
+            {
+                if (arranging || row.Width < 1) return;
+                arranging = true;
+                try
+                {
+                    int columns = row.ColumnCount;
+                    int gap = ScaleGap(row);
+                    int inset = scroll.Visible ? scroll.Width : 0;
+                    int widthForButtons = Math.Max(columns, row.ClientSize.Width - inset - gap * (columns - 1));
+                    int buttonWidth = widthForButtons / columns;
+                    int remainder = widthForButtons % columns;
+                    row.Padding = new Padding(0, 0, inset, 0);
+                    for (int i = 0; i < columns; i++)
+                    {
+                        int spacing = i < columns - 1 ? gap : 0;
+                        var control = row.GetControlFromPosition(i, 0);
+                        if (control != null) control.Margin = new Padding(0, 0, spacing, 0);
+                        int columnWidth = buttonWidth + spacing + (i < remainder ? 1 : 0);
+                        var column = row.ColumnStyles[i];
+                        if (column.SizeType == SizeType.Absolute && column.Width == columnWidth) continue;
+                        column.SizeType = SizeType.Absolute;
+                        column.Width = columnWidth;
+                    }
+                }
+                finally { arranging = false; }
+            };
         }
         internal static bool ExitConfirmed
         { get { var context = ManagerApplicationContext.ActiveContext; return context != null && context.ExitConfirmed; } }
@@ -98,23 +120,37 @@ namespace ServiceTool
         internal static void AddCloseButton(TableLayoutPanel footer, Button back, Button close, int row)
         {
             int column = footer.ColumnCount++;
-            footer.ColumnStyles[column - 1].Width += 10;
-            back.Margin = new Padding(0, 0, 10, 0);
+            footer.ColumnStyles[column - 1].Width += ActionGap;
+            back.Margin = new Padding(0, 0, ActionGap, 0);
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
             Configure(close);
             close.Click += delegate { close.FindForm().Close(); };
             footer.Controls.Add(close, column, row);
             StandardFooter(footer, footer.Controls.OfType<Button>().OrderBy(button => footer.GetColumn(button)).ToArray());
         }
+        internal static int ScaleGap(Control control)
+        {
+            if (!control.IsHandleCreated) return ActionGap;
+            using (var graphics = control.CreateGraphics())
+                return ScaleGap(graphics.DpiX / 96F);
+        }
+
+        internal static int ScaleGap(float scale)
+        {
+            return Math.Max(1, (int)Math.Round(ActionGap * scale));
+        }
+
         internal static void StandardFooter(TableLayoutPanel row, params Button[] buttons)
-        { StandardFooterWithGap(row,10,buttons); }
+        { LayoutFooter(row, false, buttons); }
         internal static void RightAlignedFooter(TableLayoutPanel row, params Button[] buttons)
-        { LayoutFooter(row,10,true,buttons); }
+        { LayoutFooter(row, true, buttons); }
         internal static void RightAlignedFooterWithWideFirst(TableLayoutPanel row, int extraWidth, params Button[] buttons)
-        { LayoutFooter(row,10,true,buttons,extraWidth); }
-        internal static void StandardFooterWithGap(TableLayoutPanel row,int gap, params Button[] buttons)
-        { LayoutFooter(row,gap,false,buttons); }
-        private static void LayoutFooter(TableLayoutPanel row,int gap,bool rightAligned,Button[] buttons,int firstExtra=0)
+        { LayoutFooter(row, true, buttons, extraWidth); }
+
+        internal static void FooterWithHeight(TableLayoutPanel row, bool rightAligned, int height, params Button[] buttons)
+        { LayoutFooter(row, rightAligned, buttons, height: height); }
+
+        private static void LayoutFooter(TableLayoutPanel row, bool rightAligned, Button[] buttons, int firstExtra = 0, int height = FooterButtonHeight)
         {
             var labels = row.Controls.Cast<Control>().Where(control => !(control is Button)).ToArray();
             row.SuspendLayout();
@@ -124,7 +160,14 @@ namespace ServiceTool
             row.ColumnCount = row.RowCount = 1;
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var footer = new FooterPanel(labels, buttons, gap, rightAligned, firstExtra) { Padding = row.Padding, Dock = DockStyle.Fill, Margin = Padding.Empty };
+            // Keep the order within each group, including “В меню” before “Закрыть”.
+            var ordered = buttons.OrderBy(button =>
+            {
+                var branded = button as BrandButton;
+                return branded != null ? branded.IsExitAction
+                    : button.DialogResult == DialogResult.Cancel || button.DialogResult == DialogResult.No;
+            }).ToArray();
+            var footer = new FooterPanel(labels, ordered, rightAligned, firstExtra, height) { Padding = row.Padding, Dock = DockStyle.Fill, Margin = Padding.Empty };
             row.Padding = Padding.Empty;
             row.Controls.Add(footer, 0, 0);
             row.ResumeLayout(true);
@@ -137,27 +180,29 @@ namespace ServiceTool
             private bool arranging;
             private readonly bool rightAligned;
 
-            private float gapBase;
-            private readonly int firstExtra;
-            internal FooterPanel(Control[] labels, Button[] buttons,int gap,bool rightAligned,int firstExtra)
+            private float layoutScale = 1F;
+            private readonly int firstExtra, logicalHeight;
+            internal FooterPanel(Control[] labels, Button[] buttons, bool rightAligned, int firstExtra, int height)
             {
-                gapBase=gap;
                 this.rightAligned=rightAligned;
                 this.firstExtra=firstExtra;
+                logicalHeight=height;
                 this.labels = labels;
                 this.buttons = buttons;
-                foreach (var control in labels.Cast<Control>().Concat(buttons))
+                int tabIndex = 0;
+                foreach (var control in labels.Concat(buttons))
                 {
                     control.Dock = DockStyle.None;
                     control.Anchor = AnchorStyles.Top | AnchorStyles.Left;
                     control.Margin = Padding.Empty;
+                    control.TabIndex = tabIndex++;
                     Controls.Add(control);
                 }
             }
 
             protected override void ScaleControl(SizeF factor,BoundsSpecified specified)
             {
-                gapBase *= factor.Width;
+                layoutScale *= factor.Width;
                 base.ScaleControl(factor,specified);
             }
             protected override void OnLayout(LayoutEventArgs e)
@@ -172,13 +217,13 @@ namespace ServiceTool
                     if (area.Width <= 0 || area.Height <= 0) return;
                     float scale = 1F;
                     if (IsHandleCreated) using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96F;
-                    int gap = Math.Max(1, (int)Math.Round(gapBase));
+                    int gap = ScaleGap(layoutScale);
                     bool fill = !rightAligned && labels.Length == 0;
                     int available = Math.Max(0, area.Width - gap * (buttons.Length - 1));
                     int extraFirst = Math.Min((int)Math.Round(firstExtra * scale), available / (buttons.Length + 1));
                     int equalWidth = Math.Max(1, (available - extraFirst) / buttons.Length);
                     int width = fill ? equalWidth : Math.Min((int)Math.Round(FooterButtonWidth * scale), equalWidth);
-                    int height = Math.Min(area.Height, (int)Math.Round(FooterButtonHeight * scale));
+                    int height = Math.Min(area.Height, (int)Math.Round(logicalHeight * scale));
                     int x = fill ? area.Left : area.Right - width * buttons.Length - gap * (buttons.Length - 1) - extraFirst;
                     int y = area.Top + (area.Height - height) / 2;
                     var labelBounds = new Rectangle(area.Left, area.Top, Math.Max(0, x - area.Left - gap), area.Height);
@@ -188,10 +233,10 @@ namespace ServiceTool
                     int buttonIndex = 0;
                     foreach (var button in buttons)
                     {
-                        int buttonWidth = width + (buttonIndex == 0 ? extraFirst : 0);
+                        int buttonWidth = width + (buttonIndex == 0 ? extraFirst : 0) + (buttonIndex < extra ? 1 : 0);
                         var bounds = new Rectangle(x, y, buttonWidth, height);
                         if (button.Bounds != bounds) button.Bounds = bounds;
-                        x += buttonWidth + gap + (buttonIndex < extra ? 1 : 0);
+                        x += buttonWidth + gap;
                         buttonIndex++;
                     }
                 }

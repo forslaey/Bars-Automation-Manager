@@ -10,7 +10,7 @@ namespace ServiceTool
     internal sealed class BrandPathDialog : ManagerModuleForm, IMessageFilter
     {
         private const string ReadingFolderStatus = "Читаем папку…";
-        private readonly BrandTextBox path=new BrandTextBox{Dock=DockStyle.Fill};
+        private readonly BrandTextBox path=new BrandTextBox{Dock=DockStyle.Fill,KeepCaretOnFocus=true};
         private readonly BrandTextBox name=new BrandTextBox{Dock=DockStyle.Fill};
         private readonly ServiceGrid grid=new ServiceGrid();
         private readonly Label status;
@@ -127,7 +127,7 @@ namespace ServiceTool
             var cancel=Button("Отмена",false);cancel.DialogResult=DialogResult.Cancel;CancelButton=cancel;
             var accept=Button(save?"Сохранить":folders?"Выбрать папку":"Открыть",true);accept.Click+=delegate{AcceptPath();};AcceptButton=accept;
             var make=Button("Новая папка",false);make.Click+=delegate{CreateFolder();};
-            ModuleNavigation.StandardFooter(footer,create?new[]{make,cancel,accept}:new[]{cancel,accept});
+            ModuleNavigation.StandardFooter(footer,create ? new[] { make, accept, cancel } : new[] { accept, cancel });
             acceptPath=accept;makeFolder=make;
             if(!create)make.Dispose();
             body.Controls.Add(footer,0,4);Root.Controls.Add(body,0,1);
@@ -147,8 +147,8 @@ namespace ServiceTool
             if(grid==null)return;
             grid.EnableHeadersVisualStyles=false;
             grid.BackgroundColor=grid.DefaultCellStyle.BackColor=Colors.Surface;
-            grid.DefaultCellStyle.ForeColor=Colors.Text;grid.DefaultCellStyle.SelectionBackColor=Colors.Selection;
-            grid.DefaultCellStyle.SelectionForeColor=Colors.SelectionText;grid.GridColor=Colors.Border;
+            grid.DefaultCellStyle.ForeColor=Colors.Text;grid.DefaultCellStyle.SelectionBackColor=Colors.RowSelection;
+            grid.DefaultCellStyle.SelectionForeColor=Colors.Text;grid.GridColor=Colors.Border;
             grid.ColumnHeadersDefaultCellStyle.BackColor=Colors.SurfaceAlt;grid.ColumnHeadersDefaultCellStyle.ForeColor=Colors.Text;
             grid.ColumnHeadersDefaultCellStyle.SelectionBackColor=Colors.SurfaceAlt;grid.ColumnHeadersDefaultCellStyle.SelectionForeColor=Colors.Text;
             if(grid.Parent!=null)foreach(var scroll in grid.Parent.Controls.OfType<LibraryGridScrollBar>()){scroll.Palette=Colors;scroll.BackColor=Colors.Surface;}
@@ -421,7 +421,7 @@ namespace ServiceTool
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
             var name = new BrandTextBox { Dock = DockStyle.Fill, Palette = colors, BackColor = colors.SurfaceAlt,
                 ForeColor = colors.Text, AccessibleName = "Имя новой папки", MaxLength = 255, Margin = Padding.Empty };
-            var caption = new InputCaptionLabel { Text = "Имя новой папки", Dock = DockStyle.Fill,
+            var caption = new InputCaptionLabel { Text = "Имя новой папки:", Dock = DockStyle.Fill,
                 Margin = Padding.Empty, TextAlign = ContentAlignment.TopLeft };
             var status = new FlushLabel { Text = DestinationText(parent), ForeColor = colors.Muted,
                 Dock = DockStyle.Fill, Margin = Padding.Empty, SingleLine = true, AutoEllipsis = true,
@@ -447,7 +447,7 @@ namespace ServiceTool
                     name.Focus();
                 }
             };
-            ModuleNavigation.StandardFooter(footer, cancel, create);
+            ModuleNavigation.StandardFooter(footer, create, cancel);
             layout.Controls.Add(footer, 0, 3);
             Controls.Add(layout);
             AcceptButton = create;
