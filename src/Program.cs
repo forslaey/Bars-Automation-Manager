@@ -127,7 +127,9 @@ namespace ServiceTool
                                     }
                                 }
                             }
-                            Func<ManagerHub> createHub = () => new ManagerHub(() => Interlocked.Exchange(ref scan, null));
+                            var adminGuide = new AdminSetupGuide();
+                            var startupSettings = scan;
+                            Func<ManagerHub> createHub = () => new ManagerHub(() => Interlocked.Exchange(ref scan, null), adminGuide, startupSettings);
                             context = new ManagerApplicationContext(() =>
                             {
                                 Form window = args.Length == 1 && (args[0] == "--services" || File.Exists(args[0]))
@@ -202,6 +204,7 @@ namespace ServiceTool
     {
         public Color BorderColor = Color.FromArgb(178, 196, 184);
         internal float BorderWidth = 1F;
+        internal Action<PaintEventArgs> Adornment { get; set; }
         private bool accented;
         public Card()
         {
@@ -244,6 +247,7 @@ namespace ServiceTool
                 e.Graphics.FillPath(brush, path);
                 e.Graphics.DrawPath(pen, path);
             }
+            if (Adornment != null) Adornment(e);
         }
     }
 

@@ -200,6 +200,7 @@ $firewallBackup=ReadValue $firewallBackupPath $firewallBackupName
             }
             else if(group=="admin")
             {
+                if (query) s.AppendLine("if($barsMetadata.os.LastBootUpTime){'Boot='+$barsMetadata.os.LastBootUpTime.ToUniversalTime().Ticks}");
                 foreach(var p in AdminPolicies)
                 {
                     string expected=Value(defaults?p.Default:p.Bars);string value=(defaults?p.Default:p.Bars).HasValue?expected:"$null";

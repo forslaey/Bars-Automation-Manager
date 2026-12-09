@@ -102,7 +102,8 @@ namespace ServiceTool
                 return await Task.Run(() => session.ExecuteSystem("wallpaper-apply", currentSid, path, ignored => { }));
         }
         // Runs several privileged actions inside one elevation prompt.
-        protected async Task<List<LibraryInstallResult>> ExecuteAll(IList<string[]> steps, Action<LibraryInstallResult> completed = null)
+        protected async Task<List<LibraryInstallResult>> ExecuteAll(IList<string[]> steps,
+            Action<LibraryInstallResult> completed = null, Action<int, LibraryInstallResult> observed = null)
         {
             var results = new List<LibraryInstallResult>();if(OperationView!=null)OperationView.SetWork(steps.Count);
             var resource = CancelSettingsOnClose ? WindowsOperationQueue.Resource.Settings : WindowsOperationQueue.Resource.WindowsFeatures;
@@ -117,6 +118,7 @@ namespace ServiceTool
                     {
                         if (CancelRequested) throw new OperationCanceledException();
                         var result = await Task.Run(() => session.ExecuteSystem(step[0], step[1], step[2], CaptureProgress()));
+                        if (observed != null) observed(results.Count, result);
                         if (CancelRequested) throw new OperationCanceledException();
                         results.Add(result);if(OperationView!=null&&LibraryPlan.Success(result.ExitCode))OperationView.CompleteStep();
                         if (completed != null) completed(result);

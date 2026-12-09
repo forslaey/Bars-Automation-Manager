@@ -864,7 +864,10 @@ namespace ServiceTool
                     new Rectangle(inset, offset, width, Height), Enabled ? LeadingAccentColor.Value : p.DisabledText,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
+            if (Adornment != null) Adornment(e);
         }
+
+        internal Action<PaintEventArgs> Adornment { get; set; }
 
         internal bool IsExitAction
         {

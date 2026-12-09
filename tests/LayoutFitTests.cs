@@ -285,13 +285,15 @@ namespace ServiceTool
                         {
                             var buttons = Children(form).OfType<BrandButton>().ToDictionary(button => button.Text);
                             var systemHeight = buttons["В меню"].Height;
-                            Check(new[] { "Применить настройки", "Откатить настройки", "Проверить настройки", "Применить всё",
+                            Check(new[] { "Применить", "Откатить", "Проверить", "Применить всё",
                                 "Подключение по Wi-Fi", "Резервное копирование БД", "Откатить всё", "Применить обои", "Часовой пояс", "Отменить действие" }.All(text =>
                                     Math.Abs(buttons[text].Height - systemHeight) <= 1), "Settings actions match the standard footer height");
-                            Check(buttons["Откатить настройки"].Right < buttons["Откатить всё"].Left &&
-                                buttons["Откатить всё"].Right < buttons["Проверить настройки"].Left &&
-                                buttons["Применить всё"].Parent == buttons["Проверить настройки"].Parent &&
-                                buttons["Проверить настройки"].Right < buttons["Отменить действие"].Left &&
+                            Check(buttons["Применить"].Right < buttons["Откатить"].Left &&
+                                buttons["Откатить"].Right < buttons["Применить всё"].Left &&
+                                buttons["Применить всё"].Right < buttons["Откатить всё"].Left &&
+                                buttons["Откатить всё"].Right < buttons["Проверить"].Left &&
+                                buttons["Применить всё"].Parent == buttons["Проверить"].Parent &&
+                                buttons["Проверить"].Right < buttons["Отменить действие"].Left &&
                                 buttons["Отменить действие"].Right == buttons["Отменить действие"].Parent.ClientSize.Width &&
                                 buttons["Подключение по Wi-Fi"].Parent == buttons["Резервное копирование БД"].Parent &&
                                 buttons["Подключение по Wi-Fi"].Right < buttons["Резервное копирование БД"].Left,

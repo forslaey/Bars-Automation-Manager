@@ -83,6 +83,8 @@ namespace ServiceTool
             if (shuttingDown || exitRequested) return true;
             Form existing;
             if (!modules.TryGetValue(type, out existing) || existing.IsDisposed) return false;
+            var settings = existing as InitialSystemSettingsForm;
+            if (settings != null && CurrentWindow == hub) settings.PrepareLauncherEntry();
             ActivateWindow(existing);
             return true;
         }
@@ -130,6 +132,7 @@ namespace ServiceTool
 
         private void ActivateWindow(Form window)
         {
+            if (window == hub && CurrentWindow != hub) LeaveInitialSettings();
             while (!window.Enabled)
             {
                 var child = window.OwnedForms.LastOrDefault(form => form.Visible && !form.IsDisposed);
@@ -146,6 +149,7 @@ namespace ServiceTool
         private void WindowActivated(object sender, EventArgs e)
         {
             var window = (Form)sender;
+            if (window == hub && CurrentWindow != hub) LeaveInitialSettings();
             CurrentWindow = window;
             if (hub != null && window != hub) hub.ClearCardAccent();
             bool dark = ThemePreference.LoadDark();
@@ -153,6 +157,14 @@ namespace ServiceTool
             if (services != null && (services.BackColor.GetBrightness() < .5F) != dark) services.SetTheme(dark, false);
             var module = window as ManagerModuleForm;
             if (module != null && (module.BackColor.GetBrightness() < .5F) != dark) module.SetTheme(dark, false);
+        }
+
+        private void LeaveInitialSettings()
+        {
+            Form window;
+            if (!modules.TryGetValue(typeof(InitialSystemSettingsForm), out window) || window.IsDisposed) return;
+            ((InitialSystemSettingsForm)window).LeaveForLauncher();
+            if (CurrentWindow == window && hub != null) hub.RefreshAdminGuideOnReturn();
         }
 
         private bool IsOwnedByModule(Form form)

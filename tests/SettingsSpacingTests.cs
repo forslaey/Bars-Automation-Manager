@@ -32,20 +32,21 @@ namespace ServiceTool
                     for (int i = 0; i < 15; i++) Application.DoEvents();
 
                     var grid = Walk(form).OfType<ServiceGrid>().Single();
-                    var refresh = Walk(form).OfType<BrandButton>().Single(button => button.Text == "Проверить настройки");
-                    var actions = (TableLayoutPanel)refresh.Parent;
+                    var refresh = Walk(form).OfType<BrandButton>().Single(button => button.Text == "Проверить");
+                    Control actions = refresh.Parent;
                     var progress = Walk(form).OfType<DownloadProgressView>().Single();
-                    var firstRow = actions.Controls.OfType<BrandButton>().Where(button => actions.GetRow(button) == 0).OrderBy(button => button.Left);
-                    if (!firstRow.Select(button => button.Text).SequenceEqual(new[] { "Применить настройки", "Откатить настройки", "Проверить настройки" }))
+                    var firstRow = actions.Controls.OfType<BrandButton>().OrderBy(button => button.Left);
+                    if (!firstRow.Select(button => button.Text).SequenceEqual(new[] { "Применить", "Откатить", "Применить всё", "Откатить всё", "Проверить", "Отменить действие" }))
                         throw new Exception("Unexpected action buttons");
                     if (grid.Columns[2].DefaultCellStyle.WrapMode != DataGridViewTriState.True)
                         throw new Exception("Status wrap disabled");
 
                     // The grid itself is shortened to show whole rows. Compare the gaps around the action panel.
-                    int before = actions.PointToScreen(Point.Empty).Y -
+                    Control panel = actions.Parent.Parent;
+                    int before = panel.PointToScreen(Point.Empty).Y -
                         grid.Parent.PointToScreen(new Point(0, grid.Parent.Height)).Y;
                     int after = progress.PointToScreen(Point.Empty).Y -
-                        actions.PointToScreen(new Point(0, actions.Height)).Y;
+                        panel.PointToScreen(new Point(0, panel.Height)).Y;
                     if (before <= 0 || Math.Abs(before - after) > 1)
                         throw new Exception("Unequal action panel gaps: " + before + ", " + after);
 

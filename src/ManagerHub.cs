@@ -162,12 +162,15 @@ namespace ServiceTool
         private readonly System.Windows.Forms.Timer cardPress = new System.Windows.Forms.Timer { Interval = 160 };
         private Card pointerCard, accentedCard;
         private readonly Func<Task<StartupSettingsSnapshot>> takeStartupSettings;
+        private readonly AdminSetupGuide adminGuide;
 
         public ManagerHub() : this(null) { }
 
-        internal ManagerHub(Func<Task<StartupSettingsSnapshot>> takeStartupSettings) : base("Менеджер автоматизации Барс", new Size(1120, 770))
+        internal ManagerHub(Func<Task<StartupSettingsSnapshot>> takeStartupSettings, AdminSetupGuide adminGuide = null,
+            Task<StartupSettingsSnapshot> startupSettings = null) : base("Менеджер автоматизации Барс", new Size(1120, 770))
         {
             this.takeStartupSettings = takeStartupSettings;
+            this.adminGuide = adminGuide;
             cardPress.Tick += delegate { cardPress.Stop(); SetCardAccent(pointerCard); };
             FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false; MinimumSize = new Size(870, 740); ClientSize = new Size(1120, 770);
             Root.Padding = new Padding(20, 8, 20, 10); Root.RowStyles[0].Height = 84;
@@ -245,7 +248,10 @@ namespace ServiceTool
             modules.Controls.Add(ModuleCard("Менеджер библиотек", "Установка и проверка библиотек.\r\nОбновления .NET и Windows.", "Менеджер библиотек", delegate { OpenBundleModule(BundleSection.Libraries, () => new LibraryManagerForm(false)); }), 1, 0);
             modules.Controls.Add(ModuleCard("Прикладные программы", "Установка и удаление программ.\r\nНастройка удалённого доступа.", "Прикладные программы", delegate { OpenBundleModule(BundleSection.Software, () => new SoftwareManagerForm(false)); }), 0, 2);
             modules.Controls.Add(ModuleCard("Утилиты и прошивки", "Скачивание, распаковка, удаление фирменных утилит и прошивок.", "Утилиты и прошивки", delegate { OpenBundleModule(BundleSection.Tools, () => new ToolsDeploymentForm(false)); }), 1, 2);
-            modules.Controls.Add(ModuleCard("Первичные системные настройки", "Политики и защита Windows.\r\nПрава папок и режим КСО.", "Открыть настройки", delegate { OpenModule(CreateInitialSettings); }), 0, 0);
+            var settingsCard = ModuleCard("Первичные системные настройки", "Политики и защита Windows.\r\nПрава папок и режим КСО.",
+                "Открыть настройки", delegate { OpenModule(CreateInitialSettings); });
+            modules.Controls.Add(settingsCard, 0, 0);
+            if (adminGuide != null) BindAdminGuide(settingsCard, titleHost, startupSettings);
             modules.Controls.Add(ModuleCard("Логи программ", "Удобный сбор логов для модулей Барс.", "ЛОГИ ПРОГРАММ", delegate { OpenModule(() => new ApplicationLogsForm()); }), 2, 2);
             modules.Controls.Add(ModuleCard("SQL Server и SQL Server Management Studio", "Комплекты SQL Server и SSMS.", "SQL Server и SSMS", delegate { OpenBundleModule(BundleSection.Sql, () => new SqlModuleForm()); }), 0, 1);
             modules.Controls.Add(ModuleCard("Программы и приложения", "Тихая установка программ Барс.\r\nРаспаковка и копирование Android-приложений.", "Программы и приложения", delegate { OpenBundleModule(BundleSection.BarsPrograms, () => new BarsProgramsForm()); }), 1, 1);
@@ -473,7 +479,49 @@ namespace ServiceTool
 
         private InitialSystemSettingsForm CreateInitialSettings()
         {
-            return new InitialSystemSettingsForm(startupSettings: takeStartupSettings == null ? null : takeStartupSettings());
+            return new InitialSystemSettingsForm(startupSettings: takeStartupSettings == null ? null : takeStartupSettings(),
+                adminGuide: adminGuide);
+        }
+
+        private void BindAdminGuide(Card card, Control titleHost, Task<StartupSettingsSnapshot> startup)
+        {
+            Func<bool> visible = () => adminGuide.HasCue && Visible && ContainsFocus && Enabled &&
+                WindowState != FormWindowState.Minimized;
+            var animation = new AdminGuideAnimation(this, visible, () =>
+            {
+                card.Invalidate();
+                titleHost.Invalidate(new Rectangle(0, 0, titleHost.Width / 3, titleHost.Height));
+            });
+            card.Adornment = e =>
+            {
+                if (adminGuide.HasCue)
+                    AdminGuideDrawing.Outline(e.Graphics, card.ClientRectangle, Colors.Dark, animation.Seconds);
+            };
+            titleHost.Paint += (sender, e) =>
+            {
+                if (!adminGuide.HasCue || !card.IsHandleCreated) return;
+                var tip = titleHost.PointToClient(card.PointToScreen(new Point(card.Width / 2, 0)));
+                AdminGuideDrawing.Arrow(e.Graphics, tip.X, titleHost.Height - 2, titleHost.Height - 7, Colors.Dark, animation.Seconds);
+            };
+            Action changed = delegate
+            {
+                animation.Refresh();
+                AdminSuccessSplash.ShowReward(this, adminGuide);
+            };
+            adminGuide.Changed += changed;
+            Disposed += delegate { adminGuide.Changed -= changed; };
+            bool opened = false;
+            Shown += async delegate { opened = true; await adminGuide.Refresh(startup); };
+            Activated += async delegate
+            {
+                changed();
+                if (opened) await adminGuide.Refresh();
+            };
+        }
+
+        internal async void RefreshAdminGuideOnReturn()
+        {
+            if (adminGuide != null) await adminGuide.Refresh(force: true);
         }
 
         private CancellationTokenSource bundleSearch;

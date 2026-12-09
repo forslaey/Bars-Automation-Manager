@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory)][string]$AssemblyPath)
+param([Parameter(Mandatory)][string]$AssemblyPath)
 $ErrorActionPreference = 'Stop'
 
 function Assert-Reset([bool] $condition, [string] $description) {
@@ -81,6 +81,7 @@ try {
     $clear = @(
         (Join-Path $current 'theme.txt'), (Join-Path $current 'bundle-root.txt'), (Join-Path $current 'services.xml.lock'),
         (Join-Path $current 'service-executable-directory.txt'),
+        (Join-Path $current 'admin-setup-restart.txt'), (Join-Path $current ('admin-setup-restart.txt.' + $id + '.tmp')),
         (Join-Path $current 'workstation-password.bin'), (Join-Path $current ('workstation-password.bin.' + $id + '.tmp')),
         (Join-Path $current 'library-catalog.xml'), (Join-Path $current 'software-password-fixture.bin'),
         (Join-Path $current ('services.xml.' + $id + '.tmp')), (Join-Path $current ('.profile-reset-' + $id + '.tmp')),

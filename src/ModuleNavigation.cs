@@ -32,7 +32,8 @@ namespace ServiceTool
             try { ScopedDialogs.Show(owner, form); return form; }
             finally { if(context==null)form.Dispose(); }
         }
-        internal static Task<DialogResult> ShowOwnedAsync(Form owner, Form dialog, bool lockOwner = true, bool centerOnDisplay = false)
+        internal static Task<DialogResult> ShowOwnedAsync(Form owner, Form dialog, bool lockOwner = true,
+            bool centerOnDisplay = false, bool reactivateOwner = true)
         {
             if (owner.IsDisposed || ExitConfirmed) return Task.FromResult(DialogResult.Cancel);
             var completion = new TaskCompletionSource<DialogResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -44,7 +45,7 @@ namespace ServiceTool
                 if (!owner.IsDisposed)
                 {
                     if (lockOwner) owner.Enabled = wasEnabled;
-                    if (!ExitConfirmed && owner.Visible && wasEnabled) owner.Activate();
+                    if (reactivateOwner && !ExitConfirmed && owner.Visible && wasEnabled) owner.Activate();
                 }
                 completion.TrySetResult(dialog.DialogResult);
             };

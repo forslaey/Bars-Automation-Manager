@@ -819,7 +819,7 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                             grid.CurrentCell=grid.Rows[row].Cells[0];
                             Application.DoEvents();
                             Check(apply.Enabled==(groups[row]!="kiosk"||Field<bool>(form,"kioskAvailable")),"Selected setting respects availability");
-                            Check(apply.Text == "Применить настройки" && standard.Text == "Откатить настройки",
+                            Check(apply.Text == "Применить" && standard.Text == "Откатить",
                                 "Every settings row uses the same primary and rollback captions.");
                             Check(standard.Enabled == (groups[row] == "admin" ||
                                 groups[row] == "passwords" || groups[row] == "desktop"),
@@ -843,7 +843,7 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                     Check(standard.Enabled && Convert.ToString(byGroup["power"].Cells[2].Value) == "Максимальная производительность (Барс)",
                         "Power row shows active plan and enables rollback after a backup is saved");
                     grid.CurrentCell = byGroup["smartscreen"].Cells[0];
-                    Check(!standard.Enabled && apply.Text == "Применить настройки" &&
+                    Check(!standard.Enabled && apply.Text == "Применить" &&
                         Convert.ToString(byGroup["smartscreen"].Cells[0].Value) == "SmartScreen при открытии программ",
                         "Combined row has the requested name and starts without rollback");
                     Call(form, "ShowState", "smartscreen.Mode=Отключён политикой\r\nattachments.LowRisk=1\r\nattachments.Backup=1");
@@ -853,7 +853,7 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                     Check(standard.Enabled, "Machine-only backup enables combined rollback.");
                     grid.CurrentCell = byGroup["certificates"].Cells[0];
                     Call(form, "ShowState", "certificates.Present=4\r\ncertificates.Removable=4");
-                    Check(standard.Text == "Откатить настройки" && standard.Enabled && !apply.Enabled,
+                    Check(standard.Text == "Откатить" && standard.Enabled && !apply.Enabled,
                         "A fully installed local certificate set offers removal");
                     Call(form, "ShowState", "certificates.Present=4\r\ncertificates.Removable=0");
                     Check(!standard.Enabled && !apply.Enabled, "Certificates from other stores are not removable");

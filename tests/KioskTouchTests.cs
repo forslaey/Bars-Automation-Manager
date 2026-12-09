@@ -75,7 +75,7 @@ namespace ServiceTool
                     };
                     Check(confirmation.ShowDialog(form) == DialogResult.Cancel, "Cancelling the warning returns without applying");
                 }
-                var apply=Field<BrandButton>(form,"applyButton");var restore=Field<BrandButton>(form,"standardButton");Check(apply.Text=="Применить настройки"&&apply.Enabled,"Kiosk selected action");Check(restore.Text=="Откатить настройки"&&!restore.Enabled,"No blind default restore");
+                var apply=Field<BrandButton>(form,"applyButton");var restore=Field<BrandButton>(form,"standardButton");Check(apply.Text=="Применить"&&apply.Enabled,"Kiosk selected action");Check(restore.Text=="Откатить"&&!restore.Enabled,"No blind default restore");
                 var show=typeof(InitialSystemSettingsForm).GetMethod("ShowState",BindingFlags.Instance|BindingFlags.NonPublic);
                 show.Invoke(form,new object[]{"kiosk.Configured=1\nkiosk.Support=Supported\nkiosk.Backup=1\nkiosk.BackupState=Есть"});grid.CurrentCell=row.Cells[0];Check(restore.Enabled,"Valid backup enables restore");Check(Convert.ToString(row.Cells[2].Value).Contains("Ограничения КСО заданы"),"Applied kiosk restrictions status");
                 show.Invoke(form,new object[]{"kiosk.Configured=1\nkiosk.Support=Unconfirmed\nkiosk.Backup=1"});Check(Convert.ToString(row.Cells[2].Value).Contains("не подтверждено"),"Home warning visible");

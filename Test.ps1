@@ -239,6 +239,7 @@ Invoke-TaskTests 'RegressionTests' 'ServiceTool.RegressionTests' ($taskUiSources
 Invoke-TaskTests 'TouchGridTests' 'ServiceTool.TouchGridTests' ($taskUiSources + (Join-Path $taskTests 'TouchGridTests.cs'))
 Invoke-TaskTests 'SqlManagerTests' 'ServiceTool.SqlManagerTests' ($taskUiSources + (Join-Path $taskTests 'SqlManagerTests.cs'))
 Invoke-TaskTests 'WorkstationPasswordTests' 'ServiceTool.WorkstationPasswordTests' ($taskUiSources + (Join-Path $taskTests 'WorkstationPasswordTests.cs'))
+Invoke-TaskTests 'AdminSetupGuideTests' 'ServiceTool.AdminSetupGuideTests' ($taskUiSources + (Join-Path $taskTests 'AdminSetupGuideTests.cs'))
 Invoke-TaskTests 'BundleTests' 'ServiceTool.BundleTests' ($taskUiSources + (Join-Path $taskTests 'BundleTests.cs'))
 Invoke-TaskTests 'OpeningProgressTests' 'ServiceTool.OpeningProgressTests' ($taskUiSources + (Join-Path $taskTests 'OpeningProgressTests.cs'))
 Invoke-TaskTests 'DownloadProgressTests' 'ServiceTool.DownloadProgressTests' ($taskUiSources + (Join-Path $taskTests 'DownloadProgressTests.cs'))

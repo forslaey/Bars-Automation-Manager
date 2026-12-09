@@ -18,7 +18,11 @@ namespace ServiceTool
         private readonly BrandButton refresh,applyButton,standardButton,wallpaper,applyAll,rollbackAll,wifi,sqlBackup,cancelOperation;
         private readonly Func<string, Task<LibraryInstallResult>> querySettings;
         private Task settingsCheck = Task.CompletedTask;
-        private bool wallpaperOpen, adminRestartPending;
+        private bool wallpaperOpen, adminRestartPending, adminRowChosen;
+        private readonly AdminSetupGuide adminGuide;
+        private AdminGuideAnimation adminGuideAnimation;
+        private BrandMessageDialog adminConfirmation;
+        private int launcherNavigation;
         private readonly Font headerFont=new Font("Segoe UI",10.5F,FontStyle.Bold);
         private static readonly string[][] Settings={
             new[]{"admin","Администратор — уровня Бог","Разрешает запускать любые приложения, применять различные настройки в системе с полными правами без запроса подтверждения. Требуется обязательная перезагрузка перед применением других настроек."},
@@ -35,11 +39,12 @@ namespace ServiceTool
         // Current-user changes are handled separately in the same apply-all action.
         internal static readonly string[] BatchSystemGroups = { "passwords", "firewall", "smartscreen", "folders", "power" };
         internal InitialSystemSettingsForm(bool previewMode=false, Func<string, Task<LibraryInstallResult>> querySettings=null,
-            Task<StartupSettingsSnapshot> startupSettings=null)
+            Task<StartupSettingsSnapshot> startupSettings=null, AdminSetupGuide adminGuide=null)
             :base("Первичные системные настройки",new Size(1080,840))
         {
             FormBorderStyle = FormBorderStyle.Sizable;
             preview = previewMode;
+            this.adminGuide = adminGuide;
             this.querySettings = querySettings;
             MinimumSize = new Size(620, 460);
             Root.AutoScroll = false;
@@ -105,9 +110,9 @@ namespace ServiceTool
             };
             cancelOperation = Button("Отменить действие", false);
             cancelOperation.Click += delegate { RequestSettingsCancellation(); UpdateButtons(); };
-            applyButton=Button("Применить настройки",true);applyButton.Click+=async delegate{await Apply(SelectedGroup,false);};
-            standardButton=Button("Откатить настройки",false);standardButton.Click+=async delegate{await Apply(SelectedGroup,true);};
-            refresh=Button("Проверить настройки",false);refresh.Click+=async delegate{string group = SelectedGroup; if (!String.IsNullOrEmpty(group)) await Check(group);};
+            applyButton=Button("Применить",true);applyButton.Click+=async delegate{await Apply(SelectedGroup,false);};
+            standardButton=Button("Откатить",false);standardButton.Click+=async delegate{await Apply(SelectedGroup,true);};
+            refresh=Button("Проверить",false);refresh.Click+=async delegate{string group = SelectedGroup; if (!String.IsNullOrEmpty(group)) await Check(group);};
             wallpaper = Button("Применить обои", false);
             wallpaper.Click+=async delegate
             {
@@ -176,7 +181,7 @@ namespace ServiceTool
                 }
             };
             ModuleNavigation.FooterWithHeight(selectedActions, false, SettingsButtonHeight,
-                applyButton, applyAll, standardButton, rollbackAll, refresh, cancelOperation);
+                applyButton, standardButton, applyAll, rollbackAll, refresh, cancelOperation);
             ModuleNavigation.FooterWithHeight(generalActions, false, SettingsButtonHeight, wifi, sqlBackup, wallpaper, timeZone);
             Body.Controls.Add(actions,0,2);
             OperationView = new DownloadProgressView { Dock = DockStyle.Fill, InlineDetails = true, Margin = Padding.Empty };
@@ -197,6 +202,7 @@ namespace ServiceTool
             grid.ColumnWidthChanged += delegate { scheduleRows(); };
             Shown += delegate { scheduleRows(); };
             grid.SelectionChanged+=delegate{UpdateButtons();};grid.CurrentCellChanged+=delegate{UpdateButtons();};SetTheme(Colors.Dark,false);UpdateButtons();
+            if (adminGuide != null) BindAdminGuide();
             Shown += async delegate
             {
                 if (preview)
@@ -206,6 +212,69 @@ namespace ServiceTool
             };
         }
         private string SelectedGroup {get{return grid.CurrentRow==null?"":Convert.ToString(grid.CurrentRow.Tag);}}
+
+        private void BindAdminGuide()
+        {
+            Func<bool> showCue = () => adminGuide.HasCue && !Busy;
+            Func<bool> showApply = () => showCue() && adminRowChosen && SelectedGroup == "admin" && applyButton.Enabled;
+            var adminRow = grid.Rows.Cast<DataGridViewRow>().First(row => Equals(row.Tag, "admin"));
+            Action redraw = delegate
+            {
+                if (adminRow.Displayed)
+                {
+                    var bounds = grid.GetRowDisplayRectangle(adminRow.Index, true);
+                    grid.Invalidate(new Rectangle(0, 0, grid.ClientSize.Width, bounds.Bottom));
+                }
+                applyButton.Invalidate();
+            };
+            adminGuideAnimation = new AdminGuideAnimation(this,
+                () => showCue() && Visible && ContainsFocus && Enabled && WindowState != FormWindowState.Minimized &&
+                    (adminRow.Displayed || showApply()), redraw);
+            grid.RowPostPaint += (sender, e) =>
+            {
+                if (e.RowIndex != adminRow.Index || !showCue() || showApply()) return;
+                var bounds = grid.GetRowDisplayRectangle(e.RowIndex, true);
+                AdminGuideDrawing.Outline(e.Graphics, bounds, Colors.Dark, adminGuideAnimation.Seconds);
+            };
+
+            applyButton.Adornment = e =>
+            {
+                if (showApply()) AdminGuideDrawing.Outline(e.Graphics, applyButton.ClientRectangle, Colors.Dark, adminGuideAnimation.Seconds);
+            };
+            grid.CellClick += (sender, e) =>
+            {
+                if (e.RowIndex != adminRow.Index || !showCue()) return;
+                adminRowChosen = true;
+                redraw();
+            };
+            grid.KeyDown += (sender, e) =>
+            {
+                if (SelectedGroup != "admin" || !showCue() || (e.KeyCode != Keys.Enter && e.KeyCode != Keys.Space)) return;
+                adminRowChosen = true;
+                redraw();
+            };
+            grid.SelectionChanged += delegate
+            {
+                if (SelectedGroup != "admin") adminRowChosen = false;
+                redraw();
+            };
+            grid.Scroll += delegate { adminGuideAnimation.Refresh(); };
+            Action changed = delegate
+            {
+                if (!adminGuide.HasCue) adminRowChosen = false;
+                adminGuideAnimation.Refresh();
+                AdminSuccessSplash.ShowReward(this, adminGuide);
+            };
+            adminGuide.Changed += changed;
+            Disposed += delegate { adminGuide.Changed -= changed; };
+            bool opened = false;
+            Shown += delegate { opened = true; };
+            Activated += async delegate
+            {
+                changed();
+                if (opened && !Busy && !preview) await adminGuide.Refresh();
+            };
+        }
         private void ConfigureGrid()
         {
             grid.Dock=DockStyle.Fill;grid.Margin=Padding.Empty;grid.BorderStyle=BorderStyle.None;grid.ReadOnly=true;grid.RowHeadersVisible=false;grid.ShowCellToolTips=false;
@@ -294,8 +363,9 @@ namespace ServiceTool
             if (Equals(row.Tag, "firewall")) firewallBackup = false;
             row.Cells[2].Value = "Проверка не выполнена";
             SetRowMatch(row, SystemSettingMatch.Unknown);
+            if (adminGuide != null && Equals(row.Tag, "admin")) adminGuide.Observe(AdminSetupGuide.AdminValues(null), keepConfirmedOnFailure: true);
         }
-        private void Lock(bool value){if(IsDisposed)return;if(value)CancelRequested=false;if(value&&!Scanning)OperationView.BeginOperation("Применяем настройки…");else if(!value&&(OperationView.Snapshot.Active||Scanning))OperationView.FinishOperation(CancelRequested?"Проверка отменена.":Activity.Text,cancelled:CancelRequested);Busy=value;Back.Enabled=!value||Scanning||ManagerApplicationContext.ActiveContext!=null;UpdateButtons();}
+        private void Lock(bool value){if(IsDisposed)return;if(value)CancelRequested=false;if(value&&!Scanning)OperationView.BeginOperation("Применяем настройки…");else if(!value&&(OperationView.Snapshot.Active||Scanning))OperationView.FinishOperation(CancelRequested?"Проверка отменена.":Activity.Text,cancelled:CancelRequested);Busy=value;Back.Enabled=!value||Scanning||ManagerApplicationContext.ActiveContext!=null;UpdateButtons();if(adminGuideAnimation!=null)adminGuideAnimation.Refresh();}
         protected override bool CancelSettingsOnClose { get { return true; } }
 
         private Task<string> QueueWallpaperProfiles(string path)
@@ -426,10 +496,16 @@ namespace ServiceTool
                 kioskBackup = values.TryGetValue("kiosk.Backup", out error) && error == "1";
                 kioskAvailable = !values.TryGetValue("kiosk.Support", out error) || error != "Unavailable";
             }
+            if (group == "admin" && adminGuide != null)
+            {
+                adminGuide.Observe(values, keepConfirmedOnFailure: true);
+                adminRestartPending = adminGuide.State == AdminSetupState.RestartPending;
+            }
             string status = SystemSettingsPresentation.Status(group, values, adminRestartPending);
             row.Cells[2].Value = group == "smartscreen" ? status :
                 status.Replace("\\r", "").Replace("\\n", "; ").Replace("\r\n", "; ").Replace("\r", "; ").Replace("\n", "; ");
-            SetRowMatch(row, SystemSettingsPresentation.Match(group, values));
+            SetRowMatch(row, group == "admin" && adminRestartPending
+                ? SystemSettingMatch.Unknown : SystemSettingsPresentation.Match(group, values));
             Log(Settings.First(s => s[0] == group)[1] + ": " + status.Replace(Environment.NewLine, ". ").Replace("\n", ". "));
             if (values.TryGetValue(group + ".Error", out error)) Log(SystemSettingsPresentation.JournalError(group, error));
             foreach (string detail in SystemSettingsPresentation.Details(group, values)) Log(detail);
@@ -761,9 +837,55 @@ namespace ServiceTool
             return dialog;
         }
 
+        internal void LeaveForLauncher()
+        {
+            launcherNavigation++;
+            adminRowChosen = false;
+            var confirmation = adminConfirmation;
+            if (confirmation != null && !confirmation.IsDisposed)
+            {
+                confirmation.DialogResult = DialogResult.No;
+                confirmation.Close();
+            }
+            if (adminGuideAnimation != null) adminGuideAnimation.Refresh();
+        }
+
+        internal void PrepareLauncherEntry()
+        {
+            LeaveForLauncher();
+            if (!Busy && Enabled && grid.CanSelect) ActiveControl = grid;
+        }
+
+        private bool StillInSettings(int navigation)
+        {
+            var context = ManagerApplicationContext.ActiveContext;
+            return !IsDisposed && Visible && !ClosingAfterOperation && launcherNavigation == navigation &&
+                (context == null || context.CurrentWindow == this);
+        }
+
+        private async Task<bool> ConfirmAdminAction(string warning, int navigation)
+        {
+            if (adminConfirmation != null || !StillInSettings(navigation)) return false;
+            NotificationSounds.Request(NotificationSound.Attention);
+            using (var confirmation = new BrandMessageDialog(warning, Text, MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2, Colors))
+            {
+                adminConfirmation = confirmation;
+                try
+                {
+                    var answer = await ModuleNavigation.ShowOwnedAsync(this, confirmation, reactivateOwner: false);
+                    if (!StillInSettings(navigation)) return false;
+                    Activate();
+                    return answer == DialogResult.Yes;
+                }
+                finally { adminConfirmation = null; }
+            }
+        }
+
         private async Task Apply(string group,bool defaults)
         {
             if (Busy || preview || wallpaperOpen || string.IsNullOrEmpty(group) || (defaults && !CanRollback(group))) return;
+            int navigation = launcherNavigation;
             if (group == "certificates")
             {
                 await ChangeMintsifryCertificates(defaults);
@@ -809,7 +931,17 @@ namespace ServiceTool
                 using (var confirmation = CreateKioskConfirmation(Colors))
                     if (ScopedDialogs.Show(this, confirmation) != DialogResult.OK) return;
             }
+            else if (group == "admin")
+            {
+                if (!await ConfirmAdminAction(warning, navigation) || !StillInSettings(navigation) || Busy) return;
+            }
             else if(BrandMessageBox.Show(this,warning,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+            var currentGuide = group == "admin" ? adminGuide : null;
+            bool followedGuide = currentGuide != null && currentGuide.HasCue && !defaults;
+            long beforeBoot = currentGuide == null ? 0 : currentGuide.Boot;
+            bool wasNotApplied = false;
+            if (currentGuide != null) currentGuide.BeginWrite();
+            Task guideRefresh = Task.CompletedTask;
             Lock(true);bool offer=false;
             try
             {
@@ -818,7 +950,24 @@ namespace ServiceTool
                 if (group == "firewall") steps.Add(new[] { "initial-settings", "query:firewall", "" });
                 steps.Add(new[] { "initial-settings", (defaults ? "defaults:" : "apply:") + group, "" });
                 steps.Add(new[] { "initial-settings", "query:all", "" });
-                var results = await ExecuteAll(steps);
+                Action<int, LibraryInstallResult> observeAdmin = null;
+                if (currentGuide != null)
+                {
+                    steps.Insert(0, new[] { "initial-settings", "query:admin", "" });
+                    observeAdmin = (index, result) =>
+                    {
+                        if (index == 0)
+                        {
+                            var before = AdminSetupGuide.AdminValues(result);
+                            long boot = AdminSetupGuide.BootFrom(before);
+                            if (boot != 0) beforeBoot = boot;
+                            wasNotApplied = SystemSettingsPresentation.Match("admin", before) == SystemSettingMatch.NotApplied;
+                        }
+                        else if (index == 1 && LibraryPlan.Success(result.ExitCode) && result.Reboot)
+                            currentGuide.AwaitRestart(beforeBoot, false);
+                    };
+                }
+                var results = await ExecuteAll(steps, observed: observeAdmin);
                 if (group == "firewall")
                 {
                     var before = results[0];
@@ -854,6 +1003,14 @@ namespace ServiceTool
                     foreach (string issue in issues) Log(issue);
                     confirmed &= issues.Length == 0;
                 }
+                if (currentGuide != null && confirmed)
+                {
+                    long checkedBoot = AdminSetupGuide.BootFrom(values);
+                    bool celebrate = followedGuide && wasNotApplied && !CancelRequested && !ClosingAfterOperation &&
+                        SystemSettingsPresentation.Match("admin", values) == SystemSettingMatch.Applied;
+                    if (offer) currentGuide.AwaitRestart(checkedBoot != 0 ? checkedBoot : beforeBoot, celebrate);
+                    else currentGuide.VerifiedWithoutRestart(celebrate);
+                }
                 Activity.Text = confirmed ? "Настройки подтверждены." : "Результат не подтверждён полностью — проверь журнал.";
                 string maximum;
                 if (!confirmed && !defaults && group == "power" && values.TryGetValue("power.Maximum", out maximum) && maximum == "1")
@@ -868,8 +1025,13 @@ namespace ServiceTool
             }
             catch (OperationCanceledException) { FinishCancellation(); }
             catch(Exception ex){if(!IsDisposed){Log("Операция не подтверждена. "+SystemSettingsPresentation.JournalError(group,ex.Message));Activity.Text="Не выполнено полностью — проверь журнал.";OperationView.FinishOperation(Activity.Text,failed:true);}}
-            finally{Lock(false);}
-            if (offer && !IsDisposed && !CancelRequested && !ClosingAfterOperation) await Restart();
+            finally
+            {
+                Lock(false);
+                if (currentGuide != null) guideRefresh = currentGuide.EndWrite();
+            }
+            await guideRefresh;
+            if (offer && !CancelRequested && StillInSettings(navigation)) await Restart();
         }
         private void FinishCancellation()
         {

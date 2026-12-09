@@ -72,7 +72,7 @@ function Clear-ManagerUserProfile([string] $root, [string] $historyKey, [bool] $
     $errors = [Collections.Generic.List[string]]::new()
     $stateFiles = @('theme.txt', 'services.xml', 'services.xml.lock', 'install-profiles.xml', 'bundle-root.txt',
         'library-source.txt', 'library-catalog.xml', 'paused-library-selection.xml', 'logs-source-folder.txt', 'service-executable-directory.txt',
-        'workstation-password.bin')
+        'workstation-password.bin', 'admin-setup-restart.txt')
     $tempNames = ($stateFiles | ForEach-Object { [regex]::Escape($_) + '\.' }) -join '|'
     $generatedFiles = '^(?:software-password-.+\.bin|(?:' + $tempNames + '|\.profile-reset-)[0-9a-f]{32}\.tmp)$'
 
