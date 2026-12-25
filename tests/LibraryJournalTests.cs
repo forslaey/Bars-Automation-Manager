@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.IO;
 using System.Collections.Generic;
@@ -26,8 +26,9 @@ namespace ServiceTool
             {
                 foreach (LibraryOperation action in new[] { LibraryOperation.Install, LibraryOperation.Remove, LibraryOperation.Reinstall, LibraryOperation.Update })
                 {
-                    var log = new LibraryJournal(root, action, new[] { ".NET Runtime x86", "Тестовый компонент x64" });
-                    Check(Path.GetDirectoryName(log.FilePath) == Path.Combine(root, LibraryJournal.FolderName), "Selected library root");
+                    string bundle = Path.Combine(root, "bundle"); Directory.CreateDirectory(bundle);
+                    var log = new LibraryJournal(bundle, action, new[] { ".NET Runtime x86", "Тестовый компонент x64" }, root);
+                    Check(Path.GetDirectoryName(log.FilePath) == LibraryJournal.Folder(root) && Directory.GetFileSystemEntries(bundle).Length == 0, "Logs stay outside the selected bundle");
                     Check(Path.GetFileName(log.FilePath).StartsWith("Журнал от " + Environment.MachineName + " ") && log.FilePath.EndsWith(".txt"), "Human readable filename");
                     log.Append("Компонент установлен. Код завершения: 0");
                     Check(File.ReadAllText(log.FilePath).Contains("Код завершения: 0"), "Saved immediately after step");
@@ -39,7 +40,8 @@ namespace ServiceTool
                     log.Save(); Check(File.ReadAllText(log.FilePath).Contains("не теряет эту запись"), "Retry keeps failed write");
                 }
                 Check(Directory.GetFiles(LibraryJournal.Folder(root), "*.txt").Length == 4, "Separate files without overwriting");
-                bool missing = false; try { LibraryJournal.Folder(null); } catch (InvalidOperationException) { missing = true; } Check(missing, "No silent fallback to another folder");
+                Check(LibraryJournal.Folder().StartsWith(ApplicationJournal.Root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase), "Default journal is under the application logs");
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
                 Application.EnableVisualStyles();
                 foreach (bool dark in new[] { false, true })
                 using (var form = new LibraryManagerForm(true))
@@ -63,6 +65,8 @@ namespace ServiceTool
                     for (Control parent = grid.Parent; parent != null; parent = parent.Parent)
                         visible.Intersect(parent.RectangleToScreen(parent.ClientRectangle));
                     var fourth = grid.RectangleToScreen(grid.GetRowDisplayRectangle(3, false));
+                    using(var image=new Bitmap(form.Width,form.Height)){form.DrawToBitmap(image,new Rectangle(Point.Empty,form.Size));image.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"library-short-"+dark+".png"));}
+                    foreach(var layout in Children(form).OfType<TableLayoutPanel>()) Console.WriteLine("LAYOUT "+layout.Bounds+" rows "+String.Join("/",layout.GetRowHeights()));
                     Check(form.ClientSize == new Size(1008, 620) && grid.DisplayedRowCount(false) >= 4 && visible.Contains(fourth),
                         "Short screen shows at least four complete rows. Client " + form.ClientSize + ", grid " + grid.Size +
                         ", visible " + visible.Size + ", header " + grid.ColumnHeadersHeight +
@@ -122,13 +126,22 @@ namespace ServiceTool
                             foreach (var size in new[] { new Size(1024, 620), new Size(1280, 850), new Size(900, 1100) })
                             {
                                 form.ClientSize = new Size((int)(size.Width * scale), (int)(size.Height * scale));
-                                Application.DoEvents();
+                                // Explicit Scale() can leave the docked root at the previous synthetic size.
+                                form.PerformLayout();
+                                // DeferredContentPanel schedules ArrangeContent and nested footer layout via BeginInvoke.
+                                for (int pass = 0; pass < 12; pass++) Application.DoEvents();
                                 var bounds = form.RectangleToScreen(form.ClientRectangle);
+                                if (!bounds.Contains(button.RectangleToScreen(button.ClientRectangle)))
+                                    for (Control parent = button; parent != null; parent = parent.Parent)
+                                        Console.WriteLine(parent.GetType().Name + " " + parent.RectangleToScreen(parent.ClientRectangle) + " min=" + parent.MinimumSize);
                                 var progress = Children(form).OfType<DownloadProgressView>().Single();
                                 Check(bounds.Contains(button.RectangleToScreen(button.ClientRectangle)) &&
                                     bounds.Contains(progress.RectangleToScreen(progress.ClientRectangle)) &&
                                     grid.Height >= grid.ColumnHeadersHeight + 2 * grid.RowTemplate.Height,
-                                    form.Text + ": table, progress and footer fit at " + size + " / " + scale);
+                                    form.Text + ": table, progress and footer fit at " + size + " / " + scale +
+                                    " actual=" + bounds.Size + " button=" + bounds.Contains(button.RectangleToScreen(button.ClientRectangle)) +
+                                    " progress=" + bounds.Contains(progress.RectangleToScreen(progress.ClientRectangle)) +
+                                    " grid=" + grid.Height + " required=" + (grid.ColumnHeadersHeight + 2 * grid.RowTemplate.Height));
                             }
                         }
                     }
@@ -145,6 +158,7 @@ namespace ServiceTool
                     {
                         hub.MinimumSize = Size.Empty;
                         hub.ClientSize = new Size((int)(size.Width * scale), (int)(size.Height * scale));
+                        hub.PerformLayout();
                         for (int i = 0; i < 12; i++) Application.DoEvents();
                         foreach (var caption in new[] { "ИНСТРУМЕНТЫ АВТОМАТИЗАЦИИ", "Инструкция", "Скачать комплект", "Закрыть программу" })
                         {

@@ -49,10 +49,10 @@ namespace ServiceTool
             Check(!LibraryVersions.Compatible(runtime, "11.0.0-rc.2.26425.129"), "Different RC series is kept separate");
             var original = LibraryCatalog.All();
             var devExpress = original.Where(LibraryDevExpress.IsPackage).ToArray();
-            Check(devExpress.Length == 4 && devExpress.Select(p => p.Id).Distinct().Count() == 4, "All four DevExpress rows remain independently selectable");
+            Check(devExpress.Length == 2 && devExpress.Select(p => p.Id).Distinct().Count() == 2, "Both retained DevExpress rows remain independently selectable");
             foreach (var profile in devExpress)
             {
-                Check(profile.Name == "DevExpress " + profile.Version && profile.RelativePath == profile.Name + ".7z", "DevExpress keeps its display name with a separate source");
+                Check(profile.Name == "DevExpress " + profile.Version && Path.GetFileName(profile.RelativePath).EndsWith(profile.Name + ".7z"), "DevExpress keeps its display name with a separate source");
                 var stale = LibraryCatalog.Deserialize(LibraryCatalog.Serialize(profile));
                 stale.RelativePath = "DevExpress-old.exe";
                 LibraryCatalog.Merge(new[] { stale });
@@ -104,7 +104,7 @@ namespace ServiceTool
             Version source = LibraryVersions.Number(msi.Version);
             string earlier = new Version(source.Major, source.Minor, 0, 0).ToString();
             Check(LibraryVersions.Known(msi, earlier, "fixture").Relation == LibraryRelation.Older, "MSI subversions compared");
-            var xml = original.First(p => p.Name.Contains("MSXML"));
+            var xml = new LibraryPackage { Name = "MSXML 6", Version = "6.10.1129.0", Kind = LibraryKind.Msi };
             Check(LibraryVersions.Known(xml, "6.30.26100.1", "OS").Relation == LibraryRelation.Newer, "Integrated MSXML 6 from Windows satisfies old MSI");
             var sdk = original.First(p => p.Kind == LibraryKind.Framework);
             Check(LibraryVersions.Required(sdk) == "4.8.1" && !LibraryVersions.Compatible(sdk, "4.8"), "Targeting pack generation uses Framework version, not wrapper build");
@@ -206,7 +206,7 @@ namespace ServiceTool
                 List<LibraryCheck> sorted = LibraryPresentation.Sort(mixed);
                 Check(sorted.Take(3).All(c => c.State == LibraryState.Missing) && sorted[3].State == LibraryState.Unknown && sorted[4].State == LibraryState.Installed, "Missing then uncertain then installed");
                 Check(sorted[0].Package.Group == ".NET Framework" && sorted[1].Package.Group == "Microsoft .NET" && sorted[2].Package.Group == "SQL Server", ".NET families adjacent before SQL inside each state block");
-                Check(original.Count == 40, "Built-in catalog has forty packages"); Check(original.Select(p => p.Id).Distinct().Count() == 40, "Unique stable IDs");
+                Check(original.Count == 17, "Built-in catalog has seventeen packages"); Check(original.Select(p => p.Id).Distinct().Count() == 17, "Unique stable IDs");
                 Check(!original.Any(p => p.RelativePath.Contains("Исправлятор") || p.RelativePath.Contains("Удалятор") || p.RelativePath.Contains("1.0.31.exe")), "Manual-only tools excluded");
                 foreach (LibraryPackage p in original)
                 {
@@ -221,7 +221,7 @@ namespace ServiceTool
                 LibraryCatalog.Replace(new[] { vcPackage }); string cache = Path.Combine(root, "catalog.xml"); LibraryCatalog.Save(cache); LibraryCatalog.Replace(original); LibraryCatalog.Load(cache);
                 Check(LibraryCatalog.All().Single(p => p.Kind == LibraryKind.VcBundle).Version == "14.99.99999.0", "External catalog updates versions without rebuild"); LibraryCatalog.Replace(original);
                 File.WriteAllText(Path.Combine(root, "bad.xml"), "<!DOCTYPE libraries [<!ENTITY x SYSTEM 'file:///c:/secret'>]><libraries>&x;</libraries>");
-                Reject(() => LibraryCatalog.Load(Path.Combine(root, "bad.xml")), "DTD/external entities rejected"); Check(LibraryCatalog.All().Count == 40, "Failed import preserves live catalog");
+                Reject(() => LibraryCatalog.Load(Path.Combine(root, "bad.xml")), "DTD/external entities rejected"); Check(LibraryCatalog.All().Count == 17, "Failed import preserves live catalog");
                 Directory.CreateDirectory(Path.Combine(root, "_libraries")); Check(LibrarySource.AutoDetect(root) == Path.Combine(root, "_libraries"), "Adjacent folder detected at any executable location");
                 Check(LibrarySource.FindAdjacent(Path.Combine(root, "missing")) == null, "Absent adjacent fixture does not exist");
                 Check(LibrarySource.NormalizeRoot(root) == Path.Combine(root, "_libraries"), "Parent folder selection normalized");
@@ -239,14 +239,48 @@ namespace ServiceTool
                 Check(full.Take(3).Select(p => p.Kind).SequenceEqual(new[] { LibraryKind.VcLegacy, LibraryKind.VcBundle, LibraryKind.Framework }),
                     "Both VC profiles precede the .NET Framework Developer Pack");
                 Check(full.Where(p => !LibraryPlan.RequiredFirst(p) && p.Kind != LibraryKind.DotNet).Select(LibraryCatalog.StandardPosition)
-                    .SequenceEqual(Enumerable.Range(2, 17)), "Exact numbered order 2–18");
+                    .SequenceEqual(Enumerable.Range(2, 6)), "Exact numbered order 2–7");
                 var tail = full.Reverse().TakeWhile(p => p.Kind == LibraryKind.DotNet).Reverse().ToArray();
                 Check(tail.Length == original.Count(p => p.Kind == LibraryKind.DotNet) &&
                     tail.SkipWhile(p => p.RuntimeFamily == "Microsoft.NETCore.App").All(p => p.RuntimeFamily == "Microsoft.AspNetCore.App"),
                     "All .NET runtimes and then ASP.NET Core run after package 18");
                 var renamed = smo.Copy(); renamed.RelativePath = "Перенесённый пакет.msi"; renamed.Order = 700;
-                Check(LibraryCatalog.StandardPosition(renamed) == 8, "A recognized updated or renamed package keeps its standard slot");
+                Check(LibraryCatalog.StandardPosition(renamed) == 5, "A recognized updated or renamed package keeps its standard slot");
                 Check(LibraryPlan.Expand(new[] { smo }).Take(3).All(LibraryPlan.RequiredFirst), "Selecting only a dependent package still prepends prerequisites");
+                var framework = full.Single(p => p.Kind == LibraryKind.Framework);
+                Check(LibraryPlan.Expand(new[] { framework }).Select(p => p.Kind).SequenceEqual(
+                    new[] { LibraryKind.VcLegacy, LibraryKind.VcBundle, LibraryKind.Framework }), "Framework alone still requires both VC profiles first");
+                Check(LibraryPlan.VerifyBefore(framework, full, false).SequenceEqual(full.Take(2)),
+                    "Both VC registrations are rechecked before the Framework step");
+                var smoPlan = LibraryPlan.Expand(new[] { smo });
+                var clr = smoPlan.Single(p => p.Name.Contains("CLR"));
+                Check(LibraryPlan.VerifyBefore(smo, smoPlan, false).SequenceEqual(smoPlan.Take(4)),
+                    "First dependent SMO verifies both VC profiles, Framework and matching CLR");
+                Check(LibraryPlan.VerifyBefore(smo, smoPlan, true).SequenceEqual(new[] { clr }),
+                    "SMO checks the matching CLR after the mandatory foundation was verified");
+                Check(LibraryPlan.VerifyBefore(asp, full, true).Single().RuntimeFamily == "Microsoft.NETCore.App",
+                    "ASP.NET Core checks its matching Runtime before starting");
+                foreach (bool vcPresent in new[] { false, true })
+                foreach (bool frameworkPresent in new[] { false, true })
+                {
+                    var ready = new HashSet<string>(smoPlan.Where(p => p.Kind == LibraryKind.Framework ? frameworkPresent :
+                        LibraryPlan.RequiredFirst(p) && vcPresent).Select(p => p.Id));
+                    bool foundationVerified = false;
+                    foreach (var package in smoPlan.Where(p => !ready.Contains(p.Id)).ToArray())
+                    {
+                        Check(LibraryPlan.VerifyBefore(package, smoPlan, foundationVerified).All(p => ready.Contains(p.Id)),
+                            "No dependency skipped with VC=" + vcPresent + " and Framework=" + frameworkPresent + " for " + package.Id);
+                        ready.Add(package.Id);
+                        if (!LibraryPlan.RequiredFirst(package)) foundationVerified = true;
+                    }
+                    Check(ready.Contains(smo.Id), "All prerequisites confirmed before the last package in this fixture");
+                }
+                var selectedStates = LibraryDetection.CheckSelected(full.Take(4).ToArray(), null);
+                Check(selectedStates.Select(item => item.State).SequenceEqual(full.Take(4).Select(p => LibraryDetection.Check(p).State)),
+                    "Shared inventory preserves independent detection results");
+                bool cancelledSelection = false;
+                try { LibraryDetection.CheckSelected(full, () => true); } catch (OperationCanceledException) { cancelledSelection = true; }
+                Check(cancelledSelection, "Queue scan observes cancellation before reading registry");
                 var prerequisite = full[0];
                 var installer = new LibraryInstallResult { ExitCode = 0, State = LibraryState.Installed, Message = "Завершено" };
                 var failedRequired = new LibraryCheck { Package = prerequisite, State = LibraryState.Missing, Detail = "Нет DLL для VC 2008 x86" };
@@ -290,13 +324,13 @@ namespace ServiceTool
                         var targets = typeof(LibraryManagerForm).GetMethod("ActionTargets", flags);
                         var focus = typeof(LibraryManagerForm).GetField("useFocusedRow", flags);
                         var rows = grid.Rows.Cast<DataGridViewRow>().Where(row => LibraryDevExpress.IsPackage((LibraryPackage)row.Tag)).ToArray();
-                        Check(rows.Length == 4, "Four DevExpress rows are visible");
+                        Check(rows.Length == 2, "Only retained DevExpress rows are visible");
                         selected.Clear();
                         foreach (var row in rows) row.Cells[0].Value = false;
                         foreach (var row in rows) row.Cells[0].Value = true;
                         grid.CurrentCell = rows[1].Cells[1];
                         focus.SetValue(form, true);
-                        Check(((List<LibraryCheck>)targets.Invoke(form, null)).Count == 4, "Focus cannot replace four explicitly checked DevExpress rows");
+                        Check(((List<LibraryCheck>)targets.Invoke(form, null)).Count == 2, "Focus cannot replace both explicitly checked DevExpress rows");
                         selected.Clear();
                         Check(((List<LibraryCheck>)targets.Invoke(form, null)).Count == 1, "Focused-row action still works with no checked rows");
                         using (var image = new Bitmap(form.Width, form.Height)) form.DrawToBitmap(image, new Rectangle(Point.Empty, image.Size));

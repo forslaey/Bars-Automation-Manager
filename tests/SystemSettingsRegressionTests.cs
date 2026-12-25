@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Collections.Generic;
 using System.IO;
@@ -16,7 +16,7 @@ namespace ServiceTool
         static int count;
         static void Check(bool value,string message){if(!value)throw new Exception(message);count++;}
         static T Field<T>(object value,string name){return (T)value.GetType().GetField(name,BindingFlags.Instance|BindingFlags.NonPublic).GetValue(value);}
-        static void Call(object value,string name,params object[] args){value.GetType().GetMethod(name,BindingFlags.Instance|BindingFlags.NonPublic).Invoke(value,args);}
+        static object Call(object value,string name,params object[] args){return value.GetType().GetMethod(name,BindingFlags.Instance|BindingFlags.NonPublic).Invoke(value,args);}
         private static double RelativeLuminance(Color color)
         {
             Func<int, double> linear = channel =>
@@ -495,7 +495,20 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                 Application.DoEvents();
                 var wallpaper = Field<BrandButton>(form, "wallpaper");
                 var refresh = Field<BrandButton>(form, "refresh");
-                Check(wallpaper.Enabled && !refresh.Enabled, "Wallpaper is available while the opening check is running.");
+                Check(wallpaper.Enabled && refresh.Enabled, "The opening check leaves the panel steady during the initial response window.");
+                var progress = (DownloadProgressView)typeof(UtilityModuleForm)
+                    .GetField("OperationView", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(form);
+                Check(!query.Task.IsCompleted && progress.Snapshot.Active &&
+                    progress.Snapshot.Stage.StartsWith("Проверяем настройки Windows", StringComparison.Ordinal) &&
+                    Field<BrandButton>(form, "cancelOperation").Enabled,
+                    "Progress and cancellation are available before the background settings query returns.");
+                var waiting = System.Diagnostics.Stopwatch.StartNew();
+                while (refresh.Enabled && waiting.ElapsedMilliseconds < 3000)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(10);
+                }
+                Check(wallpaper.Enabled && !refresh.Enabled, "Wallpaper stays available during a prolonged opening check.");
                 bool openedDuringCheck = false;
                 var timeout = System.Diagnostics.Stopwatch.StartNew();
                 timer.Tick += delegate
@@ -537,12 +550,12 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                 grid.CurrentCell = firewall.Cells[0];
                 refresh.PerformClick();
                 Application.DoEvents();
-                Check(requested.SequenceEqual(new string[] { "quick", "folders", "firewall" }) ||
-                    requested.SequenceEqual(new string[] { "quick-profile", "folders", "firewall" }),
-                    "The opening scan separates folder rights and manual refresh queries only the selected group.");
-                Check(Convert.ToString(grid.Rows[0].Cells[2].Value) == "Previous status" &&
+                string quickGroup = requested[0];
+                Check(requested.SequenceEqual(new[] { quickGroup, "folders", quickGroup, "folders" }),
+                    "The manual button refreshes the entire list even when the firewall row is selected.");
+                Check(Convert.ToString(grid.Rows[0].Cells[2].Value) != "Previous status" &&
                     Convert.ToString(firewall.Cells[2].Value) == "Отключено 1 из 3 профилей",
-                    "Single-group verification updates only the selected row.");
+                    "The scan updates selected and unselected rows.");
                 var folders = grid.Rows.Cast<DataGridViewRow>().Single(row => Equals(row.Tag, "folders"));
                 grid.CurrentCell = folders.Cells[0];
                 folders.Cells[2].Value = "Before folder verification";
@@ -554,10 +567,9 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                     "The disabled rollback cannot start a folder check.");
                 refresh.PerformClick();
                 Application.DoEvents();
-                Check(requested.Skip(requests).SequenceEqual(new[] { "folders" }) &&
-                    Convert.ToString(folders.Cells[2].Value) == "Папки DataKrat и Bars не найдены" &&
-                    Convert.ToString(grid.Rows[0].Cells[2].Value) == "Previous status",
-                    "The verify button checks only the selected folder-permissions row.");
+                Check(requested.Skip(requests).SequenceEqual(new[] { quickGroup, "folders" }) &&
+                    Convert.ToString(folders.Cells[2].Value) == "Папки DataKrat и Bars не найдены",
+                    "The full check also runs when the folder-permissions row is selected.");
                 Call(form, "Lock", true);
                 Check(!wallpaper.Enabled, "Wallpaper is unavailable during a system change.");
                 form.Close();
@@ -618,8 +630,27 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
             }
         }
 
+        private static IEnumerable<Control> ControlsIn(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                yield return child;
+                foreach (Control nested in ControlsIn(child)) yield return nested;
+            }
+        }
+
         private static void CheckStartupSnapshot()
         {
+            var retry = new LibraryInstallResult { ExitCode = 0, Message = "passwords.Error=740\npasswords.NeedsElevation=1\nfirewall.Domain=True" };
+            StartupSettingsSnapshot.CompletePasswordPolicy(retry, () =>
+                new LibraryInstallResult { ExitCode = 0, Message = String.Join("\n", InitialSystemSettings.PasswordPolicies.Select(policy => policy.Name + "=8")) });
+            var merged = WindowsComponents.Parse(retry.Message);
+            Check(merged["passwords.MinimumPasswordLength"] == "8" && merged["firewall.Domain"] == "True" &&
+                !merged.ContainsKey("passwords.Error"), "Elevated password policy replaces only its failed startup result");
+            retry.Message = "passwords.Error=740\npasswords.NeedsElevation=1\nfirewall.Domain=True";
+            StartupSettingsSnapshot.CompletePasswordPolicy(retry, () => { throw new System.ComponentModel.Win32Exception(1223); });
+            Check(WindowsComponents.Parse(retry.Message).ContainsKey("passwords.Error"),
+                "Declining elevation leaves the startup password policy unverified");
             var snapshot = StartupSettingsSnapshot.Capture(group => new LibraryInstallResult { ExitCode = 0,
                 Message = group == "folders" ? "Count=0\nChecked=0\nRestricted=0\nErrors=0\nSkipped=0" :
                     "firewall.Domain=True\nfirewall.Private=False\nfirewall.Public=True\ndesktop.Visible=1" });
@@ -641,27 +672,83 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
             }
             var result = new TaskCompletionSource<StartupSettingsSnapshot>();
             int takes = 0;
-            Func<Task<StartupSettingsSnapshot>> take = () => { takes++; return result.Task; };
-            var hub = new ManagerHub(take);
+            var requested = new List<string>();
+            var hub = new ManagerHub(() => { takes++; return result.Task; }, querySettings: group =>
+            {
+                requested.Add(group);
+                return Task.FromResult(new LibraryInstallResult { ExitCode = 0,
+                    Message = group == "folders" ? "Count=0\nChecked=0\nRestricted=0\nErrors=0\nSkipped=0" :
+                        "firewall.Domain=False\nfirewall.Private=False\nfirewall.Public=False" });
+            });
             using (var context = new ManagerApplicationContext(() => hub, () => hub))
             {
                 Check(hub.Visible && !result.Task.IsCompleted && takes == 0,
-                    "The launcher displays while Windows settings are still being read");
-                var create = typeof(ManagerHub).GetMethod("CreateInitialSettings", BindingFlags.Instance | BindingFlags.NonPublic);
-                using (var form = (InitialSystemSettingsForm)create.Invoke(hub, null))
-                {
-                    form.Show();
-                    Application.DoEvents();
-                    Check(form.Visible && !Field<BrandButton>(form, "refresh").Enabled && takes == 1,
-                        "Early settings opening reuses the in-flight scan with actions locked");
-                    result.SetResult(snapshot);
-                    Application.DoEvents();
-                    var rows = Field<ServiceGrid>(form, "grid").Rows.Cast<DataGridViewRow>().ToDictionary(row => (string)row.Tag);
-                    Check(Field<BrandButton>(form, "refresh").Enabled &&
-                        Convert.ToString(rows["desktop"].Cells[2].Value) == "Значок отображается",
-                        "The background result updates the settings and re-enables actions");
-                }
+                    "The launcher displays while Windows settings are still being read.");
+                var open = ControlsIn(hub).OfType<BrandButton>().Single(button => button.Text == "Открыть настройки");
+                open.PerformClick();
+                var first = (InitialSystemSettingsForm)context.CurrentWindow;
+                Application.DoEvents();
+                Check(first.Visible && !Field<BrandButton>(first, "refresh").Enabled && takes == 1,
+                    "Opening during startup waits for the existing scan.");
+                first.Close();
+                context.ShowHub();
+                open.PerformClick();
+                var reopened = (InitialSystemSettingsForm)context.CurrentWindow;
+                Check(first.IsDisposed && reopened != first && takes == 1 && requested.Count == 0,
+                    "Reopening during startup uses the same pending result.");
+                result.SetResult(snapshot);
+                Application.DoEvents();
+                Func<InitialSystemSettingsForm, DataGridViewRow> firewall = form =>
+                    Field<ServiceGrid>(form, "grid").Rows.Cast<DataGridViewRow>().Single(row => Equals(row.Tag, "firewall"));
+                Check(Field<BrandButton>(reopened, "refresh").Enabled &&
+                    Convert.ToString(firewall(reopened).Cells[2].Value) == "Отключено 1 из 3 профилей",
+                    "Completion paints the original startup result.");
+                ControlsIn(reopened).OfType<BrandButton>().Single(button => button.Text == "В меню").PerformClick();
+                Check(context.CurrentWindow == hub, "Returning via the menu activates the launcher.");
+                open.PerformClick();
+                Check(context.CurrentWindow == reopened && requested.Count == 0 && takes == 1,
+                    "Menu reentry keeps the live settings without reading Windows again.");
+                reopened.Close();
+                context.ShowHub();
+                open.PerformClick();
+                var refreshed = (InitialSystemSettingsForm)context.CurrentWindow;
+                Application.DoEvents();
+                Check(refreshed != reopened && takes == 1 && requested.Count == 0 &&
+                    Convert.ToString(firewall(refreshed).Cells[2].Value) == "Отключено 1 из 3 профилей",
+                    "A freshly reopened window restores the completed startup state.");
+                var refresh = Field<BrandButton>(refreshed, "refresh");
+                Check(refresh.Text == "Проверить всё", "The manual command is explicitly labelled as a full scan.");
+                refresh.PerformClick();
+                Application.DoEvents();
+                Check(requested.Count == 2 && requested[0].StartsWith("quick") && requested[1] == "folders" &&
+                    Convert.ToString(firewall(refreshed).Cells[2].Value) == "Все профили отключены",
+                    "The real button runs a full check and displays the new result.");
+                refreshed.Close();
+                context.ShowHub();
+                open.PerformClick();
+                var last = (InitialSystemSettingsForm)context.CurrentWindow;
+                Application.DoEvents();
+                Check(last != refreshed && takes == 1 && requested.Count == 2 &&
+                    Convert.ToString(firewall(last).Cells[2].Value) == "Все профили отключены",
+                    "Reopening restores the latest manual result without starting another check.");
             }
+            var pendingCheck = new TaskCompletionSource<StartupSettingsSnapshot>();
+            using (var form = new InitialSystemSettingsForm(startupSettings: pendingCheck.Task))
+            {
+                form.Show();
+                Application.DoEvents();
+                var cancel = Field<BrandButton>(form, "cancelOperation");
+                Check(cancel.Enabled, "Pending startup settings expose cancellation");
+                cancel.PerformClick();
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                while (cancel.Enabled && clock.ElapsedMilliseconds < 2000) Application.DoEvents();
+                Application.DoEvents();
+                Check(!pendingCheck.Task.IsCompleted && !cancel.Enabled &&
+                    Field<BrandButton>(form, "refresh").Enabled && !Field<BrandButton>(form,"applyAll").Enabled,
+                    "Cancelling startup permits retry without applying unknown settings");
+                form.Close();
+            }
+            pendingCheck.SetResult(snapshot);
             var partial = StartupSettingsSnapshot.Capture(group =>
             {
                 if (group == "folders") while (!LibraryCancellation.Requested) Thread.Sleep(5);
@@ -675,6 +762,8 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
         {
             try
             {
+                Check(!InitialSystemSettings.Script("query", "passwords", nativeDomainRole: true)
+                    .Contains("Get-CimInstance Win32_ComputerSystem"), "Runtime password checks read the domain role without WMI");
                 // Real Windows PowerShell 5.1 process, but no system-setting commands.
                 string large="#"+new string('x',100000)+"\r\n'Проверка длинного сценария выполнена'";
                 Check(WindowsComponents.Run(large,delegate{}).Message.Contains("Проверка длинного сценария выполнена"),"Large stdin script and Cyrillic output");
@@ -716,16 +805,16 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                 Check(details.Contains("Общедоступный: не удалось проверить"),"Unknown firewall profile named in result");
                 var uac = InitialSystemSettings.AdminPolicies.ToDictionary(p => "admin."+p.Name,p => InitialSystemSettings.Value(p.Bars));
                 Check(!SystemSettingsPresentation.Unconfirmed("admin",false,empty,uac).Any(),"All UAC parameters confirmed");
-                Check(SystemSettingsPresentation.Status("admin", uac) == "Применено. UAC отключён" &&
+                Check(SystemSettingsPresentation.Status("admin", uac) == "Ты СУПЕРАДМИН" &&
                     SystemSettingsPresentation.Match("admin", uac) == SystemSettingMatch.Applied, "Administrator profile confirms both the result and UAC state");
                 Check(SystemSettingsPresentation.Status("admin", uac, true) == "Записано. Нужна перезагрузка.",
                     "Administrator policy distinguishes a pending restart");
                 uac["admin.ConsentPromptBehaviorAdmin"]="5";
                 Check(SystemSettingsPresentation.Unconfirmed("admin",false,empty,uac).Count()==1,"UAC secondary parameter mismatch detected");
-                Check(SystemSettingsPresentation.Status("admin", uac) == "Частично применено. UAC отключён" &&
+                Check(SystemSettingsPresentation.Status("admin", uac) == "Ты просто ЧЕРНЬ" &&
                     SystemSettingsPresentation.Match("admin", uac) == SystemSettingMatch.NotApplied, "A differing administrator policy is visible");
                 uac["admin.EnableLUA"]="1";
-                Check(SystemSettingsPresentation.Status("admin", uac) == "Не применено. UAC включён.", "Standard UAC state");
+                Check(SystemSettingsPresentation.Status("admin", uac) == "Ты просто ЧЕРНЬ", "Standard UAC state");
                 uac.Remove("admin.EnableLUA");
                 Check(SystemSettingsPresentation.Match("admin", uac) == SystemSettingMatch.Unknown, "Missing UAC state stays neutral");
                 var certs = WindowsComponents.Parse("certificates.Present=2");
@@ -808,21 +897,24 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                         {
                             var actions = actionRows[actionRow];
                             var buttons = actions.Controls.OfType<BrandButton>().OrderBy(button => button.Left).ToArray();
-                            Check(buttons.Length == (actionRow == 0 ? 6 : 4) &&
-                                buttons[0].Left == 0 && buttons.Last().Right == actions.ClientSize.Width &&
-                                buttons.All(button => button.Top == buttons[0].Top && button.Height == buttons[0].Height) &&
-                                buttons.Zip(buttons.Skip(1), (left, right) => right.Left - left.Right).Distinct().Count() == 1,
-                                "Each settings action row fills the width with uniform heights and gaps");
+                            Check(buttons.Length == (actionRow == 0 ? 6 : 5) && buttons.All(b=>actions.ClientRectangle.Contains(b.Bounds)), "All settings actions fit the band");
+                            foreach(var line in buttons.GroupBy(b=>b.Top))
+                            {
+                                var ordered=line.OrderBy(b=>b.Left).ToArray();
+                                Check(ordered.All(b=>b.Height==buttons[0].Height) && ordered.Zip(ordered.Skip(1),
+                                    (left,right)=>right.Left-left.Right).All(g=>Math.Abs(g-ModuleNavigation.ScaleGap(actions))<=1),
+                                    "Each visible settings action row uses standard gaps");
+                            }
                         }
                         for(int row=0;row<groups.Length;row++)
                         {
                             grid.CurrentCell=grid.Rows[row].Cells[0];
                             Application.DoEvents();
-                            Check(apply.Enabled==(groups[row]!="kiosk"||Field<bool>(form,"kioskAvailable")),"Selected setting respects availability");
+                            Check(apply.Enabled==Equals(grid.Rows[row].Cells[2].Tag,SystemSettingMatch.NotApplied),"Apply follows the checked state");
                             Check(apply.Text == "Применить" && standard.Text == "Откатить",
                                 "Every settings row uses the same primary and rollback captions.");
-                            Check(standard.Enabled == (groups[row] == "admin" ||
-                                groups[row] == "passwords" || groups[row] == "desktop"),
+                            Check(standard.Enabled == (Equals(grid.Rows[row].Cells[2].Tag,SystemSettingMatch.Applied) &&
+                                (groups[row] == "admin" || groups[row] == "passwords" || groups[row] == "desktop")),
                                 "Rollback is disabled without a supported action or the required saved data.");
                             Check(apply.Parent.Controls.Cast<Control>().Select(button => button.Bounds).SequenceEqual(band),
                                 "All top buttons keep their size and position when the setting changes");
@@ -831,15 +923,15 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                     string adminSnapshot = String.Join("\n", InitialSystemSettings.AdminPolicies.Select(policy =>
                         "admin." + policy.Name + "=" + InitialSystemSettings.Value(policy.Bars)));
                     Call(form,"ShowState",adminSnapshot + "\nfirewall.Domain=True\nfirewall.Private=False\nfirewall.Public=True\nsmartscreen.Error=Тестовая ошибка");
-                    Check(Convert.ToString(byGroup["admin"].Cells[2].Value) == "Применено. UAC отключён", "Grid confirms the administrator policy.");
+                    Check(Convert.ToString(byGroup["admin"].Cells[2].Value) == "Ты СУПЕРАДМИН", "Grid confirms the administrator policy.");
                     Check(Convert.ToString(byGroup["smartscreen"].Cells[2].Value).StartsWith("SmartScreen: не проверен"),"Query error not reported as disabled");
                     grid.CurrentCell = byGroup["firewall"].Cells[0];
                     Check(!standard.Enabled, "Firewall rollback is disabled without a snapshot");
-                    Call(form, "ShowState", "firewall.Backup=1");
+                    Call(form, "ShowState", "firewall.Backup=1\nfirewall.Domain=False\nfirewall.Private=False\nfirewall.Public=False");
                     Check(standard.Enabled, "Firewall snapshot enables rollback");
                     grid.CurrentCell = byGroup["power"].Cells[0];
                     Check(!standard.Enabled, "Power rollback remains unavailable without a snapshot");
-                    Call(form,"ShowState","power.Scheme=Максимальная производительность (Барс)\r\npower.Backup=1");
+                    Call(form,"ShowState","power.Scheme=Максимальная производительность (Барс)\r\npower.Backup=1\npower.Maximum=1");
                     Check(standard.Enabled && Convert.ToString(byGroup["power"].Cells[2].Value) == "Максимальная производительность (Барс)",
                         "Power row shows active plan and enables rollback after a backup is saved");
                     grid.CurrentCell = byGroup["smartscreen"].Cells[0];
@@ -849,7 +941,7 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                     Call(form, "ShowState", "smartscreen.Mode=Отключён политикой\r\nattachments.LowRisk=1\r\nattachments.Backup=1");
                     Check(standard.Enabled && Convert.ToString(byGroup["smartscreen"].Cells[2].Value) ==
                         "SmartScreen: выключен\nПредупреждение: снято", "Combined row shows both states and supports older user-policy backups");
-                    Call(form, "ShowState", "smartscreen.Backup=1\r\nattachments.Backup=0");
+                    Call(form, "ShowState", "smartscreen.Mode=Отключён политикой\nattachments.LowRisk=1\nsmartscreen.Backup=1\r\nattachments.Backup=0");
                     Check(standard.Enabled, "Machine-only backup enables combined rollback.");
                     grid.CurrentCell = byGroup["certificates"].Cells[0];
                     Call(form, "ShowState", "certificates.Present=4\r\ncertificates.Removable=4");
@@ -859,13 +951,112 @@ if ($report -notlike '*LAN?0?*не предоставил управляемых
                     Check(!standard.Enabled && !apply.Enabled, "Certificates from other stores are not removable");
                     Call(form, "ShowState", "certificates.Present=0\r\ncertificates.Removable=0");
                     Check(!standard.Enabled && apply.Enabled, "A removed set offers reinstallation");
-                    Check(InitialSystemSettingsForm.BatchRollbackGroups(false, false).SequenceEqual(new[] { "passwords", "smartscreen" }) &&
-                        InitialSystemSettingsForm.BatchRollbackGroups(true, true).SequenceEqual(new[] { "passwords", "firewall", "smartscreen", "power" }),
-                        "Batch rollback excludes folder permissions and only attempts firewall or power with a saved state");
+                    Call(form,"ShowState","folders.Backup=1\nfolders.Count=1\nfolders.Checked=2\nfolders.Restricted=0\nfolders.Skipped=0\nfolders.Errors=0\ndesktop.Visible=0");
+                    grid.CurrentCell=byGroup["folders"].Cells[0];
+                    Check(!apply.Enabled && standard.Enabled,"Saved folder permissions enable rollback only");
+                    Check(((string[])Call(form,"BatchPlan",true)).SequenceEqual(new[]{"folders"}) &&
+                        ((string[])Call(form,"BatchPlan",false)).SequenceEqual(new[]{"desktop"}),"Distinct batch plans follow row states");
+                    string allReady=adminSnapshot+"\n"+String.Join("\n",InitialSystemSettings.PasswordPolicies.Select(p=>"passwords."+p.Name+"="+InitialSystemSettings.Value(p.Bars)))+
+                        "\nfirewall.Domain=False\nfirewall.Private=False\nfirewall.Public=False\nfirewall.Backup=1"+
+                        "\nsmartscreen.Mode=Отключён политикой\nsmartscreen.Backup=1\nattachments.LowRisk=1"+
+                        "\nfolders.Count=2\nfolders.Checked=6\nfolders.Restricted=0\nfolders.Errors=0\nfolders.Skipped=0\nfolders.Backup=1"+
+                        "\nkiosk.Configured=1\nkiosk.Support=Supported\nkiosk.Backup=1\npower.Maximum=1\npower.Backup=1"+
+                        "\ndesktop.Visible=1\ncertificates.Present=4\ncertificates.Removable=4";
+                    Call(form,"ShowState",allReady.Replace("folders.Backup=1","folders.Backup=0")
+                        .Replace("power.Backup=1","power.Backup=0").Replace("desktop.Visible=1","desktop.Visible=0")
+                        .Replace("certificates.Removable=4","certificates.Removable=0").Replace("kiosk.Support=Supported","kiosk.Support=Unavailable")
+                        + "\npower.Scheme=Максимальная производительность");
+                    grid.CurrentCell=byGroup["folders"].Cells[0];
+                    Application.DoEvents();
+                    var mixed=(string[])Call(form,"BatchPlan",true);
+                    var prompt=(string)Call(form,"RollbackPrompt",(object)mixed);
+                    Check(mixed.SequenceEqual(new[]{"passwords","firewall","smartscreen"}) && !standard.Enabled &&
+                        Field<BrandButton>(form,"rollbackAll").Enabled,"Single and group actions keep distinct eligibility");
+                    var parts=prompt.Split(new[]{"Будут пропущены"},StringSplitOptions.None);
+                    Check(parts.Length==2 && prompt.Contains("стандартные требования") && prompt.Contains("нет копии исходных прав") &&
+                        prompt.Contains("нет копии исходных настроек") && prompt.Contains("значок уже скрыт") &&
+                        prompt.Contains("откатывается отдельно") && prompt.Contains("нет сертификатов") &&
+                        prompt.Contains("не поддерживает"),"Explicit reasons for all skipped settings");
+                    foreach(var name in groups)
+                    {
+                        var title=Convert.ToString(byGroup[name].Cells[0].Value);
+                        Check(parts[mixed.Contains(name)?0:1].Contains(title) && !parts[mixed.Contains(name)?1:0].Contains(title),
+                            "Each setting appears on the right list only: "+name);
+                    }
+                    Check(Convert.ToString(byGroup["power"].Cells[2].FormattedValue).Contains("нет копии") &&
+                        !Convert.ToString(byGroup["power"].Cells[2].Value).Contains("нет копии"),"Explanations do not alter stored status");
+                    grid.FirstDisplayedScrollingRowIndex=byGroup["passwords"].Index;
+                    Application.DoEvents();
+                    string themeName=dark?"dark":"light";
+                    using(var image=new Bitmap(form.Width,form.Height)){
+                        form.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));
+                        image.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"rollback-settings-"+themeName+".png"));
+                    }
+                    using(var dialog=new BrandMessageDialog(prompt,form.Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2,ThemePalette.Create(dark))){
+                        dialog.Show(form);Application.DoEvents();
+                        Check(dialog.AcceptButton==dialog.CancelButton,"Confirmation defaults to No");
+                        using(var image=new Bitmap(dialog.Width,dialog.Height)){
+                            dialog.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));
+                            image.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"rollback-dialog-"+themeName+".png"));
+                        }
+                        dialog.Close();
+                    }
+                    Call(form,"ShowState","desktop.Visible=1");
+                    Check(((string)Call(form,"RollbackPrompt",(object)(string[])Call(form,"BatchPlan",true))).Contains("состояние не подтверждено"),
+                        "Unknown state is not reported as an unapplied option");
+                    Call(form,"ShowState",allReady);
+                    var readyPrompt=(string)Call(form,"RollbackPrompt",(object)(string[])Call(form,"BatchPlan",true));
+                    Check(readyPrompt.Contains("Ethernet") && readyPrompt.Contains("исходные разрешения") &&
+                        readyPrompt.Split(new[]{"откатывается отдельно"},StringSplitOptions.None).Length==4,
+                        "All warnings and the three individual operations remain in the confirmation");
+                    foreach(var name in groups)
+                    {
+                        grid.CurrentCell=byGroup[name].Cells[0];
+                        Check(!apply.Enabled&&standard.Enabled,"Only rollback for "+name);
+                    }
+                    Check(!Field<BrandButton>(form,"applyAll").Enabled && Field<BrandButton>(form,"rollbackAll").Enabled &&
+                        ((string[])Call(form,"BatchPlan",true)).Length==6,"Ready batch excludes separate operations");
+                    Call(form,"ShowState","admin.EnableLUA=1\npasswords.MinimumPasswordLength=12\nfirewall.Domain=True\nfirewall.Private=True\nfirewall.Public=True"+
+                        "\nsmartscreen.Mode=Включён\nattachments.LowRisk=0\nfolders.Restricted=1\nfolders.Count=1\nfolders.Errors=0"+
+                        "\nkiosk.Configured=0\nkiosk.Support=Supported\npower.Maximum=0\ndesktop.Visible=0\ncertificates.Present=0");
+                    foreach(var name in groups)
+                    {
+                        grid.CurrentCell=byGroup[name].Cells[0];
+                        Check(apply.Enabled&&!standard.Enabled,"Only apply for "+name);
+                        Check(Convert.ToString(byGroup[name].Cells[2].FormattedValue).Contains("Откат недоступен"),
+                            "Reason for unavailable rollback: "+name);
+                    }
+                    Check(Field<BrandButton>(form,"applyAll").Enabled&&!Field<BrandButton>(form,"rollbackAll").Enabled &&
+                        ((string[])Call(form,"BatchPlan",false)).Length==6,"Inactive batch excludes separate operations");
+                    Call(form,"ShowState",allReady.Replace("folders.Backup=1","folders.Backup=0"));
+                    grid.CurrentCell=byGroup["folders"].Cells[0];
+                    Check(!apply.Enabled&&!standard.Enabled,"Legacy grant has no blind rollback");
+                    Call(form,"ShowState","");
+                    foreach(var name in groups)
+                    {
+                        grid.CurrentCell=byGroup[name].Cells[0];
+                        Check(!apply.Enabled&&!standard.Enabled,"Unknown blocks writes for "+name);
+                    }
                     Check(InitialSystemSettingsForm.BatchSystemGroups.SequenceEqual(new[]{"passwords","firewall","smartscreen","folders","power"}),
                         "Bulk elevated settings exclude UAC and kiosk");
                     Check(SystemSettingsPresentation.Status("desktop", WindowsComponents.Parse("desktop.Visible=1")) == "Значок отображается",
                         "Desktop row confirms the system icon setting");
+                    grid.CurrentCell = byGroup["desktop"].Cells[0];
+                    foreach (bool visible in new[] {true,false})
+                    {
+                        Call(form,"FinishDesktopChange",visible,WindowsComponents.Parse("desktop.Visible="+(visible?"1":"0")),null);
+                        var statusText = Field<Label>(form,"Activity").Text;
+                        var summary = Field<DownloadProgressView>(form,"OperationView").Snapshot;
+                        Check(statusText == (visible?"Значок «Этот компьютер» отображается.":"Значок «Этот компьютер» скрыт.") &&
+                            summary.Stage==statusText && summary.Complete && standard.Enabled==visible && apply.Enabled!=visible,
+                            "Desktop status, progress and buttons agree");
+                    }
+                    Call(form,"FinishDesktopChange",true,WindowsComponents.Parse("desktop.Visible=0"),null);
+                    Check(Field<DownloadProgressView>(form,"OperationView").Snapshot.Failed && apply.Enabled && !standard.Enabled,
+                        "Desktop change not confirmed by readback");
+                    Call(form,"FinishDesktopChange",true,WindowsComponents.Parse("desktop.Error=Test"),new InvalidOperationException("test"));
+                    Check(Field<Label>(form,"Activity").Text.Contains("не подтверждено") && !apply.Enabled && !standard.Enabled,
+                        "Desktop read failure blocks both buttons");
                     Call(form,"Lock",true);
                     Check(!Field<BrandButton>(form,"applyButton").Enabled&&!Field<BrandButton>(form,"refresh").Enabled,"Busy blocks actions");
                     var cancel = Field<BrandButton>(form, "cancelOperation");

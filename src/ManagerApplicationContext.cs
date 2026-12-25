@@ -103,7 +103,11 @@ namespace ServiceTool
 
         private static T CreateWindow<T>(Func<T> factory) where T : Form
         {
-            using (PerformanceTrace.Begin("ui.construct." + typeof(T).Name)) return factory();
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            T result = factory();
+            PerformanceTrace.Duration("ui.construct." + result.GetType().Name,
+                (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000 / System.Diagnostics.Stopwatch.Frequency);
+            return result;
         }
 
         private void ShowWindow(Form window)
@@ -118,16 +122,23 @@ namespace ServiceTool
                 if (hub != null && window != hub) WindowPlacement.Center(window, Screen.FromControl(hub).WorkingArea);
                 else WindowPlacement.Constrain(window);
             };
-            using (PerformanceTrace.Begin("ui.show." + window.GetType().Name))
+            string name = window.GetType().Name;
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            PaintEventHandler firstPaint = null;
+            firstPaint = delegate
+            {
+                window.Paint -= firstPaint;
+                PerformanceTrace.Duration("ui.first-paint." + name,
+                    (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000 / System.Diagnostics.Stopwatch.Frequency);
+            };
+            window.Paint += firstPaint;
+            using (PerformanceTrace.Begin("ui.show." + name))
             {
                 window.Show();
                 ActivateWindow(window);
             }
-            if (PerformanceTrace.Enabled)
-            {
-                string name = window.GetType().Name;
+            if (!window.IsDisposed && window.IsHandleCreated)
                 window.BeginInvoke((MethodInvoker)delegate { PerformanceTrace.Mark("ui.message-loop." + name); });
-            }
         }
 
         private void ActivateWindow(Form window)
@@ -164,7 +175,6 @@ namespace ServiceTool
             Form window;
             if (!modules.TryGetValue(typeof(InitialSystemSettingsForm), out window) || window.IsDisposed) return;
             ((InitialSystemSettingsForm)window).LeaveForLauncher();
-            if (CurrentWindow == window && hub != null) hub.RefreshAdminGuideOnReturn();
         }
 
         private bool IsOwnedByModule(Form form)

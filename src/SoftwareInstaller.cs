@@ -100,6 +100,8 @@ namespace ServiceTool
                 foreach (string name in names) foreach (var process in Process.GetProcessesByName(name)) using(process) if (!process.HasExited) throw new InvalidOperationException("Закрой "+app.Name+" перед обновлением. Приложение принудительно не закрывалось");
             }
             if (!install) return new LibraryInstallResult { ExitCode=0,State=LibraryState.Installed,Message="Уже установлена такая же или более новая версия. Установщик пропущен" };
+            if (package.Id == "anydesk" && before.State == LibraryState.Installed && !request.StopAnyDesk)
+                throw new InvalidOperationException("Подтверди обновление AnyDesk. Текущий удалённый сеанс может прерваться.");
             bool printerBefore=package.Id=="anydesk" && AnyDeskPrinter();
             string stage=Path.Combine(Path.GetTempPath(),"BARS.Software."+Guid.NewGuid().ToString("N"));
             var security=new DirectorySecurity(); security.SetAccessRuleProtection(true,false); var user=WindowsIdentity.GetCurrent().User; security.SetOwner(user);
@@ -107,9 +109,7 @@ namespace ServiceTool
             Directory.CreateDirectory(stage,security); string verified=Path.Combine(stage,Path.GetFileName(source));
             try
             {
-                var logRoot = package.Id == "telegram" ? Environment.SpecialFolder.LocalApplicationData :
-                    Environment.SpecialFolder.CommonApplicationData;
-                string reports=Path.Combine(Environment.GetFolderPath(logRoot),@"BARS\Manager\SoftwareLogs"); Directory.CreateDirectory(reports);
+                string reports=ApplicationJournal.InstallerFolder("SoftwareLogs"); Directory.CreateDirectory(reports);
                 string log=Path.Combine(reports,DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+package.Id+"-"+Guid.NewGuid().ToString("N").Substring(0,8)+".log");
                 int code=0;
                 if (install)
@@ -132,8 +132,8 @@ namespace ServiceTool
                             LibraryCancellation.Check();
                             progress("Устанавливаем "+app.Name);
                             var command=Command(package.Id,executable,log,before.State==LibraryState.Installed ? Path.GetDirectoryName(before.Executable) : null);
-                            if(request.StopAnyDesk && before.State==LibraryState.Installed)
-                                code=UpdateRunningAnyDesk(command,before.Executable,progress);
+                            if(package.Id=="anydesk" && before.State==LibraryState.Installed)
+                                code=UpdateRunningAnyDesk(command,before,package,progress);
                             else if(package.Id=="startallback")
                                 code=LibraryProcess.Run(command,progress,null,pids=>FinishStartAllBack(pids,package.Version,log));
                             else code=LibraryProcess.Run(command,progress);
@@ -252,22 +252,34 @@ namespace ServiceTool
             return onlyShell;
         }
 
-        private static int UpdateRunningAnyDesk(ProcessStartInfo command,string executable,Action<string> progress)
+        private static int UpdateRunningAnyDesk(ProcessStartInfo command,SoftwareCheck before,SoftwarePackage package,Action<string> progress)
         {
-            return WithAnyDeskStopped(executable, progress, "обновления", () => LibraryProcess.Run(command, progress));
+            // Only the verified new installer is launched. The installed client may predate the publisher change.
+            ToolsDeployment.SafePath(before.Executable);
+            ValidateAnyDeskServicePath(before.Executable);
+            SoftwareTrust.CheckAnyDeskUpgradeTarget(before.Executable);
+            progress("Штатное обновление AnyDesk "+before.Version+" → "+package.Version+". Установщик проверен.");
+            LibraryCancellation.Check();
+            return LibraryProcess.Run(command, progress);
         }
 
-        internal static T WithAnyDeskStopped<T>(string executable, Action<string> progress, string reason, Func<T> action, bool resettingProfile = false)
+        private static string ValidateAnyDeskServicePath(string executable)
         {
-            ToolsDeployment.SafePath(executable);
-            SoftwareTrust.Signature(executable,SoftwareCatalog.Find("anydesk").Publisher);
             string imagePath;
             using (var config=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\AnyDesk"))
                 imagePath=config==null ? null : Convert.ToString(config.GetValue("ImagePath"));
             string quoted=LibraryPlan.Quote(executable);
             if (imagePath!=null && !new[]{quoted,executable}.Any(prefix =>
                 imagePath.Equals(prefix,StringComparison.OrdinalIgnoreCase) || imagePath.StartsWith(prefix+" ",StringComparison.OrdinalIgnoreCase)))
-                throw new IOException("Служба AnyDesk указывает на другой файл. Остановка отменена.");
+                throw new IOException("Служба AnyDesk указывает на другой файл. Операция отменена.");
+            return imagePath;
+        }
+
+        internal static T WithAnyDeskStopped<T>(string executable, Action<string> progress, string reason, Func<T> action, bool resettingProfile = false)
+        {
+            ToolsDeployment.SafePath(executable);
+            SoftwareTrust.Signature(executable,SoftwareCatalog.Find("anydesk").Publisher);
+            string imagePath=ValidateAnyDeskServicePath(executable);
             using (var service=imagePath==null ? null : new ServiceController("AnyDesk"))
             {
                 bool restart=service!=null && service.Status!=ServiceControllerStatus.Stopped;
@@ -452,8 +464,7 @@ namespace ServiceTool
             if(records.Length!=1)throw new IOException("Неоднозначная регистрация удаления; нужна ручная проверка");var record=records[0];
             string directory=Path.GetDirectoryName(check.Executable);ToolsDeployment.SafePath(directory);
             if(id!="anydesk"&&id!="rudesktop")foreach(string name in id=="notepad"?new[]{"notepad++"}:id=="chrome"?new[]{"chrome"}:new[]{"7zFM","7z"})foreach(var process in Process.GetProcessesByName(name))using(process)if(!process.HasExited)throw new IOException("Закрой "+app.Name+" перед удалением");
-            var logRoot=currentUser ? Environment.SpecialFolder.LocalApplicationData : Environment.SpecialFolder.CommonApplicationData;
-            string logs=Path.Combine(Environment.GetFolderPath(logRoot),@"BARS\Manager\SoftwareLogs");Directory.CreateDirectory(logs);string log=Path.Combine(logs,id+"-remove-"+Guid.NewGuid().ToString("N")+".log");
+            string logs=ApplicationJournal.InstallerFolder("SoftwareLogs");Directory.CreateDirectory(logs);string log=Path.Combine(logs,id+"-remove-"+Guid.NewGuid().ToString("N")+".log");
             bool chromeSetup=id=="chrome"&&!record.Msi;
             var start=chromeSetup ? ChromeRemoval(check.Executable,record,currentUser) : RemovalCommand(id,check.Executable,record.Msi?record.Key:null,log);
             if((id=="rudesktop"||id=="chrome"&&!chromeSetup)&&!LibraryMaintenance.ExactMsiInstalled(record.Key))throw new IOException("Регистрация Windows Installer не подтверждена; удаление не запускалось");

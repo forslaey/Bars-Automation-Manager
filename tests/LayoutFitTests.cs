@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -285,18 +285,18 @@ namespace ServiceTool
                         {
                             var buttons = Children(form).OfType<BrandButton>().ToDictionary(button => button.Text);
                             var systemHeight = buttons["В меню"].Height;
-                            Check(new[] { "Применить", "Откатить", "Проверить", "Применить всё",
-                                "Подключение по Wi-Fi", "Резервное копирование БД", "Откатить всё", "Применить обои", "Часовой пояс", "Отменить действие" }.All(text =>
+                            Check(new[] { "Применить", "Откатить", "Проверить всё", "Применить всё",
+                                "Подключение по Wi-Fi", "Бэкап базы данных", "Откатить всё", "Применить обои", "Часовой пояс", "Отменить действие" }.All(text =>
                                     Math.Abs(buttons[text].Height - systemHeight) <= 1), "Settings actions match the standard footer height");
                             Check(buttons["Применить"].Right < buttons["Откатить"].Left &&
                                 buttons["Откатить"].Right < buttons["Применить всё"].Left &&
                                 buttons["Применить всё"].Right < buttons["Откатить всё"].Left &&
-                                buttons["Откатить всё"].Right < buttons["Проверить"].Left &&
-                                buttons["Применить всё"].Parent == buttons["Проверить"].Parent &&
-                                buttons["Проверить"].Right < buttons["Отменить действие"].Left &&
+                                buttons["Откатить всё"].Right < buttons["Проверить всё"].Left &&
+                                buttons["Применить всё"].Parent == buttons["Проверить всё"].Parent &&
+                                buttons["Проверить всё"].Right < buttons["Отменить действие"].Left &&
                                 buttons["Отменить действие"].Right == buttons["Отменить действие"].Parent.ClientSize.Width &&
-                                buttons["Подключение по Wi-Fi"].Parent == buttons["Резервное копирование БД"].Parent &&
-                                buttons["Подключение по Wi-Fi"].Right < buttons["Резервное копирование БД"].Left,
+                                buttons["Подключение по Wi-Fi"].Parent == buttons["Бэкап базы данных"].Parent &&
+                                buttons["Подключение по Wi-Fi"].Right < buttons["Бэкап базы данных"].Left,
                                 "Batch rollback and Wi-Fi are in their requested positions");
                         }
                         if(form is LibraryManagerForm)

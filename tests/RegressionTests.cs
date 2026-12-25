@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -91,9 +92,15 @@ namespace ServiceTool
                     var remember = (RefreshToggle)typeof(ServiceAccountDialog).GetField("remember", flags).GetValue(dialog);
                     var password = (TextBox)typeof(ServiceAccountDialog).GetField("password", flags).GetValue(dialog);
                     var detail = (Label)typeof(ServiceAccountDialog).GetField("passwordDetail", flags).GetValue(dialog);
-                    Check(account.SelectedIndex == (int)InstallAccountKind.LocalSystem, "Saved NetworkService still opens with LocalSystem selected");
+                    Check(account.SelectedIndex == (int)InstallAccountKind.NetworkService, "The selected identity shows the saved NetworkService");
+                    var user = (ComboBox)typeof(ServiceAccountDialog).GetField("username", flags).GetValue(dialog);
+                    Check(user.Items.Cast<string>().All(name => !WindowsAccountInfo.IsLocalTestAccount(name)),
+                        "Local test identities are excluded from the account list");
+                    Check(WindowsAccountInfo.IsLocalTestAccount(Environment.MachineName + "\\CodexSandboxOffline") &&
+                        !WindowsAccountInfo.IsLocalTestAccount("CompanyDomain\\CodexSandboxOffline"),
+                        "Filtering is restricted to the two exact local sandbox accounts");
                     Check(saved.Account == InstallAccountKind.NetworkService, "Opening dialog does not mutate persisted profile before acceptance");
-                    Check(!remember.Enabled, "Password checkbox is disabled for LocalSystem");
+                    Check(!remember.Enabled, "Password checkbox is disabled for built-in accounts");
                     Check(password.Bottom <= remember.Top && remember.Bottom <= detail.Top, "Password rows do not overlap");
                     foreach (bool enabled in new bool[] { false, true })
                     {
@@ -107,6 +114,19 @@ namespace ServiceTool
                             Check(bitmap.GetPixel(bitmap.Width - 1, bitmap.Height / 2).ToArgb() == palette.Canvas.ToArgb(),
                                 "Enabled and disabled checkbox repaint their complete opaque background in both themes");
                         }
+                    }
+                    account.SelectedIndex = (int)InstallAccountKind.User;
+                    Application.DoEvents();
+                    using (var graphics = detail.CreateGraphics())
+                    {
+                        var ink = TextRenderer.MeasureText(graphics, detail.Text, detail.Font,
+                            new Size(detail.Width, Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+                        Check(detail.Height >= ink.Height, "Both lines of password guidance fit");
+                    }
+                    using (var bitmap = new Bitmap(dialog.Width, dialog.Height))
+                    {
+                        dialog.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+                        bitmap.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "service-account-" + (dark ? "dark" : "light") + ".png"));
                     }
                     dialog.Close();
                 }
@@ -191,11 +211,13 @@ namespace ServiceTool
         private static MainForm CreateCommandFixture(Func<string, string, string, Task<int>> helper)
         {
             var snapshot = new ServiceSnapshot { Complete = true, Warning = "", Entries = new List<ServiceEntry> {
-                new ServiceEntry { Name = "Bars.LabFixture", DisplayName = "Bars.LabFixture", State = "Stopped", StartMode = "Manual" }
+                new ServiceEntry { Name = "Bars.LabFixture", DisplayName = "Bars.LabFixture", State = "Stopped", StartMode = "Manual" },
+                new ServiceEntry { Name = "HttpService", DisplayName = "HttpService", State = "Stopped", StartMode = "Manual" }
             }};
             var form = new MainForm(null, true, () => snapshot, ManagedServiceStore.CreateMemory(),
                 ServiceInstallProfileStore.CreateMemory(), helper);
             Call(form, "AcceptSnapshot", snapshot);
+            Check(Field<List<ServiceEntry>>(form, "managedRows").Exists(row => row.Name == "HttpService"), "HttpService appears without selecting an EXE");
             var grid = Field<DataGridView>(form, "servicesGrid");
             grid.CurrentCell = grid.Rows[0].Cells[0];
             return form;
@@ -219,11 +241,28 @@ namespace ServiceTool
                 form.Show();
                 var operation = (Task)Call(form, "RunServiceCommandAsync", "start", "none");
                 var cancel = Field<Button>(form, "cancelServiceWait");
-                Check(cancel.Visible && !operation.IsCompleted, "Waiting start shows cancellation");
+                Check(!cancel.Visible && !operation.IsCompleted, "Short service waits show no transient button");
+                var offerDeadline = DateTime.UtcNow.AddSeconds(3);
+                while (!cancel.Visible && DateTime.UtcNow < offerDeadline) await Task.Delay(25);
+                Check(cancel.Visible && !operation.IsCompleted, "Prolonged queue wait shows cancellation");
                 cancel.PerformClick();
                 Check(await Task.WhenAny(operation, Task.Delay(2000)) == operation, "Cancel stops waiting for the queue");
                 await operation;
                 Check(form.Visible && !cancel.Visible && queuedDispatches == 0, "Cancel leaves the module usable without dispatching the queued command");
+            }
+
+            using (var form = CreateCommandFixture((_, __, ___) => Task.FromResult(0)))
+            {
+                form.Show();
+                var cancel = Field<Button>(form, "cancelServiceWait");
+                int shown = 0, panelChanges = 0;
+                cancel.VisibleChanged += delegate { if (cancel.Visible) shown++; };
+                foreach (string field in new[] { "chooseButton", "serviceSqlButton", "installProfileButton",
+                    "installButton", "removeButton", "refreshButton", "servicesGrid" })
+                    Field<Control>(form, field).EnabledChanged += delegate { panelChanges++; };
+                await (Task)Call(form, "RunServiceCommandAsync", "startup", "auto");
+                Check(shown == 0 && !cancel.Visible, "Fast startup-mode switch never exposes the cancel button");
+                Check(panelChanges == 0, "Startup-mode switch and catalog read keep unrelated actions stable");
             }
 
             foreach (bool closeLauncher in new[] { false, true })
@@ -276,7 +315,9 @@ namespace ServiceTool
                 foreach (bool dark in new bool[] { false, true })
                 {
                     form.SetTheme(dark, false);
-                    Card card = Field<Label>(form, "fileTitle").Parent.Parent as Card;
+                    Control ancestor = Field<Label>(form, "fileTitle");
+                    while (ancestor != null && !(ancestor is Card)) ancestor = ancestor.Parent;
+                    Card card = ancestor as Card;
                     Check(card != null && Style(card, ControlStyles.ResizeRedraw) && Style(card, ControlStyles.OptimizedDoubleBuffer), "Cards redraw their whole resized rounded outline in both themes");
                     var dirty = new List<Rectangle>();
                     using (var standalone = new Card { Size = new Size(240, 100), BackColor = Field<ThemePalette>(form, "palette").Surface })

@@ -59,7 +59,7 @@ namespace ServiceTool
         private static void LibraryAccess(string root)
         {
             string folder = Directory.CreateDirectory(Path.Combine(root, "libraries")).FullName;
-            string locked = Path.Combine(folder, "DevExpress 8.2.7z"), good = Path.Combine(folder, "DevExpress 22.1.4.7z");
+            string locked = Path.Combine(folder, "DevExpress 15.1.4.7z"), good = Path.Combine(folder, "DevExpress 22.1.4.7z");
             File.WriteAllBytes(locked, Archive);
             File.WriteAllBytes(good, Archive);
             var messages = new List<string>();

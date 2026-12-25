@@ -184,7 +184,7 @@ namespace ServiceTool
                 DataGridView grid = Field<DataGridView>(form, "servicesGrid");
                 var toggle = Field<RefreshToggle>(form, "autoRefreshToggle");
                 var timer = Field<System.Windows.Forms.Timer>(form, "timer");
-                Check(grid.Rows.Count == 4, "First launch discovers system names DK./Bars. case-insensitively");
+                Check(grid.Rows.Count == 5, "First launch discovers DK./Bars. case-insensitively and the supported HttpService");
                 Check(Field<List<ServiceEntry>>(form, "matches").Count == 0, "Automatic discovery does not select a service or install anything");
                 Check(toggle.Checked && timer.Interval == 10000, "Autorefresh defaults to on, interval 10 seconds");
                 typeof(MainForm).GetMethod("UpdateRefreshTimer", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(form, null);

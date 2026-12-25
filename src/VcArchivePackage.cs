@@ -10,22 +10,11 @@ namespace ServiceTool
 {
     internal static class VcArchivePackage
     {
-        private static readonly string LegacyArchivePassword = ReadArchivePassword();
-        internal static string Password { get { return LegacyArchivePassword.Length == 0 ? WorkstationMasterPassword.Read() ?? "" : LegacyArchivePassword; } }
+        internal static string Password { get { return WorkstationMasterPassword.Read() ?? ""; } }
         private static readonly Regex ArchivePattern = new Regex(
             @"^0\.Microsoft Visual C\+\+ 2005-20\d{2} Redistributable (?<version>\d+(?:\.\d+){1,3})\.7z$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private const long MaximumPayload = 512L * 1024 * 1024;
-
-        private static string ReadArchivePassword()
-        {
-            using (var resource = typeof(VcArchivePackage).Assembly.GetManifestResourceStream("BARS.ArchivePassword"))
-            {
-                if (resource == null) return "";
-                using (var reader = new StreamReader(resource))
-                    return reader.ReadToEnd().TrimEnd('\r', '\n');
-            }
-        }
 
         internal static bool Matches(string path)
         {

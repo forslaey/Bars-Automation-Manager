@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -20,7 +20,7 @@ namespace ServiceTool
         readonly Form owner;
         readonly ServiceGrid grid = new ServiceGrid();
         readonly LibraryGridScrollBar scroll = new LibraryGridScrollBar();
-        readonly JournalTextBox journal = new JournalTextBox { Multiline = true, ReadOnly = true };
+        readonly JournalTextBox journal = new JournalTextBox { FollowUpdates = true, Multiline = true, ReadOnly = true };
         readonly BrandButton run, scan, download, back, close, showJournal;
         readonly Label installed;
         readonly Font installedFont;
@@ -32,7 +32,7 @@ namespace ServiceTool
         internal bool Busy { get; private set; }
         internal bool WizardRunning { get { return wizardRunning; } }
         private SqlKeysForm keysWindow;
-        bool closeWhenFinished, extracting, wizardRunning;
+        bool closeWhenFinished, extracting, preparingIso, wizardRunning;
         System.Threading.CancellationTokenSource operation;
         internal bool CanClose(bool exitConfirmed)
         {
@@ -44,7 +44,7 @@ namespace ServiceTool
                 return false;
             }
             if (operation != null) operation.Cancel();
-            if (!extracting) return true;
+            if (!extracting && !preparingIso) return true;
             closeWhenFinished = true;
             return false;
         }
@@ -89,11 +89,13 @@ namespace ServiceTool
             grid.DefaultCellStyle.Padding = new Padding(6, 4, 6, 4);
             grid.ScrollBars = ScrollBars.None;
             grid.TouchScrollingEnabled = true;
-            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Выпуск", FillWeight = 36, SortMode = DataGridViewColumnSortMode.NotSortable });
-            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Имя пакета", FillWeight = 46, SortMode = DataGridViewColumnSortMode.NotSortable });
-            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Состояние", FillWeight = 18, SortMode = DataGridViewColumnSortMode.NotSortable });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Выпуск", FillWeight = ReleaseWeight, SortMode = DataGridViewColumnSortMode.NotSortable });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Имя пакета", FillWeight = PackageWeight, SortMode = DataGridViewColumnSortMode.NotSortable });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Состояние", FillWeight = 100 - ReleaseWeight - PackageWeight, SortMode = DataGridViewColumnSortMode.NotSortable });
             TableIcons.Attach(grid, 0, row => TableIcons.SqlPackage(row.Cells[0].Value as string));
             grid.CellFormatting += FormatPackageCell;
+            grid.SizeChanged += delegate { FitReleaseColumn(); };
+            grid.HandleCreated += delegate { FitReleaseColumn(); };
             grid.ColumnWidthChanged += delegate { if (grid.Rows.Count > 0) grid.AutoResizeRows(); };
             scroll.Dock = DockStyle.Right;
             scroll.Width = 14;
@@ -146,7 +148,7 @@ namespace ServiceTool
             actions.HandleCreated += delegate { fitActions(); };
             run.TextChanged += delegate { fitActions(); };
             DpiChangedAfterParent += delegate { fitActions(); };
-            installed = new Label { Dock = DockStyle.Fill, Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft,
+            installed = new HoverFreeLabel { Dock = DockStyle.Fill, Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true, Font = new Font(Font, FontStyle.Bold) };
             installedFont = installed.Font;
             Controls.Add(installed, 0, 3);
@@ -167,6 +169,7 @@ namespace ServiceTool
             scan.Click += async delegate { await RefreshLocal(softwareFolder()); };
             download.Click += async delegate
             {
+                if (Busy) return;
                 string folder = softwareFolder();
                 string root = String.IsNullOrEmpty(folder) ? BundleFolders.DefaultRoot : Path.GetDirectoryName(folder);
                 using (var dialog = new BundleDownloadForm(root, sqlOnly: true))
@@ -176,7 +179,7 @@ namespace ServiceTool
                 }
                 if (!IsDisposed) await RefreshLocal(softwareFolder());
             };
-            run.Click += async delegate { if(extracting){operation.Cancel();return;}await RunSelected(); };
+            run.Click += async delegate { if(extracting || preparingIso){operation.Cancel();UpdateActions();return;}await RunSelected(); };
             back.Click += delegate { returnToPrograms(); };
             close.Click += delegate { owner.Close(); };
             ApplyTheme(palette);
@@ -185,15 +188,16 @@ namespace ServiceTool
 
         string selectedSoftwareFolder;
         static BrandButton NewButton(string text, bool primary = false) { return new BrandButton { Text = text, Primary = primary }; }
-        void Log(string text) { if(IsDisposed)return;journal.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + text + Environment.NewLine); }
+        void Log(string text) { if(IsDisposed)return;ApplicationJournal.Event("SQL Server и SSMS","sql.log",text);journal.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + text + Environment.NewLine); }
         Item SelectedItem { get { return grid.CurrentRow == null ? null : grid.CurrentRow.Tag as Item; } }
         void UpdateActions()
         {
-            if (scan == null) return;
+            if (IsDisposed || scan == null) return;
             scan.Enabled = download.Enabled = !Busy;
             back.Enabled = !Busy || wizardRunning;
             var item = SelectedItem;
             run.Text=item!=null&&item.Step!=null&&SqlInstallPackages.IsArchive(item.Step.file)?"Распаковать комплект":"Запустить мастер установки";
+            if(preparingIso){run.Text="Отменить подготовку";run.Enabled=operation!=null && !operation.IsCancellationRequested;return;}
             if(extracting){run.Text="Отменить распаковку";run.Enabled=true;return;}
             run.Enabled = !Busy && item != null && item.Step != null && item.Available;
         }
@@ -216,11 +220,37 @@ namespace ServiceTool
             Invalidate(true);
         }
 
+        private float releaseColumnDpi = 96f;
+        private const int CellWrapInset = 8;
+        private const float ReleaseWeight = 36, PackageWeight = 46;
+
+        private void FitReleaseColumn()
+        {
+            if (!grid.IsHandleCreated || grid.ClientSize.Width <= 0) return;
+            using (var graphics = grid.CreateGraphics())
+            {
+                releaseColumnDpi = graphics.DpiX;
+                var style = grid.DefaultCellStyle;
+                var padding = TableIcons.TextPadding(style.Padding, releaseColumnDpi);
+                var font = style.Font ?? grid.Font;
+                int lineWidth = TextRenderer.MeasureText("Management Studio", font, Size.Empty,
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width;
+                int required = lineWidth + padding.Horizontal + CellWrapInset + 2;
+                // Borrow only the width needed for the name and keep the status column's share.
+                float release = Math.Max(ReleaseWeight, Math.Min(43, 100f * required / grid.ClientSize.Width));
+                float package = ReleaseWeight + PackageWeight - release;
+                if (Math.Abs(grid.Columns[0].FillWeight - release) > .01f) grid.Columns[0].FillWeight = release;
+                if (Math.Abs(grid.Columns[1].FillWeight - package) > .01f) grid.Columns[1].FillWeight = package;
+            }
+        }
+
         private void FormatPackageCell(object sender, DataGridViewCellFormattingEventArgs args)
         {
             var value = args.Value as string;
             if (args.RowIndex < 0 || args.ColumnIndex < 0 || args.ColumnIndex > 1 || String.IsNullOrEmpty(value)) return;
-            int width = Math.Max(1, grid.Columns[args.ColumnIndex].Width - args.CellStyle.Padding.Horizontal - 8);
+            if (args.ColumnIndex == 0 && TableIcons.SqlPackage(value) != TableIcon.None)
+                args.CellStyle.Padding = TableIcons.TextPadding(args.CellStyle.Padding, releaseColumnDpi);
+            int width = Math.Max(1, grid.Columns[args.ColumnIndex].Width - args.CellStyle.Padding.Horizontal - CellWrapInset);
             var flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
             var font = args.CellStyle.Font ?? grid.Font;
             if (TextRenderer.MeasureText(value, font, Size.Empty, flags).Width <= width) return;
@@ -263,7 +293,7 @@ namespace ServiceTool
         {
             if (Busy) return;
             Busy = true;
-            UpdateActions();
+            var waiting = new DelayedOperationFeedback(UpdateActions);
             string root = SqlRoot(software);
             operation=new System.Threading.CancellationTokenSource();
             var token=operation.Token;
@@ -293,19 +323,22 @@ namespace ServiceTool
                     return found;
                 });
                 if (IsDisposed||token.IsCancellationRequested) return;
-                grid.Rows.Clear();
-                foreach (var row in rows)
+                using (grid.BatchUpdate())
                 {
-                    var item = row.Item1;
-                    string fileName = item.Step == null ? "" : Path.GetFileName(item.Step.file);
-                    string package = item.Step == null ? "" : fileName + (item.Update ? " / Пакет обновления" : " / Основной пакет");
-                    int index = grid.Rows.Add(Path.GetFileName(item.Folder), package, row.Item2);
-                    grid.Rows[index].Tag = item;
-                    grid.Rows[index].Cells[0].ToolTipText = Path.GetFileName(item.Folder);
-                    grid.Rows[index].Cells[1].ToolTipText = package;
-                    StyleAvailability(grid.Rows[index]);
+                    grid.Rows.Clear();
+                    foreach (var row in rows)
+                    {
+                        var item = row.Item1;
+                        string fileName = item.Step == null ? "" : Path.GetFileName(item.Step.file);
+                        string package = item.Step == null ? "" : fileName + (item.Update ? " / Пакет обновления" : " / Основной пакет");
+                        int index = grid.Rows.Add(Path.GetFileName(item.Folder), package, row.Item2);
+                        grid.Rows[index].Tag = item;
+                        grid.Rows[index].Cells[0].ToolTipText = Path.GetFileName(item.Folder);
+                        grid.Rows[index].Cells[1].ToolTipText = package;
+                        StyleAvailability(grid.Rows[index]);
+                    }
+                    grid.AutoResizeRows();
                 }
-                grid.AutoResizeRows();
                 var installedVersions = await Task.Run(() => SqlInstallPackages.Installed());
                 if (IsDisposed || token.IsCancellationRequested) return;
                 ShowInstalled(installedVersions);
@@ -313,7 +346,7 @@ namespace ServiceTool
             }
             catch(OperationCanceledException){}
             catch (Exception ex) { if (!IsDisposed) Log("Не удалось проверить наборы. " + ex.Message); }
-            finally { operation.Dispose();operation=null;Busy=false;if(!IsDisposed)UpdateActions(); }
+            finally { waiting.Dispose();operation.Dispose();operation=null;Busy=false;if(!IsDisposed)UpdateActions(); }
         }
 
         private void ShowInstalled(string[] versions)
@@ -369,6 +402,8 @@ namespace ServiceTool
             if (Busy || item == null || item.Step == null) return;
 
             bool archive=SqlInstallPackages.IsArchive(item.Step.file);
+            bool iso=String.Equals(Path.GetExtension(item.Step.file),".iso",StringComparison.OrdinalIgnoreCase);
+            preparingIso=iso;
             SetExtractionProgressVisible(archive);
             string progressKey=Guid.NewGuid().ToString("N");
             if(archive)extractionProgress.Report(new TransferProgress{Key=progressKey,Stage="Подготавливаем распаковку…"});
@@ -403,7 +438,7 @@ namespace ServiceTool
                             if (encrypted && master == null && !owner.IsDisposed && !token.IsCancellationRequested)
                             {
                                 using (var settings = new WorkstationPasswordDialog(colors))
-                                    settings.ShowDialog(owner);
+                                    ScopedDialogs.Show(owner, settings);
                                 master = WorkstationMasterPassword.Read();
                             }
                             token.ThrowIfCancellationRequested();
@@ -415,11 +450,19 @@ namespace ServiceTool
                     catch (Exception error) { Log("Не удалось прочитать файл ключей. " + error.Message); }
                     await SqlInstallPackages.RunInInstallerQueue(async () =>
                     {
-                        wizardRunning = true;
+                        wizardRunning = !iso;
                         UpdateActions();
                         try
                         {
-                            SqlInstallPackages.LaunchResult started = await Task.Run(() => SqlInstallPackages.Run(path, token));
+                            SqlInstallPackages.LaunchResult started = await Task.Run(() => SqlInstallPackages.Run(path, token, delegate {
+                                if (!IsDisposed && IsHandleCreated) BeginInvoke((MethodInvoker)delegate {
+                                    if (!Busy || IsDisposed) return;
+                                    if (preparingIso) { preparingIso=false; wizardRunning=true; UpdateActions(); }
+                                });
+                            }));
+                            preparingIso=false;
+                            wizardRunning=true;
+                            if(!IsDisposed) UpdateActions();
                             try
                             {
                                 if (!IsDisposed && !owner.IsDisposed)
@@ -444,7 +487,7 @@ namespace ServiceTool
             }
             catch(OperationCanceledException){if(!IsDisposed){if(archive)FinishExtraction("Распаковка отменена.",cancelled:true);Log("Действие отменено.");}}
             catch (Exception ex) { if(!IsDisposed){if(archive)FinishExtraction("Не удалось распаковать комплект.",failed:true);Log("Не удалось завершить шаг. " + ex.Message);} }
-            finally { operation.Dispose();operation=null;extracting=false;Busy=false;if(!IsDisposed)UpdateActions(); }
+            finally { operation.Dispose();operation=null;extracting=false;preparingIso=false;Busy=false;if(!IsDisposed)UpdateActions(); }
             if(closeWhenFinished&&!owner.IsDisposed){owner.Close();return;}
             if(archive&&!IsDisposed)await RefreshLocal(Path.GetDirectoryName(Path.GetDirectoryName(item.Folder)));
         }

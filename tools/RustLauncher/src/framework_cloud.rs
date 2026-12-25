@@ -188,12 +188,11 @@ fn download_into(yandex: bool, control: &DownloadControl, cache: &Path) -> io::R
             let link = if yandex {
                 let mut metadata = Vec::new();
                 get(YANDEX, 64 * 1024, &mut metadata, 0, None, |_, _| Ok(()))?;
-                let text = std::str::from_utf8(&metadata).map_err(io::Error::other)?;
-                text.split_once("\"href\"").and_then(|(_, value)| value.trim_start().strip_prefix(':'))
-                    .and_then(|value| value.trim_start().strip_prefix('"')).and_then(|value| value.split_once('"'))
-                    .map(|(url, _)| url.to_owned()).ok_or_else(|| io::Error::other("Яндекс Диск не предоставил ссылку на установщик."))?
+                let json: serde_json::Value = serde_json::from_slice(&metadata).map_err(io::Error::other)?;
+                json.get("href").and_then(|href| href.as_str()).filter(|url| url.starts_with("https://"))
+                    .ok_or_else(|| io::Error::other("Яндекс Диск не предоставил ссылку на установщик."))?.to_owned()
             } else { GOOGLE.to_owned() };
-            get(&link.replace("\\/", "/"), SIZE, &mut file, offset, Some(control), |file, start| {
+            get(&link, SIZE, &mut file, offset, Some(control), |file, start| {
                 file.set_len(start)?;
                 file.seek(SeekFrom::Start(start))?;
                 Ok(())

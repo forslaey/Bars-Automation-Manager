@@ -156,8 +156,9 @@ namespace ServiceTool
             return result.OrderBy(name => name).ToArray();
         }
 
-        static string DiskImage(string path, string script)
+        static string DiskImage(string path, string script, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
             string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\WindowsPowerShell\v1.0\powershell.exe");
             var info = new ProcessStartInfo(powershell, "-NoProfile -NonInteractive -EncodedCommand " +
                 Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes("$ErrorActionPreference='Stop';" + script)))
@@ -166,10 +167,17 @@ namespace ServiceTool
             using (var process = Process.Start(info))
             {
                 var error = process.StandardError.ReadToEndAsync();
-                string output = process.StandardOutput.ReadToEnd();
-                process.WaitForExit();
+                var output = process.StandardOutput.ReadToEndAsync();
+                var clock = Stopwatch.StartNew();
+                while (!process.WaitForExit(200))
+                {
+                    if (!token.IsCancellationRequested && clock.Elapsed < TimeSpan.FromSeconds(60)) continue;
+                    try { process.Kill(); } catch (InvalidOperationException) { }
+                    token.ThrowIfCancellationRequested();
+                    throw new IOException("Windows за минуту не подтвердила состояние образа SQL.");
+                }
                 if (process.ExitCode != 0) throw new IOException("Windows не смогла обработать образ SQL. " + error.GetAwaiter().GetResult().Trim());
-                return output.Trim();
+                return output.GetAwaiter().GetResult().Trim();
             }
         }
 
@@ -184,10 +192,74 @@ namespace ServiceTool
             internal System.Threading.Tasks.Task<int> Completion;
         }
 
-        internal static LaunchResult Run(string path, CancellationToken token)
+        internal static LaunchResult Run(string path, CancellationToken token, Action launching = null)
+        {
+            if (!String.Equals(Path.GetExtension(path), ".iso", StringComparison.OrdinalIgnoreCase))
+                return RunMedia(path, token, token.ThrowIfCancellationRequested);
+            return PrepareCancellable(path, token, (phaseToken, commit, beginWindowsIo) => RunMedia(path, phaseToken, delegate {
+                commit();
+                if (launching != null) launching();
+            }, beginWindowsIo));
+        }
+
+        // Cancellation releases the caller immediately. The worker keeps the image lock
+        // until rollback finishes, so an immediate retry cannot detach someone else's ISO.
+        internal static T PrepareCancellable<T>(string path, CancellationToken token, Func<CancellationToken,Action,Action,T> prepare)
+        {
+            token.ThrowIfCancellationRequested();
+            var result = new System.Threading.Tasks.TaskCompletionSource<T>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            var phase = CancellationTokenSource.CreateLinkedTokenSource(token);
+            phase.CancelAfter(TimeSpan.FromMinutes(2));
+            int state = 0; // 0 preparing, 1 cancelled or expired, 2 committed to launch
+            var stop = phase.Token.Register(delegate {
+                if (Interlocked.CompareExchange(ref state, 1, 0) != 0) return;
+                if (token.IsCancellationRequested) result.TrySetCanceled();
+                else result.TrySetException(new TimeoutException("Время подготовки образа SQL истекло."));
+            });
+            System.Threading.Tasks.Task.Run(delegate
+            {
+                try
+                {
+                    var phaseToken = phase.Token;
+                    phaseToken.ThrowIfCancellationRequested();
+                    string name;
+                    using (var hash = System.Security.Cryptography.SHA256.Create())
+                        name = @"Global\BARS.SqlIso." + BitConverter.ToString(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant()))).Replace("-", "");
+                    using (var gate = new Mutex(false, name))
+                    {
+                        try { while (!gate.WaitOne(100)) phaseToken.ThrowIfCancellationRequested(); }
+                        catch (AbandonedMutexException) { }
+                        try
+                        {
+                            phaseToken.ThrowIfCancellationRequested();
+                            phase.CancelAfter(Timeout.Infinite); // Copying large SQL media has no fixed deadline.
+                            var value = prepare(phaseToken, delegate {
+                                phaseToken.ThrowIfCancellationRequested();
+                                if (Interlocked.CompareExchange(ref state, 2, 0) != 0) throw new OperationCanceledException(phaseToken);
+                            }, () => phase.CancelAfter(TimeSpan.FromMinutes(2)));
+                            result.TrySetResult(value);
+                        }
+                        finally { gate.ReleaseMutex(); }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    if (token.IsCancellationRequested) result.TrySetCanceled();
+                    else result.TrySetException(new TimeoutException("Время подготовки образа SQL истекло."));
+                }
+                catch (Exception ex)
+                {
+                    if (!result.TrySetException(ex)) ApplicationJournal.Failure("SQL Server и SSMS", "sql.iso.cleanup", ex);
+                }
+                finally { stop.Dispose(); phase.Dispose(); }
+            });
+            return result.Task.GetAwaiter().GetResult();
+        }
+
+        private static LaunchResult RunMedia(string path, CancellationToken token, Action commitLaunch, Action beginWindowsIo = null)
         {
             string original = path;
-            bool mounted = false;
+            SqlIsoAttachment attachment = null;
             bool launched = false;
             string stage = null;
             string image = null;
@@ -204,9 +276,14 @@ namespace ServiceTool
                 if (Path.GetExtension(path).Equals(".iso", StringComparison.OrdinalIgnoreCase)) image = path;
                 if (image != null)
                 {
-                    string mountedByManager = DiskImage(image, "$image=Get-DiskImage -ImagePath $env:BARS_SQL_IMAGE;if(!$image.Attached){Mount-DiskImage -ImagePath $env:BARS_SQL_IMAGE | Out-Null;'mounted'}");
-                    mounted = mountedByManager == "mounted";
-                    string drive = DiskImage(image, "(Get-DiskImage -ImagePath $env:BARS_SQL_IMAGE | Get-Volume | Where-Object DriveLetter | Select-Object -First 1).DriveLetter");
+                    if (beginWindowsIo != null) beginWindowsIo();
+                    string alreadyAttached=DiskImage(image,"(Get-DiskImage -ImagePath $env:BARS_SQL_IMAGE).Attached",token);
+                    if (String.Equals(alreadyAttached,"False",StringComparison.OrdinalIgnoreCase))
+                        attachment=SqlIsoAttachment.Mount(image,token);
+                    else if (!String.Equals(alreadyAttached,"True",StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Windows не подтвердила состояние образа SQL.");
+                    token.ThrowIfCancellationRequested();
+                    string drive = DiskImage(image, "(Get-DiskImage -ImagePath $env:BARS_SQL_IMAGE | Get-Volume | Where-Object DriveLetter | Select-Object -First 1).DriveLetter",token);
                     if (drive.Length != 1 || drive[0] < 'A' || drive[0] > 'Z') throw new IOException("У образа нет буквы диска.");
                     path = drive + @":\setup.exe";
                 }
@@ -216,8 +293,10 @@ namespace ServiceTool
                     string arguments=Path.GetFileName(path).StartsWith("vs_SSMS",StringComparison.OrdinalIgnoreCase)
                         ? (File.Exists(Path.Combine(Path.GetDirectoryName(path),"Layout.json"))?"--wait --noWeb":"--wait") : "";
                     token.ThrowIfCancellationRequested();
+                    commitLaunch();
                     Process wizard = LaunchInstaller(path, arguments, Process.Start);
                     launched = true;
+                    if (attachment != null) attachment.KeepForWizard();
                     return new LaunchResult { MountedImage = image, StagingDirectory = stage, Completion = WaitForInstaller(wizard) };
                 }
             }
@@ -228,10 +307,9 @@ namespace ServiceTool
             }
             finally
             {
+                if (attachment != null) attachment.Dispose();
                 if (!launched)
                 {
-                    try { if (mounted) DiskImage(image, "Dismount-DiskImage -ImagePath $env:BARS_SQL_IMAGE | Out-Null"); }
-                    catch (IOException cleanup) { Trace.WriteLine("Не удалось отключить образ SQL. " + cleanup.Message); }
                     if (stage != null) PackageZipExtraction.CleanupFolder(stage, "Не удалось удалить временный набор SQL: ", null);
                 }
             }

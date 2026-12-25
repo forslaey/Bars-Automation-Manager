@@ -219,7 +219,7 @@ namespace ServiceTool
                         var androidPath = package.GetField("AndroidRelative", Hidden);
                         androidPath.SetValue(grid.Rows[0].Tag, "Unavailable.apk");
                         androidPath.SetValue(grid.Rows[1].Tag, "Available.apk");
-                        CheckTable(grid, 0, 1, dark, "Android приложения");
+                        CheckTable(grid, 0, 1, dark, "Приложения для Android");
                     }
                 }
 

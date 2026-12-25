@@ -169,6 +169,7 @@ namespace ServiceTool
             HideThemeSelector();Root.RowStyles[0].Height=60;MinimumSize=new Size(0,0);ClientSize=WindowSize;MinimumSize=SizeFromClientSize(ClientSize);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;
             ReturnToParent = returnToComponents;
             if (ReturnToParent) Back.Text = "Назад";
+            Back.Parent.Padding = new Padding(0, 14, 0, 0);
             preview = previewMode;
             // Telnet/TFTP first: they belong to the small fiLinn/piglet toolset and are checked
             // far more often than the large IIS profile.
@@ -255,10 +256,16 @@ namespace ServiceTool
         private async Task Check()
         {
             if (Busy || preview) return;
-            Scanning = true; CancelRequested = false; Lock(true); Activity.Text = "Проверяем Windows…";
+            Scanning = true; CancelRequested = false; Busy = true;
+            var waiting = new DelayedOperationFeedback(() =>
+            {
+                if (IsDisposed || CancelRequested) return;
+                Lock(true);
+                Activity.Text = "Проверяем Windows…";
+            });
             try { var result = await Execute("features-query", "", ""); if (IsDisposed || CancelRequested) return; RecordFeatureStates(result.Message); if (states.Count == 0) throw new IOException("Windows не вернула список компонентов"); Activity.Text = RestartRequired ? "Для завершения изменений нужна перезагрузка." : "Проверка завершена."; }
             catch (Exception ex) { if (!IsDisposed && !CancelRequested) { states.Clear(); Failure(ex); } }
-            finally { Scanning = false; if (!IsDisposed) Lock(false); }
+            finally { waiting.Dispose(); Scanning = false; if (!IsDisposed) Lock(false); }
         }
         private async Task Apply()
         {

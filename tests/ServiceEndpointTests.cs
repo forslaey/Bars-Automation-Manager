@@ -1,7 +1,31 @@
 using System;using System.Linq;using System.Net;using System.Net.Sockets;using System.Diagnostics;using System.Threading;
 namespace ServiceTool{internal static class ServiceEndpointTests{
-[STAThread]static int Main(string[] args){try{uint pid=(uint)Process.GetCurrentProcess().Id;foreach(var ip in new[]{IPAddress.Loopback,IPAddress.IPv6Loopback}){var server=new TcpListener(ip,0);server.Start();try{int port=((IPEndPoint)server.LocalEndpoint).Port;if(!ServiceEndpoints.Listeners(pid).Any(l=>l.Port==port&&l.Pid==pid))throw new Exception("Native PID/port mismatch "+ip);}finally{server.Stop();}}Console.WriteLine("PASS native IPv4/IPv6 listeners linked to exact PID");StartupPortChecks(pid);MobileChecks();if(!args.Contains("--live"))return 0;var info=ServiceEndpoints.Inspect("DK.Banking.Agent");Console.WriteLine(info.Summary);if(info.Checks.Count>0){foreach(var url in info.Checks){if(!ServiceEndpoints.StillOwns("DK.Banking.Agent",url))throw new Exception("Ownership lost");var result=ServiceProbe.Check(url,CancellationToken.None);if(!result.Message.Contains("Служба отвечает"))throw new Exception(result.Message);Console.WriteLine("PASS discovered Banking address -> HTTP200 Pong: "+url);}}else if(info.Pid==0)Console.WriteLine("SKIP: live Banking agent is not running");else throw new Exception("Running Banking agent has no verified HTTP endpoint");var stopped=ServiceEndpoints.Inspect("DK.Fiscalization.Agent.Atol");if(stopped.Pid==0&&stopped.Checks.Count!=0)throw new Exception("Stopped service has check URL");Console.WriteLine("PASS stopped-service read, no start operation");return 0;}catch(Exception e){Console.WriteLine(e);return 1;}}
+[STAThread]static int Main(string[] args){try{WrapperChildCheck();uint pid=(uint)Process.GetCurrentProcess().Id;foreach(var ip in new[]{IPAddress.Loopback,IPAddress.IPv6Loopback}){var server=new TcpListener(ip,0);server.Start();try{int port=((IPEndPoint)server.LocalEndpoint).Port;if(!ServiceEndpoints.Listeners(pid).Any(l=>l.Port==port&&l.Pid==pid))throw new Exception("Native PID/port mismatch "+ip);}finally{server.Stop();}}Console.WriteLine("PASS native IPv4/IPv6 listeners linked to exact PID");StartupPortChecks(pid);MobileChecks();if(!args.Contains("--live"))return 0;var info=ServiceEndpoints.Inspect("DK.Banking.Agent");Console.WriteLine(info.Summary);if(info.Checks.Count>0){foreach(var url in info.Checks){if(!ServiceEndpoints.StillOwns("DK.Banking.Agent",url))throw new Exception("Ownership lost");var result=ServiceProbe.Check(url,CancellationToken.None);if(!result.Message.Contains("Служба отвечает"))throw new Exception(result.Message);Console.WriteLine("PASS discovered Banking address -> HTTP200 Pong: "+url);}}else if(info.Pid==0)Console.WriteLine("SKIP: live Banking agent is not running");else throw new Exception("Running Banking agent has no verified HTTP endpoint");var stopped=ServiceEndpoints.Inspect("DK.Fiscalization.Agent.Atol");if(stopped.Pid==0&&stopped.Checks.Count!=0)throw new Exception("Stopped service has check URL");Console.WriteLine("PASS stopped-service read, no start operation");return 0;}catch(Exception e){Console.WriteLine(e);return 1;}}
 
+
+private static void WrapperChildCheck()
+{
+    string executable = System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe");
+    using (var child = Process.Start(new ProcessStartInfo(executable, "/d /k")
+    {
+        UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true
+    }))
+    {
+        try
+        {
+            uint parent = (uint)Process.GetCurrentProcess().Id;
+            if (!NssmServiceProcess.FindChildren(parent, executable).Contains((uint)child.Id) ||
+                NssmServiceProcess.FindChildren(parent, executable + ".other").Count != 0)
+                throw new Exception("NSSM child matching must verify native parent PID and executable path");
+            Console.WriteLine("PASS NSSM ownership filter with a real Windows child process");
+        }
+        finally
+        {
+            child.StandardInput.WriteLine("exit");
+            if (!child.WaitForExit(3000)) child.Kill();
+        }
+    }
+}
 
 private static void MobileChecks()
 {

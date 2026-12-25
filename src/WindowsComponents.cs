@@ -28,7 +28,7 @@ namespace ServiceTool
                 "IIS-HttpCompressionStatic", "IIS-ManagementConsole", "IIS-ManagementService", "IIS-WMICompatibility", "IIS-LegacyScripts" } },
             new WindowsComponent { Id = "telnet", Name = "Telnet Client", Group = "Компоненты для fiLinn, piglet", Features = new[] { "TelnetClient" } },
             new WindowsComponent { Id = "tftp", Name = "TFTP Client", Group = "Компоненты для fiLinn, piglet", Features = new[] { "TFTP" } },
-            new WindowsComponent { Id = NetFx3, Name = ".NET Framework 3.5", Group = "Компоненты для DevExpress 8.2 и 13.2.7", Features = new[] { "NetFx3" } }
+            new WindowsComponent { Id = NetFx3, Name = ".NET Framework 3.5", Group = "Компоненты для DevExpress 8.2", Features = new[] { "NetFx3" } }
         };
         internal static string[] Resolve(string ids)
         {
@@ -51,8 +51,14 @@ namespace ServiceTool
             return "@(" + String.Join(",", Resolve(ids).Select(n => "'" + n + "'")) + ")";
         }
         internal static string EnableScript(string ids, string source = "")
+        { return EnableScriptCore(ids, source, false); }
+
+        internal static string EnableLocalScript(string ids, string source = "")
+        { return EnableScriptCore(ids, source, true); }
+
+        private static string EnableScriptCore(string ids, string source, bool localOnly)
         {
-            string offline = "";
+            string offline = localOnly ? " -LimitAccess" : "";
             if (!String.IsNullOrEmpty(source))
             {
                 if (ids != NetFx3) throw new InvalidDataException("Локальный источник выбирается только для .NET Framework 3.5.");
@@ -72,7 +78,7 @@ namespace ServiceTool
                 " -NoRestart; if(@($r | Where-Object { $_.RestartNeeded -eq $true }).Count -gt 0){'" + RestartMarker + "'}";
         }
         // Groups are described for the UI; the underlying profile array keeps stable indices.
-        internal static readonly string[] GroupOrder = { "Компоненты для fiLinn, piglet", "Компоненты для модуля «Отчёты для арендаторов»", "Компоненты для DevExpress 8.2 и 13.2.7" };
+        internal static readonly string[] GroupOrder = { "Компоненты для fiLinn, piglet", "Компоненты для модуля «Отчёты для арендаторов»", "Компоненты для DevExpress 8.2" };
         internal static WindowsComponent[] InGroup(string group)
         {
             return Profiles.Where(p => p.Group == group).ToArray();
@@ -114,7 +120,7 @@ namespace ServiceTool
                         try{process.Kill();}catch(InvalidOperationException){}
                         process.WaitForExit();throw new OperationCanceledException("Проверка настроек отменена");
                     }
-                    if(!cancellableRead && reportDelay.ElapsedMilliseconds >= 1000)
+                    if(!cancellableRead && progress != null && reportDelay.ElapsedMilliseconds >= 1000)
                     {
                         progress(workingMessage);
                         reportDelay.Restart();
@@ -161,7 +167,7 @@ namespace ServiceTool
             return action == "features-query" || action == "software-query" ||
                 action == "initial-settings" && data != null && data.StartsWith("query:", StringComparison.Ordinal);
         }
-        internal static bool Known(string action) { return action == TenantHostsSettings.Action || action == SqlBackupSchedule.Action || action == "initial-settings" || action == "wallpaper-apply" || action == "features-query" || action == "features-enable" || action == "features-disable" || action == "tools-deploy" || action == "tools-deploy-selected" || action == "tools-remove" || action == "system-restart" || action == "software-install" || action == "software-query" || action == "software-remove" || action == "software-access" || action == "anydesk-reset-profile"; }
+        internal static bool Known(string action) { return action == SberbankRegistration.Action || action == TenantHostsSettings.Action || action == SqlBackupSchedule.Action || action == "initial-settings" || action == "wallpaper-apply" || action == "features-query" || action == "features-enable" || action == "features-disable" || action == "tools-deploy" || action == "tools-deploy-selected" || action == "tools-remove" || action == "system-restart" || action == "software-install" || action == "software-query" || action == "software-remove" || action == "software-access" || action == "anydesk-reset-profile"; }
         internal static LibraryInstallResult Execute(string action, string data, string path, Action<string> progress)
         {
             if (!Known(action)) throw new InvalidDataException("Неизвестное действие менеджера");
@@ -180,6 +186,7 @@ namespace ServiceTool
                 if (!acquired) throw new InvalidOperationException("Другая операция менеджера ещё выполняется");
                 try
                 {
+                    if (action == SberbankRegistration.Action) return SberbankRegistration.Run(path, progress);
                     if (action == "initial-settings") return InitialSystemSettings.Run(data,progress);
                     if (action == "wallpaper-apply") return WallpaperProfiles.ApplyPreparedImage(path, data);
                     if (action == "software-remove") return SoftwareMaintenance.Remove(data,progress,path);

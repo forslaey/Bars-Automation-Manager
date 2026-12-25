@@ -1,6 +1,7 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text.RegularExpressions;
 
@@ -73,7 +74,8 @@ namespace ServiceTool
             foreach(string path in new[]{part,metadata,lease})ToolsDeployment.SafePath(path);
             log=log??(_=>{ });
 
-            using(var owner=new FileStream(lease,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None))
+            try {
+            using(var owner=new FileStream(lease,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None,4096,FileOptions.DeleteOnClose))
             {
                 if(trustedDigest && previousPart!=null && File.Exists(previousPart) && !File.Exists(part))
                 {
@@ -129,6 +131,31 @@ namespace ServiceTool
                     }
                 }
             }
+            } finally { CleanupEmptyCache(folder,log); }
+        }
+
+        internal static void CleanupEmptyCache(string folder,Action<string> log)
+        {
+            try {
+                ToolsDeployment.SafePath(folder);
+                if(Directory.Exists(folder)&&!Directory.EnumerateFileSystemEntries(folder).Any())Directory.Delete(folder,false);
+                string parent=Path.GetDirectoryName(folder),name=Path.GetFileName(parent);
+                if(name!=".bars-resume"&&name!=".bars-software-parts")return;
+                ToolsDeployment.SafePath(parent);
+                if(!Directory.Exists(parent))return;
+                foreach(string child in Directory.GetDirectories(parent))
+                {
+                    if(!System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(child),"^[A-Fa-f0-9]{32}$")||Directory.GetLastWriteTimeUtc(child)>DateTime.UtcNow.AddMinutes(-10))continue;
+                    ToolsDeployment.SafePath(child);
+                    var entries=Directory.GetFileSystemEntries(child);
+                    string oldLock=Path.Combine(child,"download.lock");
+                    if(entries.Length==1&&String.Equals(entries[0],oldLock,StringComparison.OrdinalIgnoreCase)&&new FileInfo(oldLock).Length==0)
+                    {using(var stale=new FileStream(oldLock,FileMode.Open,FileAccess.ReadWrite,FileShare.None,4096,FileOptions.DeleteOnClose)){} }
+                    if(!Directory.EnumerateFileSystemEntries(child).Any())Directory.Delete(child,false);
+                }
+                if(!Directory.EnumerateFileSystemEntries(parent).Any())Directory.Delete(parent,false);
+            } catch(IOException e){if(log!=null)log("Временная папка ещё используется: "+e.Message);}
+              catch(UnauthorizedAccessException e){if(log!=null)log("Не удалось удалить пустую временную папку: "+e.Message);}
         }
 
         private static bool Receive(HttpWebResponse response,string part,string metadata,string identity,

@@ -79,10 +79,19 @@ namespace ServiceTool
     internal sealed class FillContentPanel : DeferredContentPanel
     {
         internal DataGridView PreferredTable { get; set; }
+        internal int PreferredVisibleRows { get; set; }
         private Size lastViewport;
         internal bool PreserveScrollOnFocus { get; set; }
         protected override Point ScrollToControl(Control activeControl)
         { return PreserveScrollOnFocus ? AutoScrollPosition : base.ScrollToControl(activeControl); }
+        internal void RevealContent(Control control)
+        {
+            bool preserveFocus = PreserveScrollOnFocus;
+            PreserveScrollOnFocus = false;
+            try { ScrollControlIntoView(control); }
+            finally { PreserveScrollOnFocus = preserveFocus; }
+        }
+
         private readonly Control content;
         private readonly Dictionary<Control,TouchScrollSupport> touchHandlers=new Dictionary<Control,TouchScrollSupport>();
         private void AttachTouch(Control target)
@@ -121,6 +130,7 @@ namespace ServiceTool
         protected override void OnBackColorChanged(EventArgs e){base.OnBackColorChanged(e);UpdateScrollTheme();}
         internal FillContentPanel(Control content)
         {
+            PreferredVisibleRows = 2;
             this.content=content;Dock=DockStyle.Fill;AutoScroll=true;DoubleBuffered=true;
             content.Dock=DockStyle.None;content.Anchor=AnchorStyles.Top|AnchorStyles.Left;Controls.Add(content);
             AttachTouch(this);
@@ -139,7 +149,7 @@ namespace ServiceTool
             if (PreferredTable != null && PreferredTable.IsHandleCreated && lastViewport != ClientSize && VerticalScroll.Visible)
             {
                 int top = PointToClient(PreferredTable.PointToScreen(Point.Empty)).Y;
-                int needed = PreferredTable.ColumnHeadersHeight + 2 * PreferredTable.RowTemplate.Height;
+                int needed = PreferredTable.ColumnHeadersHeight + PreferredVisibleRows * PreferredTable.RowTemplate.Height;
                 if (top >= 0 && top + needed > ClientSize.Height)
                     AutoScrollPosition = new Point(0, -AutoScrollPosition.Y + Math.Min(top, top + needed - ClientSize.Height));
             }

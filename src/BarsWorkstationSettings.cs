@@ -11,6 +11,11 @@ namespace ServiceTool
         internal static string Read(string name, string profile = null, System.Security.Cryptography.RSA verifier = null)
         {
             if (name == RemotePassword) return WorkstationMasterPassword.Read(profile, verifier);
+            if (name == CatalogPassword)
+            {
+                string password = WorkstationMasterPassword.ReadCatalogPassword(profile, verifier);
+                if (!String.IsNullOrEmpty(password)) return password;
+            }
             string configured = Environment.GetEnvironmentVariable(name) ??
                 Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine);
             if (!String.IsNullOrEmpty(configured)) return configured;

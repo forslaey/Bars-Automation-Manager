@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace ServiceTool
@@ -18,7 +20,23 @@ namespace ServiceTool
 
         private sealed class PackageWindow : BarsPackagesForm
         {
-            internal PackageWindow(bool services, string source) : base(services, source) { }
+            private readonly bool services;
+            internal bool BlockNextRead;
+            internal int Reads;
+            internal PackageWindow(bool services, string source) : base(services, source) { this.services = services; }
+
+            protected override IEnumerable<string> ReadLocalPackagePaths(string path, CancellationToken token)
+            {
+                Interlocked.Increment(ref Reads);
+                if (BlockNextRead)
+                {
+                    BlockNextRead = false;
+                    if (!token.WaitHandle.WaitOne(5000))
+                        throw new TimeoutException("Test did not cancel its blocked catalog read.");
+                    token.ThrowIfCancellationRequested();
+                }
+                return BarsPackagePaths.LocalFiles(path, services, token);
+            }
         }
 
         private static IEnumerable<Control> Children(Control parent)
@@ -51,6 +69,110 @@ namespace ServiceTool
         {
             var popup = (ToolStripDropDown)popupField.GetValue(combo);
             return popup.Items.OfType<ToolStripControlHost>().SelectMany(item => Children(item.Control)).OfType<ServiceGrid>().Single();
+        }
+
+        private static void Choose(BrandComboBox combo, int row, FieldInfo popupField)
+        {
+            combo.DroppedDown = true;
+            var list = PopupList(combo, popupField);
+            typeof(DataGridView).GetMethod("OnCellClick", BindingFlags.Instance | BindingFlags.NonPublic)
+                .Invoke(list, new object[] { new DataGridViewCellEventArgs(0, row) });
+        }
+
+        private static void PumpUntil(Func<bool> done, string message)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            while (!done() && timer.ElapsedMilliseconds < 5000)
+            {
+                Application.DoEvents();
+                Thread.Sleep(5);
+            }
+            Check(done(), message);
+        }
+
+        private static void CheckPackageTransitions(string fixture, bool services, bool dark, FieldInfo popupField)
+        {
+            const BindingFlags access = BindingFlags.Instance | BindingFlags.NonPublic;
+            using (var form = new PackageWindow(services, fixture))
+            {
+                form.SetTheme(dark, false);
+                var operation = typeof(BarsPackagesForm).GetField("operation", access);
+                typeof(BarsPackagesForm).GetField("bundleRoot", access).SetValue(form, fixture);
+                Func<bool> idle = () => operation.GetValue(form) == null;
+                form.Show();
+                PumpUntil(() => form.Reads > 0 && idle(), "Initial catalog did not finish");
+                var combo = Children(form).OfType<BrandComboBox>().Single();
+                var grid = Children(form).OfType<ServiceGrid>().Single();
+                var cancel = Children(form).OfType<BrandButton>().Single(button => button.Text == "Отменить");
+                var scan = Children(form).OfType<BrandButton>().Single(button => button.Text == "Проверить в сети");
+                var progress = Children(form).OfType<DownloadProgressView>().Single();
+                var originalRow = grid.Rows.Cast<DataGridViewRow>().FirstOrDefault();
+                Check(originalRow != null, "Catalog fixture must show at least one row.");
+                var originalBounds = cancel.Bounds;
+                int flashes = 0, brokenFrames = 0, popupChanges = 0;
+                foreach (var control in new Control[] { combo, scan, cancel })
+                    control.EnabledChanged += delegate { flashes++; };
+                progress.Paint += delegate
+                {
+                    if (progress.Snapshot.Complete && cancel.Enabled) brokenFrames++;
+                };
+                combo.SelectedIndexChanged += delegate { if (combo.DroppedDown) popupChanges++; };
+
+                int reads = form.Reads;
+                Choose(combo, 1, popupField);
+                Check(!cancel.Enabled && scan.Enabled && combo.Enabled, form.Text + " flashed on commit");
+                PumpUntil(idle, "Fast source switch did not finish");
+                Application.DoEvents();
+                Check(flashes == 0 && brokenFrames == 0 && popupChanges == 0 && combo.SelectedIndex == 1 &&
+                    cancel.Bounds == originalBounds && form.Reads == reads + 1 && progress.Snapshot.Complete,
+                    form.Text + " published a busy frame for a quick source switch");
+
+                Choose(combo, 1, popupField);
+                Application.DoEvents();
+                Check(form.Reads == reads + 1 && idle() && flashes == 0, form.Text + " checked the same source again");
+
+                form.BlockNextRead = true;
+                Choose(combo, 0, popupField);
+                Check(!cancel.Enabled && !idle(), "The button must wait while a real read is already running");
+                PumpUntil(() => cancel.Enabled, "A long source change must allow cancellation");
+                Check(!progress.Snapshot.Complete && !scan.Enabled && cancel.Bounds == originalBounds &&
+                    originalRow == grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(),
+                    "A long source change must preserve the preceding rows and button positions");
+                cancel.PerformClick();
+                PumpUntil(idle, "Cancelling a source change did not release its pending read");
+                Check(!cancel.Enabled && progress.Snapshot.Cancelled && scan.Enabled && combo.Enabled && combo.SelectedIndex == 1 &&
+                    brokenFrames == 0 && popupChanges == 0 && originalRow == grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(),
+                    "Cancel must restore the previous source and table");
+                Console.WriteLine("PASS {0}: quick choice, repeated choice, long read and cancel, dark={1}", form.Text, dark);
+            }
+        }
+
+        private static void CheckPassiveSelection(Form form, BrandComboBox combo, FieldInfo popupField)
+        {
+            int oldIndex = combo.SelectedIndex;
+            int nextIndex = oldIndex == 0 ? 1 : 0;
+            var buttons = Children(form).OfType<BrandButton>().Where(button => button.Visible).ToArray();
+            var states = buttons.ToDictionary(button => button, button => button.Enabled);
+            var positions = buttons.ToDictionary(button => button, button => button.Bounds);
+            var transitions = buttons.ToDictionary(button => button, button => 0);
+            EventHandler observe = (sender, args) => transitions[(BrandButton)sender]++;
+            foreach (var button in buttons) button.EnabledChanged += observe;
+            try
+            {
+                Choose(combo, nextIndex, popupField);
+                Application.DoEvents();
+                Check(combo.SelectedIndex == nextIndex && !combo.DroppedDown, form.Text + " did not commit its selection");
+                foreach (var button in buttons)
+                    Check(button.Bounds == positions[button] &&
+                        transitions[button] == (states[button] == button.Enabled ? 0 : 1),
+                        form.Text + " flashed or moved a button during selection: " + button.AccessibleName + " " +
+                        button.Text + ", bounds " + positions[button] + " → " + button.Bounds +
+                        ", enabled " + states[button] + " → " + button.Enabled + ", events " + transitions[button]);
+            }
+            finally
+            {
+                foreach (var button in buttons) button.EnabledChanged -= observe;
+            }
         }
 
         private static void CheckRapidInput(ThemePalette palette, FieldInfo popupField)
@@ -130,12 +252,28 @@ namespace ServiceTool
             try
             {
                 Directory.CreateDirectory(fixture);
+                string executable = Path.Combine(fixture, "Bars.Fixture.exe");
+                using (var stub = new BinaryWriter(File.Create(executable)))
+                {
+                    stub.BaseStream.SetLength(BarsReleaseCatalog.MinimumProgramBytes);
+                    stub.Write((ushort)0x5a4d);
+                    stub.BaseStream.Position = 60;
+                    stub.Write(64);
+                    stub.Write(0x4550);
+                }
+                string archive = Path.Combine(fixture, "Bars.Fixture.Service.zip");
+                if (!File.Exists(archive))
+                    using (var zip = new ZipArchive(File.Create(archive), ZipArchiveMode.Create))
+                    using (var content = new StreamWriter(zip.CreateEntry("fixture.txt").Open()))
+                        content.WriteLine("Inert catalog fixture");
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 foreach (bool dark in new[] { false, true })
                 {
                     var colors = ThemePalette.Create(dark);
                     CheckRapidInput(colors, popupField);
+                    CheckPackageTransitions(fixture, false, dark, popupField);
+                    CheckPackageTransitions(fixture, true, dark, popupField);
                     var dates = new List<LogDateFolder> { new LogDateFolder { Name = "2026.11.04", Date = DateTime.Today } };
                     Func<Form>[] factories = {
                         () => new MainForm(null, true),
@@ -144,6 +282,7 @@ namespace ServiceTool
                         () => new PackageWindow(true, fixture),
                         () => new ToolsDeploymentForm(true),
                         () => new TimeZoneDialog(colors),
+                        () => new SqlBackupEditor(dark, sampleDatabases: true),
                         () => new ServiceAccountDialog(colors, ServiceInstallProfile.Default(Path.Combine(fixture, "Service.exe")), false)
                     };
                     foreach (var factory in factories)
@@ -181,6 +320,8 @@ namespace ServiceTool
                                     throw new InvalidOperationException("Dropdown close changed geometry or selection: " + form.Text);
                                 count++;
                             }
+                            if (!(form is PackageWindow) && combo.Items.Count > 1)
+                                CheckPassiveSelection(form, combo, popupField);
                             if (combo.UseManagedPopup) managed++;
                             else native++;
                         }

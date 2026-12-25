@@ -25,6 +25,10 @@ foreach($ids in @('iis','telnet','tftp','netfx3','iis,telnet,tftp')) {
     Assert-FeatureCommand $disable 'Disable-WindowsOptionalFeature' $false
 }
 $rejected=$false
+$local=$type.GetMethod('EnableLocalScript',$flags).Invoke($null,[object[]]@('netfx3',''))
+Assert-FeatureCommand $local 'Enable-WindowsOptionalFeature' $true
+if($local -notmatch '-LimitAccess'){throw 'Automatic DevExpress prerequisite must never download from Windows Update'}
+$count++
 try {Assert-FeatureCommand 'Disable-WindowsOptionalFeature -Online -FeatureName TelnetClient -All -NoRestart' 'Disable-WindowsOptionalFeature' $false} catch {$rejected=$true}
 if(-not $rejected){throw 'Validator failed to reject the original unsupported parameter'}
 $count++

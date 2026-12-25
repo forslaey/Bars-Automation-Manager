@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -13,10 +13,76 @@ namespace ServiceTool
     internal static class MonitorTests
     {
         [STAThread]
-        private static int Main()
+        private static int Main(string[] args)
         {
             try
             {
+                if (args.Length != 0)
+                {
+                    if (args[0] == "--monitor-fixture-vm") return TestLifecycleInVm();
+                    if (args[0] == "--monitor-admin" || args[0] == "--monitor-service" || args[0] == "--monitor-tray")
+                        return MonitorHost.Run(args);
+                    return 87;
+                }
+                string lockedFile = Path.Combine(Path.GetTempPath(), "bars-monitor-cleanup-" + Guid.NewGuid().ToString("N") + ".exe");
+                try
+                {
+                    File.WriteAllText(lockedFile, "fixture");
+                    var lockHandle = new FileStream(lockedFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    try
+                    {
+                        var deletion = System.Threading.Tasks.Task.Run(() => MonitorHost.DeleteMonitorFile(lockedFile));
+                        Check(!deletion.Wait(350) && File.Exists(lockedFile), "Cleanup waits while the old image is locked");
+                        lockHandle.Dispose();
+                        Check(deletion.Wait(5000) && !File.Exists(lockedFile), "A single cleanup removes the image after it unlocks");
+                    }
+                    finally { lockHandle.Dispose(); }
+                }
+                finally { File.Delete(lockedFile); }
+                Check(MonitorHost.IsMonitorStartup("Bars.ServiceMonitor", null), "Current process registration is removed even if broken");
+                Check(MonitorHost.IsMonitorStartup("Bars.ServiceMonitor.Tray", null), "Current service tray registration is removed");
+                Check(MonitorHost.IsMonitorStartup("Bars.ServiceMonitor.1.11.79", "\"" + Path.Combine(MonitorHost.Local, "Bars.ServiceMonitor.1.11.79.exe") + "\" --monitor-tray"), "Old version startup is removed by owned executable path");
+                Check(!MonitorHost.IsMonitorStartup("AnyDesk", "C:\\Other\\AnyDesk.exe"), "Unrelated startup is preserved");
+                Check(MonitorHost.IsMonitorStartup("Bars.ServiceMonitor.1.11.79", null) &&
+                    MonitorHost.IsMonitorStartup("Bars.ServiceMonitor.1.11.79.exe", null) &&
+                    !MonitorHost.IsMonitorStartup("Bars.ServiceMonitor.Unrelated", null), "Broken versioned registrations are recognized precisely");
+                string fixture = "Software\\BARS-MonitorCleanup-Test-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    using (var root = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(fixture))
+                    {
+                        using (var run = root.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                        { run.SetValue("Bars.ServiceMonitor", "missing"); run.SetValue("Bars.ServiceMonitor.Tray", "missing"); run.SetValue("Other", "keep"); }
+                        using(var run = root.CreateSubKey(@"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"))
+                        {run.SetValue("Bars.ServiceMonitor.1.11.79", "missing");run.SetValue("Other32","keep");}
+                        foreach(string branch in new[]{"Run","Run32"})
+                        using(var approved=root.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\"+branch))
+                        {approved.SetValue("Bars.ServiceMonitor.1.11.79",new byte[]{2,0});approved.SetValue("Bars.ServiceMonitor.Tray",new byte[]{2,0});approved.SetValue("Other",new byte[]{2,0});}
+                        MonitorHost.RemoveStartupRegistrations(root);
+                        MonitorHost.RemoveStartupRegistrations(root);
+                        using (var run = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+                            Check(run.GetValueNames().SequenceEqual(new[] { "Other" }), "Cleanup is complete and repeatable without touching other startup");
+                        using(var run=root.OpenSubKey(@"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"))
+                            Check(run.GetValueNames().SequenceEqual(new[]{"Other32"}),"32-bit startup is cleared without touching other programs");
+                        foreach(string branch in new[]{"Run","Run32"})
+                        using(var approved=root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\"+branch))
+                            Check(approved.GetValueNames().SequenceEqual(new[]{"Other"}),"Orphaned startup display entries are removed");
+                    }
+                    using(var root=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(fixture+"-orphan"))
+                    {
+                        using(var approved=root.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"))
+                            approved.SetValue("Bars.ServiceMonitor.1.11.79",new byte[]{2,0});
+                        MonitorHost.RemoveStartupRegistrations(root);
+                        using(var approved=root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"))
+                            Check(approved.ValueCount==0,"Display entries are removed even when the Run key is absent");
+                    }
+                }
+                finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(fixture, false); Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(fixture+"-orphan", false); }
+                Check(MonitorHost.IsAccessDenied(new NssmAccessDeniedException("fixture")) &&
+                    MonitorHost.IsAccessDenied(new System.ComponentModel.Win32Exception(5)) &&
+                    !MonitorHost.IsAccessDenied(new System.ComponentModel.Win32Exception(2)),
+                    "Elevation applies to Windows access denial regardless of the service wrapper");
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Check(MonitorCatalog.Known("HttpService") && MonitorCatalog.Known("DK.License.Service.Host") &&
@@ -26,6 +92,10 @@ namespace ServiceTool
                 var row = new MonitorItem { Key = "service:fixture", Pid = 42, State = "Running" };
                 MonitorCatalog.Check(row, new MonitorRule { Enabled = true, Maintenance = true }, System.Threading.CancellationToken.None);
                 Check(row.Health == "Обслуживание", "maintenance skips checks");
+                MonitorCatalog.Check(row, new MonitorRule { Enabled = true }, System.Threading.CancellationToken.None,
+                    catalogWarning: "Недоступны данные одной службы");
+                Check(row.Health != "Нет отклика" && row.Detail == "Недоступны данные одной службы",
+                    "An incomplete inventory keeps the row without declaring an outage");
                 Check(MonitorCatalog.RuleFor(new Dictionary<string, MonitorRule>(), row.Key).Enabled, "new services monitored by default");
                 var policy = new Dictionary<string, MonitorRule>
                 {
@@ -70,24 +140,22 @@ namespace ServiceTool
                     Check(bad.Pid == 0, "reused PID is rejected");
                 }
                 foreach (bool dark in new[] { true, false })
-                using (var window = new MonitorWindow(dark))
+                using (var window = new MonitorWindow(dark, preview: true, previewLaunchOperation: caption =>
+                {
+                    if (caption != "Показать в трее") throw new InvalidOperationException("Unexpected launch action.");
+                    throw new InvalidOperationException("Мониторинг не запущен. Сначала запусти службу или процесс.");
+                }))
                 {
                     window.Show();
                     Application.DoEvents();
-                    var end = DateTime.UtcNow.AddSeconds(12);
                     var grid = Walk(window).OfType<ServiceGrid>().Single();
-                    while (grid.Rows.Count == 0 && DateTime.UtcNow < end)
-                    {
-                        Application.DoEvents();
-                        System.Threading.Thread.Sleep(25);
-                    }
                     Check(Walk(window).OfType<BrandButton>().Any(button => button.Text == "Перезапустить"), "manual restart");
                     Check(Walk(window).OfType<BrandCheckBox>().Single(box => box.Text.StartsWith("Принудительный запуск службы при старте Windows", StringComparison.Ordinal)).Checked == false,
                         "automatic recovery starts disabled");
                     var flags = Walk(window).OfType<BrandCheckBox>().ToArray();
                     Check(flags.Length == 3 && flags.Max(flag => flag.Width) - flags.Min(flag => flag.Width) <= 2,
                         "check boxes have equal-width columns");
-                    Check(flags[2].WrapCaption && flags[2].Text.Contains("служба мониторинга не установлена") == !MonitorHost.IsInstalled(), "disabled startup label wraps");
+                    Check(flags[2].WrapCaption && flags[2].Text.Contains("служба мониторинга не установлена"), "disabled startup label wraps");
                     Check(flags[0].Text == "Отслеживать выбранную службу", "Tracking identifies the selected service");
                     Check(flags[1].Text == "Отключить принудительный запуск при старте Windows и постоянное отслеживание",
                         "Maintenance shows the requested wording");
@@ -131,22 +199,13 @@ namespace ServiceTool
                                 var finish = actions.Single(button => button.Text == "Завершить процесс");
                                 Check(!finish.IsExitAction && actions.Single(button => button.IsExitAction) == back,
                                     "Only Back uses the exit palette");
-                                if (!MonitorHost.IsRunning() && !MonitorHost.ProcessTrayRunning())
-                                {
-                                    tray.PerformClick();
-                                    var deadline = DateTime.UtcNow.AddSeconds(5);
-                                    while (!tray.Enabled && DateTime.UtcNow < deadline)
-                                    {
-                                        Application.DoEvents();
-                                        System.Threading.Thread.Sleep(10);
-                                    }
-                                    Check(status.Text.StartsWith("Мониторинг не запущен.") &&
-                                        status.Font.Bold && status.ForeColor == ThemePalette.Create(dark).Danger &&
-                                        !status.Text.EndsWith("."),
-                                        "Showing the tray while stopped produces a bold error");
-                                    Check(!MonitorHost.ProcessTrayRunning() && !MonitorHost.ServiceTrayRunning(),
-                                        "Tray display never starts monitoring");
-                                }
+                                bool processBefore = MonitorHost.ProcessTrayRunning(), serviceTrayBefore = MonitorHost.ServiceTrayRunning();
+                                tray.PerformClick();
+                                Check(status.Text.StartsWith("Мониторинг не запущен.") &&
+                                    status.Font.Bold && status.ForeColor == ThemePalette.Create(dark).Danger && !status.Text.EndsWith("."),
+                                    "Showing the tray while stopped produces a bold error");
+                                Check(processBefore == MonitorHost.ProcessTrayRunning() && serviceTrayBefore == MonitorHost.ServiceTrayRunning(),
+                                    "The stopped-tray fixture leaves the live processes unchanged");
                                 var paired = actions.Where(button => button != back && button != tray).ToArray();
                                 Check(paired.GroupBy(button => button.Parent).All(pair => pair.Count() == 2 &&
                                     pair.Max(button => button.Width) - pair.Min(button => button.Width) <= 1),
@@ -195,8 +254,6 @@ namespace ServiceTool
                     journalClose.PerformClick();
                     Application.DoEvents();
                     Check(journalWindow.IsDisposed, "Journal footer closes the detached window");
-                    var table = MonitorCatalog.Read();
-                    Check(table.All(item => !ServiceDiagnosticRoutes.IsExcluded(item.Path)), "live catalog excludes SyncExternal");
                     string preview = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, dark ? "monitor-dark.png" : "monitor-light.png");
                     using (var picture = new System.Drawing.Bitmap(window.Width, window.Height))
                     {
@@ -205,10 +262,84 @@ namespace ServiceTool
                     }
                     window.Close();
                 }
+                string warning;
+                Check(MonitorCatalog.Read(out warning).All(item => !ServiceDiagnosticRoutes.IsExcluded(item.Path)),
+                    "live catalog excludes SyncExternal");
                 Console.WriteLine("PASS: live service inventory, process identity, worker serialization, maintenance and both UI themes.");
                 return 0;
             }
             catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+
+        private static int TestLifecycleInVm()
+        {
+            Check(Environment.GetEnvironmentVariable("BARS_MONITOR_LIFECYCLE_VM") == "1" &&
+                Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).StartsWith(@"C:\Lab\BarsMonitorLifecycle-",
+                    StringComparison.OrdinalIgnoreCase) && ServiceProbeForm.IsAdministrator(), "Run only in the dedicated, elevated lab.");
+            Check(MonitorHost.CanRunProcess() && !MonitorHost.ProcessTrayRunning() && !MonitorHost.ServiceTrayRunning(),
+                "The VM must start without a monitor service or tray.");
+            Check(!Directory.Exists(MonitorHost.Local) && !Directory.Exists(MonitorHost.Machine),
+                "Use a clean fixture whose monitor folders can be deleted after the test.");
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+                Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            using (var log = ApplicationJournal.Start("monitor-vm-fixture", Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs")))
+            using (var window = new MonitorWindow(true, preview: true))
+            {
+                window.Show();
+                Application.DoEvents();
+                var journal = (TextBox)typeof(MonitorWindow).GetField("journalText", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .GetValue(window);
+                TestVmAction(window, journal, "Показать в трее", MonitorWindow.ShowExistingTray, "Не удалось выполнить действие.", expectFailure: true);
+                TestVmAction(window, journal, "Установить службу", () => MonitorWindow.ChangeService("install"), "Служба мониторинга установлена и запущена.");
+                Check(MonitorHost.IsInstalled() && MonitorHost.IsRunning(), "Real SCM status is running after install.");
+                TestVmAction(window, journal, "Остановить службу", () => MonitorWindow.ChangeService("stop"), "Служба мониторинга остановлена.");
+                Check(MonitorHost.IsInstalled() && !MonitorHost.IsRunning(), "Real SCM status is stopped.");
+                TestVmAction(window, journal, "Запустить службу", () => MonitorWindow.ChangeService("start"), "Служба мониторинга запущена.");
+                Check(MonitorHost.IsInstalled() && MonitorHost.IsRunning(), "Real SCM status is running after start.");
+                MonitorHost.StopTrayAndWait(true);
+                TestVmAction(window, journal, "Показать в трее", MonitorWindow.ShowExistingTray, "Значок мониторинга показан в трее.");
+                Check(MonitorHost.ServiceTrayRunning(), "The real service tray process restarted.");
+                TestVmAction(window, journal, "Удалить службу", () => MonitorWindow.ChangeService("remove"), "Служба мониторинга удалена.");
+                Check(MonitorHost.CanRunProcess() && !MonitorHost.ServiceTrayRunning() && !Directory.Exists(MonitorHost.Machine),
+                    "Service, tray and machine files were removed.");
+                TestVmAction(window, journal, "Запустить процесс", () => MonitorWindow.ChangeProcess(true), "Процесс мониторинга запущен.");
+                Check(MonitorHost.ProcessTrayRunning(), "The real user tray holds its session mutex.");
+                TestVmAction(window, journal, "Показать в трее", MonitorWindow.ShowExistingTray, "Значок мониторинга уже в трее.");
+                TestVmAction(window, journal, "Завершить процесс", () => MonitorWindow.ChangeProcess(false), "Процесс мониторинга завершён.");
+                Check(!MonitorHost.ProcessTrayRunning() && !Directory.Exists(MonitorHost.Local),
+                    "The user process and staged files were removed.");
+                log.Flush();
+                string debug = log.ReadFile(log.FileFor("Мониторинг служб", true, DateTime.Now));
+                Check(debug.Split(new[] { "monitor.action.start" }, StringSplitOptions.None).Length - 1 == 9 &&
+                    debug.Split(new[] { "monitor.action.complete" }, StringSplitOptions.None).Length - 1 == 8 &&
+                    debug.Contains("monitor.action.failure"), "The debug log contains all starts, completions and the stopped-tray error.");
+                window.Close();
+            }
+            Console.WriteLine("PASS: real VM service, process, tray and action/technical journals.");
+            return 0;
+        }
+
+        private static void TestVmAction(MonitorWindow window, TextBox journal, string action,
+            Func<System.Threading.Tasks.Task<string>> perform, string expected, bool expectFailure = false)
+        {
+            int offset = journal.TextLength;
+            var clock = Stopwatch.StartNew();
+            Console.WriteLine("START " + action);
+            var operation = window.RunLaunchOperation(action, perform);
+            while (!operation.IsCompleted && clock.Elapsed < TimeSpan.FromSeconds(55))
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(10);
+            }
+            Check(operation.IsCompleted, "Timed out: " + action);
+            if (!expectFailure || !operation.IsFaulted) operation.GetAwaiter().GetResult();
+            Check(operation.IsFaulted == expectFailure, "Unexpected error status: " + action);
+            string update = journal.Text.Substring(offset);
+            Check(update.Contains("Нажата кнопка «" + action + "»") && update.Contains("«" + action + "». " + expected),
+                action + " journal result: " + update);
+            Console.WriteLine("PASS " + action + " " + clock.ElapsedMilliseconds + " ms");
         }
 
         private static IEnumerable<Control> Walk(Control parent)

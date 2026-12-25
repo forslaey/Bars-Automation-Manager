@@ -87,7 +87,11 @@ namespace ServiceTool
         {
             var backup = Backup.Read(store);
             Guid active = power.Active();
-            if (operation == "query") return Status(power, active, backup);
+            if (operation == "query")
+            {
+                var windows = power as WindowsPower;
+                return Status(power, active, backup, windows == null ? null : windows.ActiveName(active));
+            }
             if (operation == "defaults")
             {
                 if (backup == null) throw new InvalidOperationException("Прежняя схема питания не сохранена.");
@@ -205,9 +209,9 @@ namespace ServiceTool
             return String.IsNullOrWhiteSpace(note) ? status : status + "\nEthernet=" + note.Replace('\r', ' ').Replace('\n', ' ');
         }
 
-        private static string Status(SystemPower power, Guid active, Backup backup)
+        private static string Status(SystemPower power, Guid active, Backup backup, string queriedName = null)
         {
-            string name = power.Name(active);
+            string name = queriedName ?? power.Name(active);
             if (String.IsNullOrWhiteSpace(name)) name = active.ToString();
             name = name.Replace('\r', ' ').Replace('\n', ' ');
             bool maximum = active == Ultimate || IsUltimate(name) || (backup != null && backup.Target == active);
@@ -232,6 +236,25 @@ namespace ServiceTool
                 Check(PowerGetActiveScheme(Root, out value), "Не удалось прочитать активную схему питания");
                 try { return (Guid)Marshal.PtrToStructure(value, typeof(Guid)); }
                 finally { LocalFree(value); }
+            }
+
+            // Only used to display the active plan. Keep the original existence checks for writes.
+            [DllImport("powrprof.dll")]
+            private static extern uint PowerReadFriendlyName(IntPtr root, ref Guid scheme, IntPtr subgroup,
+                IntPtr setting, [Out] byte[] buffer, ref uint size);
+
+            internal string ActiveName(Guid scheme)
+            {
+                try
+                {
+                    var bytes = new byte[2048];
+                    uint length = (uint)bytes.Length;
+                    if (PowerReadFriendlyName(Root, ref scheme, Root, Root, bytes, ref length) != 0 ||
+                        length < 2 || length > bytes.Length || (length & 1) != 0) return null;
+                    string value = Encoding.Unicode.GetString(bytes, 0, (int)length).TrimEnd('\0');
+                    return String.IsNullOrWhiteSpace(value) || value.StartsWith("@", StringComparison.Ordinal) ? null : value;
+                }
+                catch (EntryPointNotFoundException) { return null; }
             }
 
             public string Name(Guid scheme)

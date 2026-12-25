@@ -1,6 +1,6 @@
 # Подпись Менеджера автоматизации Барс
 
-Издатель выпуска 1.11.27 — «Шаклеин Павел Эдуардович». Отпечаток сертификата `8901B18EC0CAF3F66D0A9601E86473FF342664C9`. [Открытый сертификат издателя](signing/Bars-Automation-Manager-CodeSigning.cer)
+Издатель — «Шаклеин Павел Эдуардович». Отпечаток сертификата `8901B18EC0CAF3F66D0A9601E86473FF342664C9`. [Открытый сертификат издателя](signing/Bars-Automation-Manager-CodeSigning.cer)
 
 Сертификат самоподписанный. Целостность файла и метка времени проверяются отдельно от доверия Windows. Автообновление сверяет отпечаток и доверие к издателю в Windows.
 
@@ -11,7 +11,7 @@
 Для проверки готового файла выполни команду из корня репозитория. При необходимости укажи свой путь к EXE.
 
 ```powershell
-.\tools\Test-FileSignature.ps1 -FilePath .\signed\Bars.Automation.Manager.1.11.27.exe -CertificateThumbprint 8901B18EC0CAF3F66D0A9601E86473FF342664C9
+.\tools\Test-FileSignature.ps1 -FilePath .\signed\Bars.Automation.Manager.1.11.118.exe -CertificateThumbprint 8901B18EC0CAF3F66D0A9601E86473FF342664C9
 ```
 
 `SignatureChecked` подтверждает проверку подписи, `Timestamped` — наличие метки времени. `TrustedByWindows` показывает доверие к подписи на этом компьютере. Подписанный EXE прикрепляет к релизу владелец.

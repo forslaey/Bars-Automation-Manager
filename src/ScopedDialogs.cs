@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -21,7 +21,7 @@ namespace ServiceTool
             if(String.IsNullOrWhiteSpace(title))title=folders!=null?"Выбор папки":file is SaveFileDialog?"Сохранение файла":"Выбор файла";
             string start=folders!=null?folders.SelectedPath:file.InitialDirectory;
             using(var picker=new BrandPathDialog(title,start,file==null?null:file.FileName,file==null?null:file.Filter,
-                file==null?null:file.DefaultExt,folders!=null,file is SaveFileDialog,folders!=null&&folders.ShowNewFolderButton||file is SaveFileDialog))
+                file==null?null:file.DefaultExt,folders!=null,file is SaveFileDialog,folders!=null&&folders.ShowNewFolderButton||file is SaveFileDialog,historyScope: owner == null ? "common" : owner.GetType().FullName))
             {
                 if(owner!=null)picker.SetTheme(owner.BackColor.GetBrightness()<.5F,false);
                 var result=Show(owner,picker);
@@ -55,6 +55,7 @@ namespace ServiceTool
             if (owner.IsDisposed || ModuleNavigation.ExitConfirmed) return DialogResult.Cancel;
             if (scopes == null) scopes = new Stack<Scope>();
             var scope = new Scope(owner);
+            Action releaseOwner = ModuleNavigation.LockOwner(owner);
             scopes.Push(scope);
             using (var timer = new Timer { Interval = 30 })
             {
@@ -68,6 +69,7 @@ namespace ServiceTool
                     timer.Stop();
                     Application.EnterThreadModal -= restore;
                     scopes.Pop();
+                    releaseOwner();
                     scope.ReapplyManagedLocks();
                     if (scopes.Count > 0) scopes.Peek().RestoreOtherWindows();
                     if (scope.ResumeExit != null) scope.ResumeExit();

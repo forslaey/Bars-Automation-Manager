@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
@@ -8,18 +8,21 @@ namespace ServiceTool
 {
     internal sealed class InitialSystemSettingsForm : UtilityModuleForm
     {
-        private const int SettingsButtonHeight = 46;
+        private const int SettingsButtonHeight = ModuleNavigation.FooterButtonHeight;
         private readonly bool preview;
-        private bool kioskBackup, kioskAvailable=true, powerBackup, smartScreenBackup, firewallBackup;
+        private bool kioskBackup, kioskAvailable=true, powerBackup, smartScreenBackup, firewallBackup, folderBackup;
         private int removableCertificates;
         private readonly ServiceGrid grid=new ServiceGrid();
         private readonly LibraryGridScrollBar gridScroll=new LibraryGridScrollBar();
-        private readonly JournalTextBox journal=new JournalTextBox();
-        private readonly BrandButton refresh,applyButton,standardButton,wallpaper,applyAll,rollbackAll,wifi,sqlBackup,cancelOperation;
+        private readonly JournalTextBox journal=new JournalTextBox { FollowUpdates = true };
+        private readonly BrandButton refresh,applyButton,standardButton,wallpaper,applyAll,rollbackAll,wifi,sqlBackup,cancelOperation,sberbank;
         private readonly Func<string, Task<LibraryInstallResult>> querySettings;
         private Task settingsCheck = Task.CompletedTask;
+        private TaskCompletionSource<bool> stopStartupWait;
         private bool wallpaperOpen, adminRestartPending, adminRowChosen;
         private readonly AdminSetupGuide adminGuide;
+        private readonly SessionState settingsSession;
+        private bool hasCompletedCheck;
         private AdminGuideAnimation adminGuideAnimation;
         private BrandMessageDialog adminConfirmation;
         private int launcherNavigation;
@@ -36,15 +39,76 @@ namespace ServiceTool
             new[]{"kiosk","Защищённый режим жестов для КСО","Отключает жесты от краёв экрана и центр уведомлений в целях недопущения несанкционированного доступа в систему Windows. Прокрутка внутри программ сохраняется. Актуально для касс самообслуживания."}
         };
 
+        internal sealed class SessionState
+        {
+            private readonly Func<Task<StartupSettingsSnapshot>> start;
+            private Task<StartupSettingsSnapshot> startup;
+            internal Task<StartupSettingsSnapshot> Startup
+            {
+                get { return startup ?? (startup = start == null ? StartupSettingsSnapshot.Start() : start()); }
+            }
+
+            private string[] statuses;
+            private SystemSettingMatch[] matches;
+            private bool kioskBackup, kioskAvailable, powerBackup, smartScreenBackup, firewallBackup, adminRestartPending, folderBackup;
+            private int removableCertificates;
+            private string activity;
+            private TransferProgress progress;
+
+            internal void Save(InitialSystemSettingsForm form)
+            {
+                var cells = form.grid.Rows.Cast<DataGridViewRow>().Select(row => row.Cells[2]).ToArray();
+                statuses = cells.Select(cell => Convert.ToString(cell.Value)).ToArray();
+                matches = cells.Select(cell => cell.Tag is SystemSettingMatch
+                    ? (SystemSettingMatch)cell.Tag : SystemSettingMatch.Unknown).ToArray();
+                kioskBackup = form.kioskBackup;
+                kioskAvailable = form.kioskAvailable;
+                powerBackup = form.powerBackup;
+                smartScreenBackup = form.smartScreenBackup;
+                firewallBackup = form.firewallBackup;
+                folderBackup = form.folderBackup;
+                adminRestartPending = form.adminRestartPending;
+                removableCertificates = form.removableCertificates;
+                activity = form.Activity.Text;
+                progress = form.OperationView.Snapshot;
+            }
+
+            internal bool Restore(InitialSystemSettingsForm form)
+            {
+                if (statuses == null) return false;
+                for (int i = 0; i < statuses.Length; i++)
+                {
+                    var row = form.grid.Rows[i];
+                    row.Cells[2].Value = statuses[i];
+                    form.SetRowMatch(row, matches[i]);
+                }
+                form.kioskBackup = kioskBackup;
+                form.kioskAvailable = kioskAvailable;
+                form.powerBackup = powerBackup;
+                form.smartScreenBackup = smartScreenBackup;
+                form.firewallBackup = firewallBackup;
+                form.folderBackup = folderBackup;
+                form.adminRestartPending = adminRestartPending;
+                form.removableCertificates = removableCertificates;
+                form.Activity.Text = activity;
+                form.OperationView.Report(progress);
+                form.UpdateButtons();
+                return true;
+            }
+
+            internal SessionState(Func<Task<StartupSettingsSnapshot>> start) { this.start = start; }
+        }
+
         // Current-user changes are handled separately in the same apply-all action.
         internal static readonly string[] BatchSystemGroups = { "passwords", "firewall", "smartscreen", "folders", "power" };
         internal InitialSystemSettingsForm(bool previewMode=false, Func<string, Task<LibraryInstallResult>> querySettings=null,
-            Task<StartupSettingsSnapshot> startupSettings=null, AdminSetupGuide adminGuide=null)
+            Task<StartupSettingsSnapshot> startupSettings=null, AdminSetupGuide adminGuide=null, SessionState settingsSession=null)
             :base("Первичные системные настройки",new Size(1080,840))
         {
             FormBorderStyle = FormBorderStyle.Sizable;
             preview = previewMode;
             this.adminGuide = adminGuide;
+            this.settingsSession = settingsSession;
             this.querySettings = querySettings;
             MinimumSize = new Size(620, 460);
             Root.AutoScroll = false;
@@ -83,6 +147,7 @@ namespace ServiceTool
             Body.Controls.Add(slot, 0, 1);
             var actions = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3,
                 Margin = new Padding(0, ModuleNavigation.ActionGap, 0, ModuleNavigation.ActionGap) };
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             actions.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
             actions.RowStyles.Add(new RowStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
             actions.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
@@ -101,18 +166,25 @@ namespace ServiceTool
                 using (var dialog = new TenantHostsDialog(Colors, Log))
                     ScopedDialogs.Show(this, dialog);
             };
-            sqlBackup = Button("Резервное копирование БД", false);
+            sqlBackup = Button("Бэкап базы данных", false);
             sqlBackup.Click += delegate
             {
                 if (Busy || ClosingAfterOperation) return;
                 using (var dialog = new SqlBackupEditor(Colors.Dark, sampleDatabases: preview, allowScheduling: !preview))
                     ScopedDialogs.Show(this, dialog);
             };
+            sberbank = Button("Библиотеки Сбербанка", false);
+            sberbank.Click += async delegate { await RegisterSberbank(); };
             cancelOperation = Button("Отменить действие", false);
-            cancelOperation.Click += delegate { RequestSettingsCancellation(); UpdateButtons(); };
+            cancelOperation.Click += delegate
+            {
+                RequestSettingsCancellation();
+                if (stopStartupWait != null) stopStartupWait.TrySetResult(true);
+                UpdateButtons();
+            };
             applyButton=Button("Применить",true);applyButton.Click+=async delegate{await Apply(SelectedGroup,false);};
             standardButton=Button("Откатить",false);standardButton.Click+=async delegate{await Apply(SelectedGroup,true);};
-            refresh=Button("Проверить",false);refresh.Click+=async delegate{string group = SelectedGroup; if (!String.IsNullOrEmpty(group)) await Check(group);};
+            refresh=Button("Проверить всё",false);refresh.Click+=async delegate{await Check();};
             wallpaper = Button("Применить обои", false);
             wallpaper.Click+=async delegate
             {
@@ -138,11 +210,11 @@ namespace ServiceTool
                             System.IO.Path.Combine(root, "_wallpers");
                         var files = await Task.Run(() => WallpaperForm.Images(wallpaperRoot, category), search.Token);
                         if (IsDisposed || ClosingAfterOperation) return;
-                        var warning = WallpaperForm.Preview(this, Colors, files, QueueWallpaperProfiles);
-                        if (!IsDisposed && !String.IsNullOrEmpty(warning))
+                        var saved = WallpaperForm.Preview(this, Colors, files);
+                        if (!IsDisposed && saved != null)
                         {
-                            Log(warning);
-                            BrandMessageBox.Show(this, warning, "Применить обои", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            Log("Обои применены для текущего пользователя. Обновляем остальные профили в фоне.");
+                            UpdateWallpaperProfilesInBackground(saved);
                         }
                     }
                     catch (OperationCanceledException) { }
@@ -182,7 +254,35 @@ namespace ServiceTool
             };
             ModuleNavigation.FooterWithHeight(selectedActions, false, SettingsButtonHeight,
                 applyButton, standardButton, applyAll, rollbackAll, refresh, cancelOperation);
-            ModuleNavigation.FooterWithHeight(generalActions, false, SettingsButtonHeight, wifi, sqlBackup, wallpaper, timeZone);
+            ModuleNavigation.FooterWithHeight(generalActions, false, SettingsButtonHeight, wifi, sqlBackup, sberbank, wallpaper, timeZone);
+            ModuleNavigation.FitSingleLineCaptions(generalActions);
+            bool actionLayoutPending = false;
+            LayoutEventHandler fitActions = delegate {
+                if (!actions.IsHandleCreated || actionLayoutPending) return;
+                actionLayoutPending = true;
+                actions.BeginInvoke((MethodInvoker)delegate {
+                    try
+                    {
+                        if (actions.IsDisposed || Body.IsDisposed) return;
+                        for (int pass = 0; pass < 2; pass++)
+                        {
+                            int selected = ModuleNavigation.PreferredFooterHeight(selectedActions);
+                            int general = ModuleNavigation.PreferredFooterHeight(generalActions);
+                            actions.RowStyles[0].SizeType = actions.RowStyles[2].SizeType = SizeType.Absolute;
+                            if (actions.RowStyles[0].Height != selected) actions.RowStyles[0].Height = selected;
+                            if (actions.RowStyles[2].Height != general) actions.RowStyles[2].Height = general;
+                            int height = selected + general + (int)Math.Ceiling(actions.RowStyles[1].Height) + actions.Margin.Vertical;
+                            if (Body.RowStyles[2].Height != height) Body.RowStyles[2].Height = height;
+                            Body.PerformLayout(actions, "PreferredSize"); actions.PerformLayout();
+                            selectedActions.PerformLayout(); generalActions.PerformLayout();
+                        }
+                    }
+                    finally { actionLayoutPending = false; }
+                });
+            };
+            actions.Layout += fitActions;
+            selectedActions.Layout += fitActions;
+            generalActions.Layout += fitActions;
             Body.Controls.Add(actions,0,2);
             OperationView = new DownloadProgressView { Dock = DockStyle.Fill, InlineDetails = true, Margin = Padding.Empty };
             Body.Controls.Add(OperationView, 0, 3);
@@ -200,6 +300,15 @@ namespace ServiceTool
                 });
             };
             grid.ColumnWidthChanged += delegate { scheduleRows(); };
+            grid.CellValueChanged += delegate(object sender, DataGridViewCellEventArgs e)
+            {
+                if (e.ColumnIndex == 2) scheduleRows();
+            };
+            grid.CellFormatting += delegate(object sender, DataGridViewCellFormattingEventArgs e)
+            {
+                if (e.ColumnIndex == 2 && e.RowIndex >= 0)
+                    e.Value = DisplayStatus(grid.Rows[e.RowIndex]);
+            };
             Shown += delegate { scheduleRows(); };
             grid.SelectionChanged+=delegate{UpdateButtons();};grid.CurrentCellChanged+=delegate{UpdateButtons();};SetTheme(Colors.Dark,false);UpdateButtons();
             if (adminGuide != null) BindAdminGuide();
@@ -207,7 +316,9 @@ namespace ServiceTool
             {
                 if (preview)
                     foreach (DataGridViewRow row in grid.Rows) row.Cells[2].Value = "Демонстрация. Настройка не проверена.";
-                else if (startupSettings != null) await WaitForStartupSettings(startupSettings);
+                else if (settingsSession != null && settingsSession.Restore(this)) hasCompletedCheck = true;
+                else if (settingsSession != null || startupSettings != null)
+                    await WaitForStartupSettings(startupSettings ?? settingsSession.Startup);
                 else await Check();
             };
         }
@@ -267,13 +378,7 @@ namespace ServiceTool
             };
             adminGuide.Changed += changed;
             Disposed += delegate { adminGuide.Changed -= changed; };
-            bool opened = false;
-            Shown += delegate { opened = true; };
-            Activated += async delegate
-            {
-                changed();
-                if (opened && !Busy && !preview) await adminGuide.Refresh();
-            };
+            Activated += delegate { changed(); };
         }
         private void ConfigureGrid()
         {
@@ -295,34 +400,159 @@ namespace ServiceTool
             if (!grid.IsHandleCreated || grid.ColumnCount < 3) return;
             int height = Math.Max(grid.RowTemplate.MinimumHeight, grid.Font.Height * 2 + grid.DefaultCellStyle.Padding.Vertical + 3);
             foreach (DataGridViewRow row in grid.Rows)
-                for (int i = 0; i < 2; i++)
-                    height = Math.Max(height, TextRenderer.MeasureText(Convert.ToString(row.Cells[i].Value), grid.Font,
+                for (int i = 0; i < 3; i++)
+                    height = Math.Max(height, TextRenderer.MeasureText(i == 2 ? DisplayStatus(row) : Convert.ToString(row.Cells[i].Value), grid.Font,
                         new Size(Math.Max(1, grid.Columns[i].Width - (i == 0
                             ? TableIcons.TextPadding(grid.DefaultCellStyle.Padding, grid.DeviceDpi)
                             : grid.DefaultCellStyle.Padding).Horizontal - 4), Int32.MaxValue),
                         TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height + grid.DefaultCellStyle.Padding.Vertical + 3);
             foreach (DataGridViewRow row in grid.Rows) if (row.Height != height) row.Height = height;
         }
+        private bool keepCheckActions;
+
         private void UpdateButtons()
         {
             if(applyButton==null)return;
             string group = SelectedGroup;
-            bool selected = !Busy && !wallpaperOpen && group.Length != 0;
-            refresh.Enabled = selected;
-            applyAll.Enabled = rollbackAll.Enabled = !Busy && !wallpaperOpen;
-            wifi.Enabled = sqlBackup.Enabled = !Busy && !wallpaperOpen && !ClosingAfterOperation;
+            bool blocked = Busy && !keepCheckActions;
+            bool selected = !blocked && !wallpaperOpen && group.Length != 0;
+            refresh.Enabled = !blocked && !wallpaperOpen;
+            applyAll.Enabled = !Busy && !wallpaperOpen && BatchPlan(false).Length != 0;
+            rollbackAll.Enabled = !Busy && !wallpaperOpen && BatchPlan(true).Length != 0;
+            wifi.Enabled = sqlBackup.Enabled = sberbank.Enabled = !blocked && !wallpaperOpen && !ClosingAfterOperation;
             cancelOperation.Enabled = Busy && !CancelRequested;
             wallpaper.Enabled = !preview && !wallpaperOpen && (!Busy || Scanning) && !ClosingAfterOperation;
-            standardButton.Enabled = selected && CanRollback(group);
-            applyButton.Enabled = selected && (group != "kiosk" || kioskAvailable) &&
-                (group != "certificates" || !Equals(grid.CurrentRow.Cells[2].Value, SystemSettingsPresentation.AllMintsifryCertificates));
+            standardButton.Enabled = selected && !Busy && Eligible(group,true);
+            applyButton.Enabled = selected && !Busy && Eligible(group,false);
+        }
+
+        private bool Eligible(string group,bool rollback)
+        {
+            var row=grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(r=>Equals(r.Tag,group));
+            if(row==null || !(row.Cells[2].Tag is SystemSettingMatch)) return false;
+            var state=(SystemSettingMatch)row.Cells[2].Tag;
+            if(group=="kiosk" && !kioskAvailable) return false;
+            if(group=="folders" && folderBackup) return rollback;
+            if(state==SystemSettingMatch.Unknown) return false;
+            return rollback ? state==SystemSettingMatch.Applied && CanRollback(group)
+                : state==SystemSettingMatch.NotApplied;
+        }
+
+        private string RollbackReason(DataGridViewRow row)
+        {
+            string group = Convert.ToString(row.Tag);
+            if (group == "admin" && adminRestartPending) return "требуется перезагрузка";
+            if (group == "kiosk" && !kioskAvailable) return "Windows не поддерживает этот режим";
+            if (group == "folders" && folderBackup) return "";
+            var state = row.Cells[2].Tag;
+            if (!(state is SystemSettingMatch) || (SystemSettingMatch)state == SystemSettingMatch.Unknown)
+                return "состояние не подтверждено";
+            if ((SystemSettingMatch)state == SystemSettingMatch.NotApplied)
+            {
+                if (group == "desktop") return "значок уже скрыт";
+                if (group == "certificates") return "полный комплект не установлен";
+                if (group == "folders") return "нет копии исходных прав";
+                if (group == "power") return "профиль не применён";
+                if (group == "kiosk") return "режим не применён";
+                if (group == "firewall") return "не все профили отключены";
+                if (group == "passwords") return "не все ограничения сняты";
+                if (group == "smartscreen") return "не все предупреждения отключены";
+                if (group == "admin") return "режим суперадминистратора не применён";
+                return "настройка не применена полностью";
+            }
+            if (CanRollback(group)) return "";
+            if (group == "certificates") return "нет сертификатов, доступных для удаления";
+            if (group == "folders") return "нет копии исходных прав";
+            return "нет копии исходных настроек";
+        }
+
+        private string DisplayStatus(DataGridViewRow row)
+        {
+            string status = Convert.ToString(row.Cells[2].Value);
+            if (row.Cells[2].Tag == null || (Equals(row.Tag, "folders") && !folderBackup &&
+                Equals(row.Cells[2].Tag, SystemSettingMatch.Applied))) return status;
+            string reason = RollbackReason(row);
+            return reason.Length == 0 ? status : status + "\nОткат недоступен — " + reason + ".";
+        }
+
+        private string RollbackPrompt(string[] plan)
+        {
+            var skipped = new List<string>();
+            foreach (var setting in Settings)
+            {
+                string key = setting[0];
+                if (plan.Contains(key)) continue;
+                var row = grid.Rows.Cast<DataGridViewRow>().First(r => Equals(r.Tag, key));
+                string reason = RollbackReason(row);
+                bool separate = key != "desktop" && !BatchSystemGroups.Contains(key);
+                if (separate) reason = reason.Length == 0 ? "откатывается отдельно" : "отдельная операция, " + reason;
+                skipped.Add("• " + setting[1] + " — " + reason + ".");
+            }
+            var warnings = new List<string>();
+            if (plan.Contains("power")) warnings.Add("Возможен короткий перерыв связи Ethernet.");
+            if (plan.Contains("folders")) warnings.Add("Будут восстановлены исходные разрешения.");
+            if (plan.Contains("passwords")) warnings.Add("Для паролей будут заданы стандартные требования.");
+            return "Откатить следующие настройки?\r\n" +
+                String.Join("\r\n", plan.Select(g => "• " + Settings.First(x => x[0] == g)[1])) +
+                (warnings.Count == 0 ? "" : "\r\n\r\n" + String.Join("\r\n", warnings)) +
+                "\r\n\r\nБудут пропущены\r\n" + String.Join("\r\n", skipped);
+        }
+
+        private string[] BatchPlan(bool rollback)
+        {
+            return BatchSystemGroups.Concat(new[]{"desktop"}).Where(g=>Eligible(g,rollback)).ToArray();
+        }
+
+        private async Task RegisterSberbank()
+        {
+            if (Busy || wallpaperOpen || ClosingAfterOperation) return;
+            string folder;
+            string initial = new[] { @"C:\sc552", @"C:\sc5000" }.FirstOrDefault(System.IO.Directory.Exists)
+                ?? System.IO.Path.GetPathRoot(Environment.SystemDirectory);
+            using (var dialog = new BrandPathDialog("Выбери папку программы Сбербанка", initial, null, null, null, true, false, false))
+            {
+                if (ScopedDialogs.Show(this, dialog) != DialogResult.OK) return;
+                folder = dialog.SelectedPath;
+            }
+            if (preview) { Activity.Text = "Тестовый режим. Регистрация не выполняется."; return; }
+            Lock(true);
+            OperationView.BeginOperation("Регистрируем библиотеки Сбербанка…");
+            Log("Регистрация библиотек Сбербанка. Папка: " + folder);
+            try
+            {
+                Action<string> progress = text =>
+                {
+                    Progress(text);
+                    if (!IsDisposed && IsHandleCreated)
+                        try { BeginInvoke((MethodInvoker)delegate { if (!IsDisposed) Log(text); }); }
+                        catch (InvalidOperationException) { }
+                };
+                using (await WindowsOperationQueue.EnterAsync(() => Progress(WindowsOperationQueue.WaitingMessage), () => CancelRequested))
+                using (var session = await Task.Run(() => LibrarySession.Start(() => CancelRequested)))
+                {
+                    Session = session;
+                    var result = await Task.Run(() => session.ExecuteSystem(SberbankRegistration.Action, "", folder, progress));
+                    if (IsDisposed) return;
+                    Log(result.Message);
+                    if (CancelRequested || result.ExitCode == 1602) throw new OperationCanceledException();
+                    bool ok = LibraryPlan.Success(result.ExitCode);
+                    Activity.Text = ok ? "Библиотеки Сбербанка зарегистрированы." : "Регистрация не завершена. Проверь журнал.";
+                    OperationView.FinishOperation(Activity.Text, success: ok, failed: !ok);
+                }
+            }
+            catch (OperationCanceledException) { Log("Регистрация отменена. Уже выполненные изменения могли сохраниться."); FinishCancellation(); }
+            catch (Exception error)
+            {
+                if (!IsDisposed) { Log(error.Message); Activity.Text = "Регистрация не завершена. Проверь журнал."; OperationView.FinishOperation(Activity.Text, failed: true); }
+            }
+            finally { Session = null; if (!IsDisposed) Lock(false); }
         }
 
         private bool CanRollback(string group)
         {
             switch (group)
             {
-                case "folders": return false;
+                case "folders": return folderBackup;
                 case "kiosk": return kioskBackup;
                 case "power": return powerBackup;
                 case "smartscreen": return smartScreenBackup;
@@ -358,6 +588,7 @@ namespace ServiceTool
 
         private void ClearUnverifiedRow(DataGridViewRow row)
         {
+            if (Equals(row.Tag, "folders")) folderBackup = false;
             if (Equals(row.Tag, "certificates")) removableCertificates = 0;
             if (Equals(row.Tag, "smartscreen")) smartScreenBackup = false;
             if (Equals(row.Tag, "firewall")) firewallBackup = false;
@@ -365,15 +596,21 @@ namespace ServiceTool
             SetRowMatch(row, SystemSettingMatch.Unknown);
             if (adminGuide != null && Equals(row.Tag, "admin")) adminGuide.Observe(AdminSetupGuide.AdminValues(null), keepConfirmedOnFailure: true);
         }
-        private void Lock(bool value){if(IsDisposed)return;if(value)CancelRequested=false;if(value&&!Scanning)OperationView.BeginOperation("Применяем настройки…");else if(!value&&(OperationView.Snapshot.Active||Scanning))OperationView.FinishOperation(CancelRequested?"Проверка отменена.":Activity.Text,cancelled:CancelRequested);Busy=value;Back.Enabled=!value||Scanning||ManagerApplicationContext.ActiveContext!=null;UpdateButtons();if(adminGuideAnimation!=null)adminGuideAnimation.Refresh();}
-        protected override bool CancelSettingsOnClose { get { return true; } }
-
-        private Task<string> QueueWallpaperProfiles(string path)
+        private void Lock(bool value)
         {
-            Log("Обои применены для текущего пользователя. Обновляем остальные профили в фоне.");
-            UpdateWallpaperProfilesInBackground(path);
-            return Task.FromResult(String.Empty);
+            if (IsDisposed) return;
+            if (value) CancelRequested = false;
+            if (value && !Scanning) OperationView.BeginOperation("Применяем настройки…");
+            else if (!value && (OperationView.Snapshot.Active || Scanning))
+                OperationView.FinishOperation(CancelRequested ? "Проверка отменена." : Activity.Text, cancelled: CancelRequested);
+            Busy = value;
+            Back.Enabled = !value || Scanning || ManagerApplicationContext.ActiveContext != null;
+            UpdateButtons();
+            if (adminGuideAnimation != null) adminGuideAnimation.Refresh();
+            if (!value && hasCompletedCheck && !CancelRequested && settingsSession != null)
+                settingsSession.Save(this);
         }
+        protected override bool CancelSettingsOnClose { get { return true; } }
 
         private async void UpdateWallpaperProfilesInBackground(string path)
         {
@@ -391,7 +628,7 @@ namespace ServiceTool
         }
 
         protected override bool UseHelperProgress { get { return !Scanning; } }
-        private void Log(string text){if(IsDisposed)return;journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);journal.SelectionStart=journal.TextLength;journal.ScrollToCaret();}
+        private void Log(string text){if(IsDisposed)return;ApplicationJournal.Event(Text,"settings.log",text);journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);journal.SelectionStart=journal.TextLength;journal.ScrollToCaret();}
         private void ShowState(string text)
         { ShowStateCore(text, includeFolders: true); }
 
@@ -415,30 +652,67 @@ namespace ServiceTool
 
         private async Task WaitForStartupSettings(Task<StartupSettingsSnapshot> pending)
         {
-            if (!pending.IsCompleted)
+            using (var limit = new System.Threading.CancellationTokenSource())
+            using (var clock = new Timer { Interval = 250 })
             {
-                Scanning = true;
-                Lock(true);
-                OperationView.BeginOperation("Проверяем настройки Windows…");
-            }
-            try
-            {
-                var snapshot = await pending;
-                if (!IsDisposed && !CancelRequested) ShowStartupSettings(snapshot);
-            }
-            catch (Exception error)
-            {
-                if (IsDisposed || CancelRequested) return;
-                Log("Не удалось получить результаты запуска. " + SystemSettingsPresentation.Error(error.Message));
-                Activity.Text = "Проверка не завершена.";
-                OperationView.FinishOperation(Activity.Text, failed: true);
-            }
-            finally
-            {
-                if (Scanning)
+                var abort = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                bool waiting = !pending.IsCompleted;
+                if (waiting)
                 {
-                    Scanning = false;
-                    Lock(false);
+                    Scanning = true;
+                    Lock(true);
+                    stopStartupWait = abort;
+                    OperationView.BeginOperation("Проверяем настройки Windows…", tasks: 0, showElapsed: true);
+                    clock.Tick += delegate
+                    {
+                        if (IsDisposed || CancelRequested) abort.TrySetResult(true);
+                    };
+                    clock.Start();
+                }
+                try
+                {
+                    if (waiting)
+                    {
+                        var deadline = Task.Delay(TimeSpan.FromSeconds(30), limit.Token);
+                        var completed = await Task.WhenAny(pending, abort.Task, deadline);
+                        if (IsDisposed) return;
+                        if (completed != pending || CancelRequested)
+                        {
+                            bool cancelled = CancelRequested || completed == abort.Task;
+                            string detail;
+                            var partial = StartupSettingsSnapshot.Partial(pending, out detail);
+                            if (partial != null) ShowStartupSettings(partial);
+                            if (detail != null) Log(detail);
+                            Activity.Text = cancelled ? "Ожидание стартовой проверки отменено." :
+                                "Время ожидания стартовой проверки истекло. Можно проверить настройки вручную.";
+                            Log(Activity.Text);
+                            OperationView.FinishOperation(Activity.Text, failed: !cancelled, cancelled: cancelled);
+                            return;
+                        }
+                    }
+                    var snapshot = await pending;
+                    if (IsDisposed || CancelRequested) return;
+                    ShowStartupSettings(snapshot);
+                    hasCompletedCheck = true;
+                }
+                catch (Exception error)
+                {
+                    if (IsDisposed || CancelRequested) return;
+                    Log("Не удалось получить результаты запуска. " + SystemSettingsPresentation.Error(error.Message));
+                    Activity.Text = "Проверка не завершена.";
+                    OperationView.FinishOperation(Activity.Text, failed: true);
+                    hasCompletedCheck = true;
+                }
+                finally
+                {
+                    limit.Cancel();
+                    if (waiting)
+                    {
+                        stopStartupWait = null;
+                        Scanning = false;
+                        Lock(false);
+                    }
+                    else if (!IsDisposed && hasCompletedCheck && settingsSession != null) settingsSession.Save(this);
                 }
             }
         }
@@ -468,7 +742,7 @@ namespace ServiceTool
             }
             else
                 ShowRowState(folderRow, new Dictionary<string, string> { { "folders.Error", snapshot.Folders.Message } });
-            Activity.Text = success ? "Проверка завершена при запуске." : "При запуске часть настроек не проверена. Подробности в журнале.";
+            Activity.Text = success ? "Проверка завершена при запуске." : "Стартовая проверка завершена с ограничениями. Причины указаны в журнале.";
             OperationView.FinishOperation(Activity.Text, success: success, failed: !success);
             UpdateButtons();
         }
@@ -502,12 +776,21 @@ namespace ServiceTool
                 adminRestartPending = adminGuide.State == AdminSetupState.RestartPending;
             }
             string status = SystemSettingsPresentation.Status(group, values, adminRestartPending);
+            if(group=="folders")
+            {
+                folderBackup=values.TryGetValue("folders.Backup",out error) && error=="1";
+                if(!folderBackup && SystemSettingsPresentation.FolderAccessConfirmed(values))
+                    status+=". Нет копии для отката";
+                if(folderBackup && !SystemSettingsPresentation.FolderAccessConfirmed(values))
+                    status+=". Доступно восстановление";
+            }
             row.Cells[2].Value = group == "smartscreen" ? status :
                 status.Replace("\\r", "").Replace("\\n", "; ").Replace("\r\n", "; ").Replace("\r", "; ").Replace("\n", "; ");
             SetRowMatch(row, group == "admin" && adminRestartPending
                 ? SystemSettingMatch.Unknown : SystemSettingsPresentation.Match(group, values));
             Log(Settings.First(s => s[0] == group)[1] + ": " + status.Replace(Environment.NewLine, ". ").Replace("\n", ". "));
             if (values.TryGetValue(group + ".Error", out error)) Log(SystemSettingsPresentation.JournalError(group, error));
+            if (group == "admin" && values.TryGetValue("admin.BootWarning", out error)) Log(error);
             foreach (string detail in SystemSettingsPresentation.Details(group, values)) Log(detail);
         }
         private static void RecordSettingsTimings(string response)
@@ -527,84 +810,58 @@ namespace ServiceTool
                 PerformanceTrace.Duration("settings.scan.powershell-overhead", total - groups);
         }
 
-        private Task Check(string group = null)
+        private Task Check()
         {
             if (Busy || preview || wallpaperOpen) return Task.CompletedTask;
-            settingsCheck = CheckSettings(group);
+            settingsCheck = CheckSettings();
             return settingsCheck;
         }
 
-        private async Task CheckSettings(string group)
+        private async Task CheckSettings()
         {
             Scanning = true;
+            keepCheckActions = true;
             Lock(true);
-            var row = group == null ? null : grid.Rows.Cast<DataGridViewRow>().First(item => Convert.ToString(item.Tag) == group);
-            string checking = row == null ? "Проверяем настройки Windows… Прошло " : "Проверяем выбранную настройку… Прошло ";
-            var elapsed = System.Diagnostics.Stopwatch.StartNew();
-            OperationView.BeginOperation(checking + "00:00:00", tasks: 0);
+            const string checking = "Проверяем настройки Windows…";
+            const string checkingFolders = "Проверяем права папок…";
+            Activity.Text = checking;
+            OperationView.BeginOperation(checking, tasks: 0, showElapsed: true);
             var report = OperationView.OperationReporter;
             bool success = false;
-            using (var clock = new Timer { Interval = 250 })
+            using (new DelayedOperationFeedback(() =>
             {
-                clock.Tick += delegate { if (!IsDisposed) report(checking + elapsed.Elapsed.ToString(@"hh\:mm\:ss")); };
-                clock.Start();
+                if (IsDisposed || CancelRequested) return;
+                keepCheckActions = false;
+                UpdateButtons();
+            }))
+            {
                 try
                 {
-                    if (group == "smartscreen")
+                    success = await ReadOpeningSettings(() =>
                     {
-                        var values = await ReadSmartScreen();
-                        if (IsDisposed || CancelRequested) return;
-                        ShowRowState(row, values);
-                        success = !values.ContainsKey("smartscreen.Error") && !values.ContainsKey("attachments.Error");
-                    }
-                    else if (group == "desktop")
-                    {
-                        var values = await Task.Run(() => InitialSystemSettings.QueryCurrentUserSetting(group));
-                        if (IsDisposed || CancelRequested) return;
-                        ShowRowState(row, values);
-                        success = !values.ContainsKey(group + ".Error");
-                    }
-                    else if (group == "certificates")
-                    {
-                        var result = await Task.Run(() => MintsifryCertificates.Run("query", null));
-                        if (IsDisposed || CancelRequested) return;
-                        var values = WindowsComponents.Parse(result.Message);
-                        ShowRowState(row, values);
-                        UpdateButtons();
-                        success = !values.ContainsKey("certificates.Error");
-                    }
-                    else if (row == null)
-                        success = await ReadOpeningSettings(() => checking = "Проверяем права папок… Прошло ");
-                    else
-                    {
-                        LibraryInstallResult result;
-                        using (PerformanceTrace.Begin("settings.scan.roundtrip"))
-                            result = await (querySettings == null ? Execute("initial-settings", "query:" + group, "") : querySettings(group));
-                        if (IsDisposed || CancelRequested) return;
-                        ShowCheckedRow(row, group, result);
-                        success = true;
-                    }
+                        Activity.Text = checkingFolders;
+                        report(checkingFolders);
+                    });
                     if (IsDisposed || CancelRequested) return;
+                    hasCompletedCheck = true;
                     Activity.Text = success ? "Проверка завершена." : "Проверка не завершена.";
                 }
                 catch (Exception ex)
                 {
                     if (IsDisposed || CancelRequested) return;
-                    if (row == null)
-                    {
-                        foreach (DataGridViewRow item in grid.Rows) ClearUnverifiedRow(item);
-                        Log("Не удалось проверить настройки. " + SystemSettingsPresentation.Error(ex.Message));
-                    }
-                    else ShowRowState(row, new Dictionary<string, string> { { group + ".Error", ex.Message } });
+                    foreach (DataGridViewRow item in grid.Rows) ClearUnverifiedRow(item);
+                    Log("Не удалось проверить настройки. " + SystemSettingsPresentation.Error(ex.Message));
                     Activity.Text = "Проверка не завершена.";
+                    hasCompletedCheck = true;
                 }
                 finally
                 {
+                    keepCheckActions = false;
                     Scanning = false;
                     if (!IsDisposed)
                     {
-                        OperationView.FinishOperation(CancelRequested ? "Проверка отменена." : Activity.Text,
-                            success: success, failed: !success && !CancelRequested, cancelled: CancelRequested);
+                        if (CancelRequested) Activity.Text = "Проверка отменена.";
+                        OperationView.FinishOperation(Activity.Text, success: success, failed: !success && !CancelRequested, cancelled: CancelRequested);
                         Lock(false);
                     }
                 }
@@ -621,20 +878,24 @@ namespace ServiceTool
             ShowRowState(row, values);
         }
 
-        private async Task<bool> ReadOpeningSettings(Action indicateFolders)
+        private Task<bool> ReadOpeningSettings(Action indicateFolders)
         {
-            if (querySettings != null) return await ReadOpeningSettings(querySettings, indicateFolders);
-            using (var session = await Task.Run(() => LibrarySession.Start(() => CancelRequested)))
+            return ReadOpeningSettings(querySettings ?? ReadSettingsInBackground, indicateFolders);
+        }
+
+        private Task<LibraryInstallResult> ReadSettingsInBackground(string group)
+        {
+            return Task.Run(() =>
             {
-                Session = session;
+                var previous = LibraryCancellation.Current;
+                LibraryCancellation.Current = () => CancelRequested;
                 try
                 {
-                    if (CancelRequested) session.Cancel();
-                    return await ReadOpeningSettings(group => Task.Run(() =>
-                        session.ExecuteSystem("initial-settings", "query:" + group, "", ignored => { })), indicateFolders);
+                    LibraryCancellation.Check();
+                    return StartupSettingsSnapshot.ReadSettings(group);
                 }
-                finally { Session = null; }
-            }
+                finally { LibraryCancellation.Current = previous; }
+            });
         }
 
         private async Task<bool> ReadOpeningSettings(Func<string, Task<LibraryInstallResult>> fetch, Action indicateFolders)
@@ -649,7 +910,8 @@ namespace ServiceTool
                 if (IsDisposed || CancelRequested) return false;
                 if (!LibraryPlan.Success(fast.ExitCode)) throw new System.IO.IOException(fast.Message);
                 if (PerformanceTrace.Enabled) RecordSettingsTimings(fast.Message);
-                ShowStateCore(fast.Message, includeFolders: false);
+                ShowStateCore(fast.Message, includeFolders: false, readCurrentUser: querySettings != null);
+                success &= !WindowsComponents.Parse(fast.Message).Keys.Any(key => key.EndsWith(".Error", StringComparison.OrdinalIgnoreCase));
             }
             catch (Exception error)
             {
@@ -669,6 +931,8 @@ namespace ServiceTool
                     folders = await fetch("folders");
                 if (IsDisposed || CancelRequested) return false;
                 ShowCheckedRow(folderRow, "folders", folders);
+                string folderErrors;
+                success &= WindowsComponents.Parse(folders.Message).TryGetValue("Errors", out folderErrors) && folderErrors == "0";
             }
             catch (Exception error)
             {
@@ -882,9 +1146,25 @@ namespace ServiceTool
             }
         }
 
+        private void FinishDesktopChange(bool visible, IDictionary<string,string> values, Exception failure)
+        {
+            var row = grid.Rows.Cast<DataGridViewRow>().First(r => Equals(r.Tag, "desktop"));
+            ShowRowState(row, values);
+            var match = SystemSettingsPresentation.Match("desktop", values);
+            bool confirmed = failure == null && match == (visible ? SystemSettingMatch.Applied : SystemSettingMatch.NotApplied);
+            if (failure != null) Log("Ошибка изменения значка «Этот компьютер». " + failure.Message);
+            Activity.Text = confirmed
+                ? (visible ? "Значок «Этот компьютер» отображается." : "Значок «Этот компьютер» скрыт.")
+                : "Изменение значка «Этот компьютер» не подтверждено. Проверь журнал.";
+            Log(Activity.Text);
+            OperationView.FinishOperation(Activity.Text, success: confirmed, failed: !confirmed);
+            UpdateButtons();
+            if (settingsSession != null && hasCompletedCheck) settingsSession.Save(this);
+        }
+
         private async Task Apply(string group,bool defaults)
         {
-            if (Busy || preview || wallpaperOpen || string.IsNullOrEmpty(group) || (defaults && !CanRollback(group))) return;
+            if (Busy || preview || wallpaperOpen || string.IsNullOrEmpty(group) || !Eligible(group,defaults)) return;
             int navigation = launcherNavigation;
             if (group == "certificates")
             {
@@ -898,13 +1178,11 @@ namespace ServiceTool
             }
             if (group == "desktop")
             {
-                try
-                {
-                    DesktopComputerIcon.Change(!defaults);
-                    ShowRowState(grid.Rows.Cast<DataGridViewRow>().First(row => Convert.ToString(row.Tag) == group),
-                        new Dictionary<string, string> { { "desktop.Visible", defaults ? "0" : "1" } });
-                }
-                catch (Exception error) { Log("Не удалось изменить видимость значка «Этот компьютер». " + error.Message); }
+                OperationView.BeginOperation("Изменяем значок «Этот компьютер»", animated: false);
+                Exception failure = null;
+                try { DesktopComputerIcon.Change(!defaults); }
+                catch (Exception error) { failure = error; }
+                FinishDesktopChange(!defaults, InitialSystemSettings.QueryCurrentUserSetting("desktop"), failure);
                 return;
             }
             string warning=defaults?"Применить стандартные значения Windows в этой группе? Это не восстановление прежней конфигурации.":"Применить выбранные настройки Windows?";
@@ -915,7 +1193,8 @@ namespace ServiceTool
             if (group == "power") warning += "\r\nПри перезапуске проводного адаптера Ethernet сеть может ненадолго отключиться.";
             if(group=="admin")warning+="\r\nДействующие администраторы смогут запускать программы с полными правами без подтверждения. Потребуется перезагрузка.";
             if(group=="folders")warning+="\r\nПолный доступ группе Пользователи, Администраторам и SYSTEM: существующие папки DataKrat и Bars в корне локальных дисков, включая вложенные файлы. Пользователи смогут заменять программы и изменять разрешения. Существующие запреты не удаляются. Ссылки и неподдерживаемые файловые системы пропускаются.";
-            if(group=="folders")
+            if(group=="folders" && defaults) warning="Восстановить исходные разрешения DataKrat и Bars из копии этого компьютера? При конфликте с более поздними изменениями восстановление остановится.";
+            if(group=="folders" && !defaults)
             {
                 Lock(true);
                 try { warning += await Task.Run(() => DescribeAffectedServices()); }
@@ -945,11 +1224,11 @@ namespace ServiceTool
             Lock(true);bool offer=false;
             try
             {
-                Log(Settings.First(s=>s[0]==group)[1]+": "+(defaults?((group=="kiosk"||group=="power"||group=="firewall")?"восстанавливаем прежние настройки…":"возвращаем стандартные настройки…"):"применяем выбранные настройки…"));
+                Log(Settings.First(s=>s[0]==group)[1]+": "+(defaults?((group=="kiosk"||group=="power"||group=="firewall"||group=="folders")?"восстанавливаем прежние настройки…":"возвращаем стандартные настройки…"):"применяем выбранные настройки…"));
                 var steps = new List<string[]>();
                 if (group == "firewall") steps.Add(new[] { "initial-settings", "query:firewall", "" });
                 steps.Add(new[] { "initial-settings", (defaults ? "defaults:" : "apply:") + group, "" });
-                steps.Add(new[] { "initial-settings", "query:all", "" });
+                steps.Add(new[] { "initial-settings", group == "admin" ? "query:admin" : "query:all", "" });
                 Action<int, LibraryInstallResult> observeAdmin = null;
                 if (currentGuide != null)
                 {
@@ -983,17 +1262,19 @@ namespace ServiceTool
                 bool checkedState = LibraryPlan.Success(verification.ExitCode);
                 offer = applied && first.Reboot;
                 if (group == "admin" && offer) adminRestartPending = true;
-                var values = WindowsComponents.Parse(verification.Message);
+                var values = group == "admin" ? AdminSetupGuide.AdminValues(verification) : WindowsComponents.Parse(verification.Message);
                 bool confirmed = applied && checkedState && !values.ContainsKey(group + ".Error");
                 string ethernetNote;
                 if (group == "power" && WindowsComponents.Parse(first.Message).TryGetValue("Ethernet", out ethernetNote))
                     Log(ethernetNote);
-                if (checkedState) ShowState(verification.Message);
+                if (checkedState && group == "admin")
+                    ShowRowState(grid.Rows.Cast<DataGridViewRow>().First(item => Equals(item.Tag, group)), values);
+                else if (checkedState) ShowState(verification.Message);
                 else
                 {
                     DataGridViewRow row = grid.Rows.Cast<DataGridViewRow>().First(item => Convert.ToString(item.Tag) == group);
                     ClearUnverifiedRow(row);
-                    Log("Не удалось перепроверить настройки. " + SystemSettingsPresentation.Error(verification.Message));
+                    Log("Не удалось перепроверить настройки. " + SystemSettingsPresentation.JournalError(group, verification.Message));
                 }
                 if (!applied) Log("Настройки применены не полностью. " + SystemSettingsPresentation.JournalError(group, first.Message));
                 if (checkedState && (applied || group == "firewall"))
@@ -1041,25 +1322,22 @@ namespace ServiceTool
             OperationView.FinishOperation(Activity.Text, cancelled:true);
         }
 
-        internal static string[] BatchRollbackGroups(bool firewall, bool power)
-        {
-            return BatchSystemGroups.Where(group => group != "folders" &&
-                (group != "firewall" || firewall) && (group != "power" || power)).ToArray();
-        }
-
         private async Task ApplyAll(bool rollback)
         {
             if (Busy || preview || wallpaperOpen) return;
-            string prompt = rollback
-                ? "Вернуть стандартные требования к локальным паролям, восстановить сохранённые настройки SmartScreen, брандмауэра, питания и предупреждений при открытии программ, скрыть значок «Этот компьютер»? Права папок и отдельно применяемые настройки сохранятся."
-                : "Изменить требования к локальным паролям, брандмауэр и SmartScreen, выдать полный доступ к папкам Bars и DataKrat, " +
-                "включить схему питания Барс, изменить предупреждение при открытии программ и показать значок «Этот компьютер»?\r\n\r\n" +
-                "Во время настройки Ethernet сеть может ненадолго отключиться. Права суперадминистратора и сенсорный режим КСО применяются отдельно.";
+            var plan=BatchPlan(rollback);
+            if(plan.Length==0)return;
+            var groups=plan.Where(g=>g!="desktop").ToArray();
+            string prompt=rollback ? RollbackPrompt(plan) : "Применить настройки?\r\n"+
+                String.Join("\r\n",plan.Select(g=>"• "+Settings.First(x=>x[0]==g)[1]))+
+                "\r\n\r\nСуперадминистратор, КСО и сертификаты изменяются отдельно.";
+            if(!rollback && plan.Contains("power")) prompt+="\r\nВозможен короткий перерыв связи Ethernet.";
+            if(!rollback && plan.Contains("folders")) prompt+="\r\nПользователи получат полный доступ, включая замену программ.";
             if (BrandMessageBox.Show(this,prompt,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
             Lock(true);
             try
             {
-                var groups = rollback ? BatchRollbackGroups(firewallBackup, powerBackup) : BatchSystemGroups;
+                Log((rollback?"Откат: ":"Применение: ")+String.Join(", ",plan.Select(g=>Settings.First(x=>x[0]==g)[1])));
                 var steps = groups.Select(group => new[] { "initial-settings", (rollback ? "defaults:" : "apply:") + group, "" }).ToList();
                 steps.Add(new[] { "initial-settings", "query:all", "" });
                 int completed = 0;
@@ -1077,17 +1355,25 @@ namespace ServiceTool
                     completed++;
                 });
                 if (CancelRequested) throw new OperationCanceledException();
+                if(results.Count!=steps.Count || !LibraryPlan.Success(results.Last().ExitCode))
+                {
+                    foreach(DataGridViewRow row in grid.Rows)
+                        if(groups.Contains(Convert.ToString(row.Tag)))ClearUnverifiedRow(row);
+                    throw new InvalidOperationException("Проверка очереди не завершена. Нажми «Проверить всё».");
+                }
                 var verification = results.Last();
-                bool confirmed = LibraryPlan.Success(verification.ExitCode);
+                bool confirmed = true;
                 var state = WindowsComponents.Parse(verification.Message);
-                string failure = await Task.Run(() => ChangeOpeningWarning(rollback));
+                int screenIndex=Array.IndexOf(groups,"smartscreen");
+                string failure = screenIndex>=0 && LibraryPlan.Success(results[screenIndex].ExitCode)
+                    ? await Task.Run(() => ChangeOpeningWarning(rollback)) : null;
                 if (IsDisposed) return;
                 if (CancelRequested) throw new OperationCanceledException();
                 if (failure != null) { confirmed = false; Log("Предупреждение при открытии программ. " + failure); }
                 foreach (var value in await Task.Run(() => AttachmentWarningSettings.Query())) state[value.Key] = value.Value;
-                if (LibraryPlan.Success(verification.ExitCode)) ShowStateValues(state, includeFolders: true);
-                else Log("Не удалось перепроверить настройки. " + SystemSettingsPresentation.Error(verification.Message));
-                for (int i = 0; i < groups.Length; i++)
+                foreach (var value in InitialSystemSettings.QueryCurrentUserSetting("desktop")) state[value.Key]=value.Value;
+                ShowStateValues(state, includeFolders: true);
+                for (int i = 0; i < groups.Length && i < results.Count; i++)
                 {
                     string group = groups[i];
                     var issues = SystemSettingsPresentation.Unconfirmed(group,rollback,WindowsComponents.Parse(results[i].Message),state).ToArray();
@@ -1095,11 +1381,13 @@ namespace ServiceTool
                     confirmed &= LibraryPlan.Success(results[i].ExitCode) && !state.ContainsKey(group + ".Error") && issues.Length == 0;
                 }
                 if (CancelRequested) throw new OperationCanceledException();
-                try
+                if(plan.Contains("desktop")) try
                 {
                     DesktopComputerIcon.Change(!rollback);
+                    var desktop=InitialSystemSettings.QueryCurrentUserSetting("desktop");
+                    confirmed &= SystemSettingsPresentation.Match("desktop",desktop)==(rollback?SystemSettingMatch.NotApplied:SystemSettingMatch.Applied);
                     ShowRowState(grid.Rows.Cast<DataGridViewRow>().First(row => Convert.ToString(row.Tag) == "desktop"),
-                        new Dictionary<string, string> { { "desktop.Visible", rollback ? "0" : "1" } });
+                        desktop);
                 }
                 catch (Exception error) { confirmed = false; Log("Значок «Этот компьютер». " + error.Message); }
                 Activity.Text = confirmed ? (rollback ? "Откат настроек подтверждён." : "Настройки применены.")

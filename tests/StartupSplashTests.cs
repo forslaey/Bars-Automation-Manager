@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Linq;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -38,6 +39,7 @@ namespace ServiceTool
                 Application.SetCompatibleTextRenderingDefault(false);
                 var workingArea = Screen.FromPoint(Cursor.Position).WorkingArea;
                 CheckThemePreference();
+                foreach (bool dark in new[] { false, true }) CheckSlowScanDoesNotHoldLauncher(workingArea, dark);
                 CheckArtwork();
                 foreach (bool dark in new[] { false, true }) CheckLifecycle(workingArea, dark);
                 VerifyScanAtStartup(workingArea);
@@ -49,6 +51,14 @@ namespace ServiceTool
 
         private static void VerifyScanAtStartup(Rectangle workingArea)
         {
+            var original = new[] { "--services", @"C:\Папка Барса\касса.exe", "" };
+            string relaunch = null;
+            Check(Program.TryStartElevated(original, value => relaunch = value) &&
+                Program.DecodeStartupArguments(relaunch.Split(' ').Skip(1)).SequenceEqual(original),
+                "Startup elevation preserves arguments including spaces, Unicode and empty values");
+            int requests = 0;
+            Check(!Program.TryStartElevated(original, _ => { requests++; throw new System.ComponentModel.Win32Exception(1223); }) &&
+                requests == 1, "UAC cancellation falls back without a second request");
             Check(StartupSplash.ScanCaption == "СКАНИРОВАНИЕ СИСТЕМЫ", "The splash uses the approved one-line caption");
             foreach (bool dark in new[] { false, true })
             foreach (int dpi in new[] { 96, 120, 144, 192 })
@@ -89,24 +99,39 @@ namespace ServiceTool
                 if (dpi == 96)
                     artwork.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, dark ? "scan-splash-dark.png" : "scan-splash-light.png"));
             }
+        }
+
+        private static void CheckSlowScanDoesNotHoldLauncher(Rectangle workingArea, bool dark)
+        {
             using (var gate = new ManualResetEventSlim())
-            using (var splash = new StartupSplash(workingArea, true, scanSettings: true))
+            using (var splash = new StartupSplash(workingArea, dark, scanSettings: true))
             {
                 WaitFor(IsVisible, 3500, "Startup scan splash is visible");
-                var scan = Task.Run(() => StartupSettingsSnapshot.Capture(group =>
+                var scan = StartupSettingsSnapshot.Start(group =>
                 {
-                    if (group == "folders") gate.Wait(5000);
+                    if (group == "folders") gate.Wait();
                     return new LibraryInstallResult { ExitCode = 0, Message = group };
-                }, 5000));
-                Thread.Sleep(StartupSplash.MinimumDisplayMilliseconds + 100);
-                Check(!scan.IsCompleted && IsVisible(), "The splash stays visible after the minimum while the folder scan is running");
-                gate.Set();
-                var result = scan.GetAwaiter().GetResult();
-                Check(result.Quick.ExitCode == 0 && result.Folders.ExitCode == 0, "Both results are collected before the main window");
-                using (var context = new ManagerApplicationContext(() => new Form(), beforeShow: splash.Dispose))
+                });
+                try
                 {
-                    Check(context.CurrentWindow.Visible && !IsVisible(), "The launcher is shown after the scan and splash");
-                    context.CurrentWindow.Close();
+                    using (var context = new ManagerApplicationContext(() => new Form(), beforeShow: splash.DismissForWindow))
+                    {
+                        Check(context.CurrentWindow.Visible && !scan.IsCompleted,
+                            "Launcher is visible before a blocked scan completes");
+                        WaitFor(() => !IsVisible(), 1500, "Splash is dismissed during the pending scan");
+                        string detail;
+                        WaitFor(() => StartupSettingsSnapshot.Partial(scan, out detail) != null, 3000,
+                            "Completed startup group is available while folder scanning is pending");
+                        gate.Set();
+                        Check(scan.GetAwaiter().GetResult().Folders.Message == "folders",
+                            "The same task delivers the second result after the launcher is shown");
+                        context.CurrentWindow.Close();
+                    }
+                }
+                finally
+                {
+                    gate.Set();
+                    scan.GetAwaiter().GetResult();
                 }
             }
         }
@@ -212,7 +237,7 @@ namespace ServiceTool
                     beforeShow: splash.Dispose))
                 {
                     Check(context.CurrentWindow.Visible && !IsVisible() && visible.ElapsedMilliseconds >= 1475,
-                        "The manager becomes visible only after the 1.5-second splash, without overlapping it");
+                        "Ordinary disposal preserves the splash duration for a blocking startup prompt");
                     context.CurrentWindow.Close();
                 }
             }
@@ -254,3 +279,4 @@ namespace ServiceTool
         }
     }
 }
+

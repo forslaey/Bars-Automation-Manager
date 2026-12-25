@@ -111,9 +111,9 @@ namespace ServiceTool
                 var match = Regex.Match(value, @"^(https?://)(?:0\.0\.0\.0|\[::\]|[+*])(?=[:/]|$)", RegexOptions.IgnoreCase);
                 if (match.Success) value = match.Groups[1].Value + "localhost" + value.Substring(match.Length);
                 Uri uri;
-                if (Uri.TryCreate(value, UriKind.Absolute, out uri) && uri.Port > 0 && uri.IsLoopback &&
+                if (Uri.TryCreate(value, UriKind.Absolute, out uri) && uri.Port > 0 && LocalServiceAddress.IsLocal(uri) &&
                     (uri.Scheme == "http" || uri.Scheme == "https") && String.IsNullOrEmpty(uri.UserInfo))
-                    result.Add(uri.GetLeftPart(UriPartial.Path));
+                    result.Add(LocalServiceAddress.Base(uri));
             }
         }
     }

@@ -22,6 +22,20 @@ namespace ServiceTool
         private readonly Font titleFont = new Font("Segoe UI", 15F, FontStyle.Bold);
         private bool binding;
         private bool identityChanged;
+        private static readonly string[] AccountDescriptions =
+        {
+            "LocalService: ограниченные локальные права; без учётных данных для сетевых ресурсов.",
+            "NetworkService: ограниченные локальные права; доступ к сети от имени компьютера.",
+            "LocalSystem: полный доступ к локальному компьютеру. Выбирай, только если это требуется службе.",
+            "Выбери учётную запись Windows, под которой будет работать служба."
+        };
+        private const string InstallerAccountDetail = ".exe службы BARS сам выполняет установку с -i и удаление с -u.";
+        private const string NativeAccountDetail = "Выбери пользователя Windows с правом «Вход в систему в качестве службы».";
+        private const string SavedPasswordDetail = "Пароль уже сохранён. Оставь поле пустым, чтобы использовать его, или введи новый.";
+        private const string UserPasswordDetail = "Введи пароль Windows. Пустое поле при установке использует сохранённый мастер-пароль.";
+        private const string BuiltInPasswordDetail = "Для встроенных учётных записей пароль не нужен.";
+        private const string InstallerPasswordDetail = "Настройки самого установщика .exe используются без изменений.";
+
         public ServiceInstallProfile Profile { get; private set; }
         public string Password { get; private set; }
 
@@ -36,16 +50,17 @@ namespace ServiceTool
             Text = installing ? "Установка с учётной записью" : "Настройки установки службы";
             Font = new Font("Segoe UI", 10F);
             BackColor = colors.Canvas; ForeColor = colors.Text;
-            ClientSize = new Size(620, 552);
-            AutoScaleDimensions = new SizeF(96F, 96F); AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(620, 580);
+            AutoScaleDimensions = new SizeF(96F, 96F); AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.FixedSingle; Icon = BrandAssets.LoadIcon(); MaximizeBox = false; MinimizeBox = false;
             ShowInTaskbar = false; StartPosition = FormStartPosition.CenterParent;
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 18, 24, 0),
+            var layout = new BufferedLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 18, 24, 0),
                 RowCount = 12, ColumnCount = 2, Margin = Padding.Empty };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 158));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            float[] heights = { 34, 30, 42, 12, 42, 58, 38, 38, 30, 52, 48, 22 };
-            foreach (float height in heights) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+            int[] heights = { 34, 30, 42, 8, 42, 55, 38, 38, 30, 46, 44, 24 };
+            foreach (int height in heights) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+            layout.MinimumSize = new Size(0, 18 + System.Linq.Enumerable.Sum(heights));
             string heading = installing ? (original.UsesServiceControlManager ? "Регистрация DKLinkMark" : "Установка .NET-службы") :
                 "Как устанавливать эту службу";
             Label title = MakeLabel(heading, colors.Text);
@@ -85,13 +100,13 @@ namespace ServiceTool
             remember.Palette = colors;
             layout.Controls.Add(remember, 0, 8); layout.SetColumnSpan(remember, 2);
             passwordDetail.Dock = DockStyle.Fill; passwordDetail.ForeColor = colors.Muted;
-            passwordDetail.Margin = new Padding(0, 14, 0, 0);
+            passwordDetail.Margin = new Padding(0, 6, 0, 0);
             layout.Controls.Add(passwordDetail, 0, 9); layout.SetColumnSpan(passwordDetail, 2);
             Label storage = MakeLabel("Сохраняются настройки только выбранного .exe. Пароль защищён Windows и доступен только твоей учётной записи.", colors.Muted);
             storage.Font = new Font("Segoe UI", 8.5F); storage.TextAlign = ContentAlignment.TopLeft;
-            storage.Margin = new Padding(0, 12, 0, 0);
+            storage.Margin = new Padding(0, 5, 0, 0);
             layout.Controls.Add(storage, 0, 10); layout.SetColumnSpan(storage, 2);
-            error.Dock = DockStyle.Fill; error.ForeColor = colors.Danger; error.AutoEllipsis = true;
+            error.Dock = DockStyle.Fill; error.ForeColor = colors.Danger;
             error.Font = new Font("Segoe UI", 8.5F); error.Margin = Padding.Empty;
             layout.Controls.Add(error, 0, 11); layout.SetColumnSpan(error, 2);
             var actions = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 76,
@@ -102,19 +117,66 @@ namespace ServiceTool
                 Margin = new Padding(0, 0, 12, 0), DialogResult = DialogResult.Cancel };
             accept.Click += AcceptSettings;
             ModuleNavigation.StandardFooter(actions, accept, cancel);
-            Controls.Add(layout);
+            var viewport = new FillContentPanel(layout) { BackColor = colors.Canvas, PreserveScrollOnFocus = true };
+            Controls.Add(viewport);
             Controls.Add(actions);
+            var notes = new[] { accountDetail, passwordDetail, storage, error };
+            var noteRows = new[] { 5, 9, 10, 11 };
+            var accountVariants = new List<string>(AccountDescriptions) { InstallerAccountDetail, NativeAccountDetail };
+            var passwordVariants = new[] { SavedPasswordDetail, UserPasswordDetail, BuiltInPasswordDetail, InstallerPasswordDetail };
+            bool fittingNotes = false;
+            Action fitNotes = delegate
+            {
+                if (fittingNotes || layout.Width <= layout.Padding.Horizontal) return;
+                int width = layout.Width - layout.Padding.Horizontal;
+                fittingNotes = true;
+                layout.SuspendLayout();
+                try
+                {
+                    for (int i = 0; i < notes.Length; i++)
+                    {
+                        var note = notes[i];
+                        IEnumerable<string> alternatives = i == 0 ? (IEnumerable<string>)accountVariants :
+                            i == 1 ? passwordVariants : new[] { note.Text };
+                        int measured = 0;
+                        foreach (var alternative in alternatives)
+                            measured = Math.Max(measured, TextRenderer.MeasureText(alternative, note.Font, new Size(width, Int32.MaxValue),
+                                TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Height);
+                        var row = layout.RowStyles[noteRows[i]];
+                        int required = Math.Max((int)Math.Round(heights[noteRows[i]] * DeviceDpi / 96f),
+                            measured + note.Margin.Vertical + 4);
+                        if (row.Height != required) row.Height = required;
+                    }
+                    int total = layout.Padding.Vertical;
+                    foreach (RowStyle row in layout.RowStyles) total += (int)Math.Ceiling(row.Height);
+                    if (layout.MinimumSize.Height != total) layout.MinimumSize = new Size(0, total);
+                }
+                finally { layout.ResumeLayout(true); fittingNotes = false; }
+            };
+            error.TextChanged += delegate { fitNotes(); };
+            layout.SizeChanged += delegate { fitNotes(); };
+            Shown += delegate { fitNotes(); };
             AcceptButton = accept; CancelButton = cancel;
             binding = true;
-            mode.SelectedIndex = original.UsesServiceControlManager ? 0 : (int)original.Mode; account.SelectedIndex = (int)InstallAccountKind.LocalSystem;
-            LoadUsers(original.UserName); remember.Checked = original.HasSavedPassword;
+            mode.SelectedIndex = original.UsesServiceControlManager ? 0 : (int)original.Mode; account.SelectedIndex = (int)original.Account;
+            LoadUsers(original.UserName);
             binding = false;
             ForgetChangedIdentity();
+            remember.Checked = original.HasSavedPassword && !identityChanged;
             mode.Enabled = !installing && !original.UsesServiceControlManager;
             mode.SelectedIndexChanged += delegate { UpdateAvailability(); };
             account.SelectedIndexChanged += delegate { ForgetChangedIdentity(); UpdateAvailability(); };
             username.SelectedIndexChanged += delegate { ForgetChangedIdentity(); UpdateAvailability(); };
-            UpdateAvailability(); ResumeLayout(true);
+            UpdateAvailability();
+        }
+
+        protected override void OnLoad(EventArgs args)
+        {
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            PerformAutoScale();
+            ResumeLayout(true);
+            base.OnLoad(args);
         }
 
         private Label MakeLabel(string text, Color color)
@@ -165,20 +227,10 @@ namespace ServiceTool
             bool managed = original.UsesServiceControlManager || mode.SelectedIndex == (int)ServiceInstallMode.ManagedDotNet;
             bool user = managed && account.SelectedIndex == (int)InstallAccountKind.User;
             account.Enabled = managed; username.Enabled = password.Enabled = remember.Enabled = user;
-            string[] descriptions = {
-                "LocalService: ограниченные локальные права; без учётных данных для сетевых ресурсов.",
-                "NetworkService: ограниченные локальные права; доступ к сети от имени компьютера.",
-                "LocalSystem: полный доступ к локальному компьютеру. Выбирай, только если это требуется службе.",
-                "Выбери пользователя Windows и введи пароль этой учётной записи. В списке — локальные пользователи и твоя текущая учётная запись." };
-            accountDetail.Text = managed && account.SelectedIndex >= 0 ? descriptions[account.SelectedIndex] :
-                ".exe службы BARS сам выполняет установку с -i и удаление с -u.";
-            passwordDetail.Text = user && original.HasSavedPassword && !identityChanged
-                ? "Пароль уже сохранён. Оставь поле пустым, чтобы использовать его, или введи новый."
-                : user ? "Введи пароль этой учётной записи. При установке пустое поле использует мастер-пароль, если он сохранён."
-                : "Для встроенных учётных записей пароль не нужен.";
-            if (user && original.UsesServiceControlManager)
-                accountDetail.Text = "Выбери пользователя Windows с правом «Вход в систему в качестве службы».";
-            if (!managed) passwordDetail.Text = "Настройки самого установщика .exe используются без изменений.";
+            accountDetail.Text = user && original.UsesServiceControlManager ? NativeAccountDetail :
+                managed && account.SelectedIndex >= 0 ? AccountDescriptions[account.SelectedIndex] : InstallerAccountDetail;
+            passwordDetail.Text = !managed ? InstallerPasswordDetail : !user ? BuiltInPasswordDetail :
+                original.HasSavedPassword && !identityChanged ? SavedPasswordDetail : UserPasswordDetail;
         }
 
         private void AcceptSettings(object sender, EventArgs e)
@@ -223,6 +275,8 @@ namespace ServiceTool
             {
                 if (!(ex is ArgumentException) && !(ex is System.Security.Cryptography.CryptographicException)) throw;
                 error.Text = ex is System.Security.Cryptography.CryptographicException ? "Windows не смогла защитить пароль. Сними флажок сохранения или повтори попытку." : ex.Message;
+                var viewport = error.Parent.Parent as FillContentPanel;
+                if (viewport != null) BeginInvoke((MethodInvoker)delegate { if (!IsDisposed) viewport.RevealContent(error); });
             }
         }
 
@@ -236,21 +290,20 @@ namespace ServiceTool
                 {
                     users = new List<string>();
                     string current = WindowsAccountInfo.CurrentUserName();
-                    if (!String.IsNullOrWhiteSpace(current)) users.Add(current);
+                    if (!String.IsNullOrWhiteSpace(current) && !WindowsAccountInfo.IsLocalTestAccount(current)) users.Add(current);
                     error.Text = "Windows не дала прочитать локальный список. Доступна твоя текущая учётная запись.";
                 }
                 // Preserve an explicitly saved domain account only after resolving its SID.
-                if (!String.IsNullOrWhiteSpace(selected) && !users.Exists(delegate(string name) { return String.Equals(name, selected, StringComparison.OrdinalIgnoreCase); }))
+                if (WindowsAccountInfo.IsLocalTestAccount(selected))
+                    error.Text = "Выбери учётную запись для службы. Сохранённая запись относится к тестовой среде.";
+                else if (!String.IsNullOrWhiteSpace(selected) && !users.Exists(delegate(string name) { return String.Equals(name, selected, StringComparison.OrdinalIgnoreCase); }))
                 {
                     try { WindowsAccountInfo.ValidateUserName(selected); users.Add(selected); }
                     catch (ArgumentException ex) { error.Text = ex.Message; }
                 }
                 bool oldBinding = binding; binding = true;
-                username.Items.Clear();
-                foreach (string user in users) username.Items.Add(user);
-                for (int i = 0; i < username.Items.Count; i++)
-                    if (String.Equals((string)username.Items[i], selected, StringComparison.OrdinalIgnoreCase)) username.SelectedIndex = i;
-                binding = oldBinding;
+                try { ((BrandComboBox)username).ReplaceChoices(users.ToArray(), selected); }
+                finally { binding = oldBinding; }
                 if (!binding) { ForgetChangedIdentity(); UpdateAvailability(); }
             }
             catch (Exception ex)

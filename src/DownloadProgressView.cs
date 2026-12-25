@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -23,7 +23,7 @@ namespace ServiceTool
     {
         readonly object sync = new object();
         readonly Timer animation = new Timer { Interval = 16 };
-        readonly ToolTip tip = new ToolTip();
+        readonly ToolTip tip = new DisabledHoverToolTip();
         private BrandButton pauseButton, progressCancelButton;
         private Action pauseAction;
         private bool downloadPaused;
@@ -36,18 +36,26 @@ namespace ServiceTool
         internal long OperationRevision {get{lock(sync)return operationId;}}
         internal void BeginOperation(string text,bool animated=true,int tasks=1,bool showElapsed=false)
         {
+            if (ApplicationJournal.Current != null)
+                ApplicationJournal.Event(JournalUiEvents.Module(FindForm()), "operation.begin", text, "tasks=" + tasks);
             lock(sync){operationId++;operationRunning=true;operationAnimated=animated;operationStart=showElapsed?clock.Elapsed.TotalSeconds:-1;workTotal=animated?Math.Max(0,tasks):0;workDone=0;workFraction=0;snapshot=WorkSnapshot(text);}
         }
         internal Action<string> OperationReporter {
             get { long id;lock(sync)id=operationId;return text=>{lock(sync){if(!operationRunning||id!=operationId)return;UpdateWorkMessage(text);}}; }
         }
-        internal void FinishOperation(string text,bool success=false,bool failed=false,bool cancelled=false)
+        internal void FinishOperation(string text,bool success=false,bool failed=false,bool cancelled=false,bool showProcessedTotal=false)
         {
+            if (ApplicationJournal.Current != null)
+                ApplicationJournal.Event(JournalUiEvents.Module(FindForm()), "operation.finish", text,
+                    "success=" + success + " | failed=" + failed + " | cancelled=" + cancelled);
             bool notify;
             lock (sync)
             {
                 notify = operationRunning && operationAnimated && !cancelled;
-                if(success)workDone=workTotal;var final=WorkSnapshot(OperationMessage.FinishSentence(text));if(success&&workTotal==0)final.Overall=1;operationRunning=false;operationId++;final.Complete=success;final.Failed=failed;final.Cancelled=cancelled;final.Active=false;final.StartedAt=-1;snapshot=final;
+                if(success)workDone=workTotal;
+                var final=WorkSnapshot(OperationMessage.FinishSentence(text));
+                if(success || (showProcessedTotal && !cancelled && workTotal>0 && workDone==workTotal)) final.Overall=1;
+                operationRunning=false;operationId++;final.Complete=success;final.Failed=failed;final.Cancelled=cancelled;final.Active=false;final.StartedAt=-1;snapshot=final;
             }
             if (notify && (failed || success))
                 NotificationSounds.Request(failed ? NotificationSound.Error : NotificationSound.Completed);
@@ -71,8 +79,19 @@ namespace ServiceTool
         string sampleFile; bool wasPaused;
         TransferProgress lastPaint;
         internal ThemePalette Palette;
+        internal BrandButton PauseButton { get { return pauseButton; } }
+        internal bool SmoothFill = false;
         internal bool InlineDetails { get; set; }
+        internal bool CompactEmptyDetails { get; set; }
+        private bool hadDetailRows;
+
+        private bool ShowDetailRows(TransferProgress progress)
+        {
+            return !InlineDetails && (!CompactEmptyDetails || progress.Bytes > 0 || progress.Total > 0 ||
+                !string.IsNullOrEmpty(progress.File) || !string.IsNullOrEmpty(progress.WorkText));
+        }
         internal Control PauseUpperButton { get; set; }
+        internal bool AlignToScrollingActions { get; set; }
         internal Control PauseLowerButton { get; set; }
         internal bool AutoFitParentRow = true;
         internal double DisplayedFraction { get { return displayed; } }
@@ -124,7 +143,12 @@ namespace ServiceTool
 
         private bool HasProgressActions
         {
-            get { return pauseButton != null && pauseButton.Visible || progressCancelButton != null && progressCancelButton.Visible; }
+            get { return HasInlinePause || progressCancelButton != null && progressCancelButton.Visible; }
+        }
+
+        private bool HasInlinePause
+        {
+            get { return pauseButton != null && pauseButton.Parent == this && pauseButton.Visible; }
         }
 
         protected override void OnLayout(LayoutEventArgs e)
@@ -140,7 +164,7 @@ namespace ServiceTool
                 int trackTop = ProgressTop(scale, out y);
                 int right = ClientSize.Width;
                 Point anchor;
-                if (TryPauseAnchor(PauseUpperButton, out anchor) && anchor.Y <= 0 ||
+                if (TryPauseAnchor(PauseUpperButton, out anchor) && (AlignToScrollingActions || anchor.Y <= 0) ||
                     TryPauseAnchor(PauseLowerButton, out anchor) && anchor.Y >= trackTop)
                     right = Math.Min(right, anchor.X);
                 if (progressCancelButton != null && progressCancelButton.Visible)
@@ -149,7 +173,7 @@ namespace ServiceTool
                     progressCancelButton.SetBounds(left, y, Math.Max(1, right - left), height);
                     right = Math.Max(0, left - ModuleNavigation.ScaleGap(scale));
                 }
-                if (pauseButton != null && pauseButton.Visible)
+                if (HasInlinePause)
                 {
                     int left = Math.Max(0, right - width);
                     pauseButton.SetBounds(left, y, Math.Max(1, right - left), height);
@@ -210,18 +234,27 @@ namespace ServiceTool
             if (index < 0 || index >= parent.RowStyles.Count) return;
             var row = parent.RowStyles[index];
             if (row.SizeType != SizeType.Absolute) return;
-            using (var graphics = CreateGraphics())
+            int required = RequiredHeight;
+            if (row.Height < required) row.Height = required;
+        }
+        internal int RequiredHeight
+        {
+            get { using (var graphics = CreateGraphics())
             {
                 float scale = graphics.DpiY / 96F;
                 int line = LineHeight(scale);
                 int gap = (int)Math.Round(10 * scale);
                 int pauseTop;
                 int required = ProgressTop(scale, out pauseTop) + (int)Math.Round(22 * scale) + Margin.Vertical;
-                if (!InlineDetails) required += gap + line * 2;
+                int detailsHeight = ShowDetailRows(Snapshot) ? gap + line * 2 : 0;
                 if (PauseLowerButton != null && HasProgressActions)
-                    required = Math.Max(required, pauseTop + PauseHeight(scale) + Margin.Vertical);
-                if (row.Height < required) row.Height = required;
-            }
+                {
+                    if (CompactEmptyDetails)
+                        return required + Math.Max(detailsHeight, Math.Max(1, (int)Math.Round(3 * scale)) + PauseHeight(scale));
+                    return Math.Max(required + detailsHeight, pauseTop + PauseHeight(scale) + Margin.Vertical);
+                }
+                return required + detailsHeight;
+            } }
         }
         private TableLayoutPanel progressHost;
         protected override void OnParentChanged(EventArgs e)
@@ -250,18 +283,24 @@ namespace ServiceTool
         void Advance()
         {
             var p = Snapshot; double now = clock.Elapsed.TotalSeconds;
+            if (CompactEmptyDetails && hadDetailRows != ShowDetailRows(p))
+            {
+                hadDetailRows = ShowDetailRows(p);
+                if (Parent != null) Parent.PerformLayout();
+                Invalidate();
+            }
             long measured=p.NetworkBytes>=0?p.NetworkBytes:p.Bytes;
             string key=p.Key??p.File;bool reset = sampleFile != key || (p.Overall<0&&measured < sampleBytes);
             if (reset) { sampleFile = key; sampleBytes = measured; sampleTime = now; speed = 0; displayed = 0; sheenPhase = .5; }
             bool paused=p.Paused||downloadPaused;
             if(paused||wasPaused!=paused){speed=0;sampleBytes=measured;sampleTime=now;}wasPaused=paused;
             if (now - sampleTime >= 1) { speed = Math.Max(0, measured - sampleBytes) / (now - sampleTime); sampleBytes = measured; sampleTime = now; }
-            double target = p.Complete ? 1 : p.Overall>=0?p.Overall:p.Total > 0 ? Math.Min(.999, Math.Max(0, p.Bytes / (double)p.Total)) : 0;
+            double target = TargetFraction(p);
             double elapsed = Math.Max(0, now - lastTime); lastTime = now;
             // Completion must be atomic: the same snapshot supplies 100% AND a full bar,
             // even when painting precedes the next timer tick or the UI thread is busy.
             if (p.Complete) displayed = 1;
-            else if (!paused) displayed = !SystemInformation.IsMenuAnimationEnabled ? target : displayed + (target - displayed) * (1-Math.Exp(-elapsed/.45));
+            else if (!paused) displayed = !SmoothFill || !SystemInformation.IsMenuAnimationEnabled ? target : displayed + (target - displayed) * (1-Math.Exp(-elapsed/.45));
             long second = p.StartedAt < 0 ? -1 : (long)Math.Max(0, now - p.StartedAt);
             if (lastPaint != p || lastPaintSecond != second)
                 AccessibleDescription = StatusText(p, second) + (p.Overall>=0||p.Total > 0 ? " " + Math.Floor(target * 100) + "%" : "");
@@ -271,6 +310,13 @@ namespace ServiceTool
             if (movingSheen) sheenPhase = (sheenPhase + Math.Min(elapsed, .1) / 1.5) % 1;
             if(lastPaint==null||lastPaint.File!=p.File)tip.SetToolTip(this,p.File??"");animation.Interval=interpolating?16:movingSheen?33:100;
             if(interpolating||movingSheen||lastPaint!=p||lastPaintSecond!=second){lastPaint=p;lastPaintSecond=second;Invalidate();}
+        }
+
+        private static double TargetFraction(TransferProgress progress)
+        {
+            if (progress.Complete) return 1;
+            if (progress.Overall >= 0) return progress.Overall;
+            return progress.Total > 0 ? Math.Min(.999, Math.Max(0, progress.Bytes / (double)progress.Total)) : 0;
         }
 
         internal static bool HasProgressSheen(TransferProgress progress)
@@ -334,11 +380,12 @@ namespace ServiceTool
             int line = LineHeight(scale), gap = px(10), pauseTop;
             int barTop = ProgressTop(scale, out pauseTop);
             var bar = new Rectangle(1, barTop, Math.Max(1, Width - 2), px(22));
-            string percent = p.Complete ? "100%" : p.Overall>=0?Math.Floor(p.Overall*100)+"%":p.Total > 0 ? Math.Floor(Math.Min(.999, p.Bytes / (double)p.Total) * 100) + "%" : "";
+            double target = TargetFraction(p);
+            string percent = p.Complete || p.Overall >= 0 || p.Total > 0 ? Math.Floor(target * 100) + "%" : "";
             var flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
             int percentWidth = percent.Length == 0 ? 0 : TextRenderer.MeasureText(e.Graphics, "100%", Font, Size.Empty, flags).Width + px(12);
             long second = p.StartedAt < 0 ? -1 : (long)Math.Max(0, clock.Elapsed.TotalSeconds - p.StartedAt);
-            int pauseWidth=pauseButton!=null&&pauseButton.Visible?Width-pauseButton.Left+px(8):0;
+            int pauseWidth=HasInlinePause?Width-pauseButton.Left+px(8):0;
             int headerPauseWidth = PauseLowerButton == null ? pauseWidth : 0;
             string stage = downloadPaused?"Пауза. Полученные данные сохранены.":StatusText(p, second, InlineDetails);
             int statusTop = PauseUpperButton != null && pauseWidth > 0 ? pauseTop + (PauseHeight(scale) - line) / 2 : 0;
@@ -356,7 +403,7 @@ namespace ServiceTool
                 Color accent = interrupted ? interruptionColor : active || p.Complete ? colors.ActiveProgressFill :
                     p.Paused ? colors.Muted : colors.Accent;
                 Color end = p.Complete ? colors.CompletedProgressEnd : ControlPaint.Light(accent);
-                float width = p.Overall >= 0 || p.Total > 0 || p.Complete ? bar.Width * (float)(p.Complete ? 1 : displayed) : 0;
+                float width = p.Overall >= 0 || p.Total > 0 || p.Complete ? bar.Width * (float)(p.Complete || !SmoothFill ? target : displayed) : 0;
                 if (width > 0)
                 {
                     var bounds = new RectangleF(bar.Left, bar.Top, width, bar.Height);
@@ -371,7 +418,7 @@ namespace ServiceTool
                     DrawProgressSheen(e.Graphics, shape, bar, colors.Dark ? colors.ProgressSheen : colors.SeaWave, phase);
                 using(var outline=new Pen(interrupted ? interruptionColor : colors.Border,Math.Max(1F,scale)))e.Graphics.DrawPath(outline,shape);
             }
-            if (InlineDetails) return;
+            if (!ShowDetailRows(p)) return;
             string details = p.Total > 0 ? SizeText(p.Bytes) + " из " + SizeText(p.Total) : p.Bytes > 0 ? SizeText(p.Bytes) : "";
             if(!String.IsNullOrEmpty(p.WorkText)) details=OperationMessage.FinishSentence(p.WorkText)+(details.Length>0?" Объём: "+details:"");
             bool receiving = p.Stage != null && p.Stage.StartsWith("Скачивание") && !p.Paused && !interrupted && !p.Complete;

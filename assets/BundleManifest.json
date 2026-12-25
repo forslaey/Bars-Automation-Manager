@@ -15,231 +15,6 @@
     "Sha256": "d7a9367040e2b48bc55979c58a64674c40fa7bc03a6356817fb123b41c5d1a5d"
   },
   {
-    "Path": "/_libraries/0.Microsoft Visual C++ 2005-2022 Redistributable 14.52.37029.0.7z",
-    "Size": 108006499,
-    "Sha256": "cd5735559cf808d4d0656855fdeb02349eeabd5d50a6c8f9257e868dd18c1f79"
-  },
-  {
-    "Path": "/_libraries/1.NDP481-DevPack-ENU.exe",
-    "Size": 103548920,
-    "Sha256": "fd9ae4b63cbc8f7637249c4b29d25281b1f70fbe6d650109dcbf2bdf596cf994"
-  },
-  {
-    "Path": "/_libraries/10.DevExpress 8.2.7z",
-    "Size": 17005577,
-    "Sha256": "ae9a59086894d16afa979b9de8d6a908f4e6c6f7e0a46da3f82055450a1df118"
-  },
-  {
-    "Path": "/_libraries/11DevExpress 2013.2.7.7z",
-    "Size": 65022320,
-    "Sha256": "b87acaf2c999040d64ce3ced64a43fa92a7e0b33265fa1a02bd692a13c20fe47"
-  },
-  {
-    "Path": "/_libraries/12.DevExpress 15.1.4.7z",
-    "Size": 68042408,
-    "Sha256": "7791cf3406675eee16ad278c18fb11d682426935cb4f06d1c0922ace52346e2a"
-  },
-  {
-    "Path": "/_libraries/13.DevExpress 22.1.4.7z",
-    "Size": 128212751,
-    "Sha256": "ac99bb85b6b5922be97a908fcd9b9bc08231345241c01ce41c59e20f6b7a5bc2"
-  },
-  {
-    "Path": "/_libraries/14.sqlncli_x64.msi",
-    "Size": 8108544,
-    "Sha256": "cc3c4f0239e87affe4b14a9dcefdd3a10c4f74b2eb8098d9966e36c7651e4599"
-  },
-  {
-    "Path": "/_libraries/15.msxml6_x64.msi",
-    "Size": 2610688,
-    "Sha256": "7806740c262fda66432c4981d6086e5b7220ce4e329e8fe6100fcf72a1fb1cf5"
-  },
-  {
-    "Path": "/_libraries/16.msxml6_x86.msi",
-    "Size": 1462272,
-    "Sha256": "893c49066ef1c5987e8f683634776d13c7a8d4fd5a6356c6823e4a108cca3ce0"
-  },
-  {
-    "Path": "/_libraries/17.accessdatabaseengine_X64.exe",
-    "Size": 83400344,
-    "Sha256": "04e96c9f1a1f7d251a88aececf1dc10ff65950392787427c00814a43308003de"
-  },
-  {
-    "Path": "/_libraries/18.VFPOLEDBSetup.msi",
-    "Size": 1292288,
-    "Sha256": "741a707a3b2535d166cbe4e29c4b267f614f23514e04782b79f8e7b8c822c736"
-  },
-  {
-    "Path": "/_libraries/2.SQLSysClrTypes_2014_x64.msi",
-    "Size": 4288512,
-    "Sha256": "14e13d88a76a2c05f90ed3f53a2c3c7cbc5593d3109e8bacdb45c12ab557a07f"
-  },
-  {
-    "Path": "/_libraries/3.SQLSysClrTypes_2014.msi",
-    "Size": 3125248,
-    "Sha256": "d99d572baae44cc5b79a1759761e1d1f0491382f64cfb547d2efbe56cd01cc84"
-  },
-  {
-    "Path": "/_libraries/4.SQLSysClrTypes.msi",
-    "Size": 1513984,
-    "Sha256": "e9c0fbff2e627582254dabcf3bb5384057a269a7e71da4c87bdb5905670aea78"
-  },
-  {
-    "Path": "/_libraries/5.SQLSysClrTypes_x64.msi",
-    "Size": 1917952,
-    "Sha256": "c54a2807ee849016e75dc759fb086e7011ea8f0be62990fd6c26e29387a969ba"
-  },
-  {
-    "Path": "/_libraries/6.SharedManagementObjects.msi",
-    "Size": 10953728,
-    "Sha256": "4b1ec03bc5cc69481b9da6b2db41ae6d3adeacffe854cc209d125e83a739f937"
-  },
-  {
-    "Path": "/_libraries/7.SharedManagementObjects_2014.msi",
-    "Size": 6631424,
-    "Sha256": "654e7a016340a262f63f143984dcef42c85c06aa92671bcac22508f7c5b7ba41"
-  },
-  {
-    "Path": "/_libraries/8.SharedManagementObjects_2014_x64.msi",
-    "Size": 7753728,
-    "Sha256": "a44de01f0554962c2d9e80c947ff3918fadd2e5f4b9c5d1afa523d6e84a37332"
-  },
-  {
-    "Path": "/_libraries/9.SharedManagementObjectsx64.msi",
-    "Size": 16428032,
-    "Sha256": "dccec315e3c345a7efb5951f3e9b27512b4e91d73ec48c7196633b7449115b7c"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 10/aspnetcore-runtime-10.0.15-win-x64.exe",
-    "Size": 11302056,
-    "Sha256": "d15a124f8a221f9da1337333b713a5bd209fc1d712864d920946401a8fda3f07"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 10/aspnetcore-runtime-10.0.15-win-x86.exe",
-    "Size": 10792648,
-    "Sha256": "c706da3297df8a3892507360207f4fd1fdfdcdfc8dd816c28eb8afcba7f43a70"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 10/dotnet-runtime-10.0.15-win-x64.exe",
-    "Size": 30661872,
-    "Sha256": "59b0da003d18b76e8dcc0dc05bf7e54a0e6e83e7c569d57e1ee5c270664bb128"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 10/dotnet-runtime-10.0.15-win-x86.exe",
-    "Size": 28381384,
-    "Sha256": "781e1d683d205f9016720bed788be8df2ea6c6dbeabcfe744713ae3421f98b17"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 11/aspnetcore-runtime-11.0.0-rc.3.26522.148-win-x64.exe",
-    "Size": 11377088,
-    "Sha256": "fde7738d49fac711648802e35e40149e03e4c55c80a1e52f80077c0275f2915f"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 11/aspnetcore-runtime-11.0.0-rc.3.26522.148-win-x86.exe",
-    "Size": 10774432,
-    "Sha256": "9e1073bf9518b1893af004639091ea30cc809b814554275f718a000366ab587c"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 11/dotnet-runtime-11.0.0-rc.3.26522.148-win-x64.exe",
-    "Size": 32906216,
-    "Sha256": "057975959d62e97d07266ef346484c8b32bf7f73858f7526da6594544b053960"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 11/dotnet-runtime-11.0.0-rc.3.26522.148-win-x86.exe",
-    "Size": 30421376,
-    "Sha256": "598598cdd72e69798944d1fa25cbb3d34883b683df76a08033f37166571d175e"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 6/aspnetcore-runtime-6.0.36-win-x64.exe",
-    "Size": 9033496,
-    "Sha256": "06dbd26509079497c363b28060874d75d19c3797b83020f3c53f37faa755a61d"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 6/aspnetcore-runtime-6.0.36-win-x86.exe",
-    "Size": 8258744,
-    "Sha256": "af72a5b08fb14e95c1d05d2542d3de79d50e31e06cac181b2a1df3f87bc1f515"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 6/dotnet-runtime-6.0.36-win-x64.exe",
-    "Size": 28101408,
-    "Sha256": "6bdad7bc4c41fe93d4ae7b0312b1d017cfe369d28e7e2e421f5b675f9feefe84"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 6/dotnet-runtime-6.0.36-win-x86.exe",
-    "Size": 25601736,
-    "Sha256": "3b3cb4636251a582158f4b6b340f20b3861e6793eb9a3e64bda29cbf32da3604"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 7/aspnetcore-runtime-7.0.20-win-x64.exe",
-    "Size": 9703408,
-    "Sha256": "ab9a6bfed06369dbe22328f54c69ce0660629ea6fc31bc554ed8b585edb16a67"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 7/aspnetcore-runtime-7.0.20-win-x86.exe",
-    "Size": 8924480,
-    "Sha256": "c4fa407e4e8324edd900b6a39ab7964a45b77bd5a22d4cdba945f1a17c595ab8"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 7/dotnet-runtime-7.0.20-win-x64.exe",
-    "Size": 28392424,
-    "Sha256": "10f48feee0f7fb4c2ed61ecef5e58699743afc9531f8a293680a99fc2d0a78a5"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 7/dotnet-runtime-7.0.20-win-x86.exe",
-    "Size": 26026368,
-    "Sha256": "9bf79c94ab014b555167e61f3ce653fdf54c70bda6d6c74ab9f6f44652947a89"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 8/aspnetcore-runtime-8.0.34-win-x64.exe",
-    "Size": 10506336,
-    "Sha256": "bca9f91d9acd40fe7d3f47f3371253d628fb2a9ebecfe33aac444e3225456704"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 8/aspnetcore-runtime-8.0.34-win-x86.exe",
-    "Size": 9724064,
-    "Sha256": "cfd87fff8e744ad90138136e8123748d454c819aac537c1e32f5438dd2aeafd4"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 8/dotnet-runtime-8.0.34-win-x64.exe",
-    "Size": 28451136,
-    "Sha256": "cd57fd46bed9134f61b735ebc94592fa3872c6ba2c3562326a8eb47cf139ca75"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 8/dotnet-runtime-8.0.34-win-x86.exe",
-    "Size": 26163552,
-    "Sha256": "7309f41a395eacced0520801fbf0ec832bee108bba334f5a019cb3fc0efc0e7c"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 9/aspnetcore-runtime-9.0.23-win-x64.exe",
-    "Size": 10656672,
-    "Sha256": "e9cb80b8543f36cdfb8802fa1a4f4873dd23a55bd236ddb25c0002c3b55128ef"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 9/aspnetcore-runtime-9.0.23-win-x86.exe",
-    "Size": 9844568,
-    "Sha256": "2a88118330402bd040caacf9bf49f74762f5a23a38563ca433d73edd2f5b7900"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 9/dotnet-runtime-9.0.23-win-x64.exe",
-    "Size": 29813856,
-    "Sha256": "4b808b4c5e35ad8d2d3f5462fb6015a865c8123a265c642c25be3500d8cc79d9"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/.NET 9/dotnet-runtime-9.0.23-win-x86.exe",
-    "Size": 27228432,
-    "Sha256": "5eddbb8ede5f3839048304d1c927ee9f5c89a92377ac236b7bf0ec28554ab2f4"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/Исправлятор .NET Famework.exe",
-    "Size": 1260536,
-    "Sha256": "4b8f1a54b8caa28594d39c4628f6ad28eaf4a26d538bab2f1eab79e61199b142"
-  },
-  {
-    "Path": "/_libraries/Microsoft .NET/Удалятор .NET Framework.exe",
-    "Size": 298496,
-    "Sha256": "f585a897cf5e03f2908adeedb1b7fe0cededa1a249430e18cdc396845723428d"
-  },
-  {
     "Path": "/_soft/_SQL/Microsoft® SQL Server® 2019/key.txt",
     "Size": 208,
     "Sha256": "ccc7dbf4668fa0db2896260721d436cb4516bd44332b9da5a241be661afcde03"
@@ -1598,5 +1373,105 @@
     "Path": "/_wallpers/КСО/60.png",
     "Size": 511626,
     "Sha256": "e33c83e00f46e050f95c8d66ae4a8ebbeec709fb8bcc8f04ea7d16aa9c8de5b1"
+  },
+  {
+    "Path": "/_libraries/0.Microsoft Visual C++ 2005-2022 Redistributable 14.52.37029.0.7z",
+    "Size": 108006499,
+    "Sha256": "cd5735559cf808d4d0656855fdeb02349eeabd5d50a6c8f9257e868dd18c1f79"
+  },
+  {
+    "Path": "/_libraries/1.NDP481-DevPack-ENU.exe",
+    "Size": 103548920,
+    "Sha256": "fd9ae4b63cbc8f7637249c4b29d25281b1f70fbe6d650109dcbf2bdf596cf994"
+  },
+  {
+    "Path": "/_libraries/2.SQLSysClrTypes_2014_x64.msi",
+    "Size": 4288512,
+    "Sha256": "14e13d88a76a2c05f90ed3f53a2c3c7cbc5593d3109e8bacdb45c12ab557a07f"
+  },
+  {
+    "Path": "/_libraries/3.SQLSysClrTypes_2014.msi",
+    "Size": 3125248,
+    "Sha256": "d99d572baae44cc5b79a1759761e1d1f0491382f64cfb547d2efbe56cd01cc84"
+  },
+  {
+    "Path": "/_libraries/4.SharedManagementObjects_2014.msi",
+    "Size": 6631424,
+    "Sha256": "654e7a016340a262f63f143984dcef42c85c06aa92671bcac22508f7c5b7ba41"
+  },
+  {
+    "Path": "/_libraries/5.SharedManagementObjects_2014_x64.msi",
+    "Size": 7753728,
+    "Sha256": "a44de01f0554962c2d9e80c947ff3918fadd2e5f4b9c5d1afa523d6e84a37332"
+  },
+  {
+    "Path": "/_libraries/6.DevExpress 15.1.4.7z",
+    "Size": 68042408,
+    "Sha256": "7791cf3406675eee16ad278c18fb11d682426935cb4f06d1c0922ace52346e2a"
+  },
+  {
+    "Path": "/_libraries/7.DevExpress 22.1.4.7z",
+    "Size": 128212751,
+    "Sha256": "ac99bb85b6b5922be97a908fcd9b9bc08231345241c01ce41c59e20f6b7a5bc2"
+  },
+  {
+    "Path": "/_libraries/Microsoft .NET/.NET 10/aspnetcore-runtime-10.0.15-win-x64.exe",
+    "Size": 11302056,
+    "Sha256": "d15a124f8a221f9da1337333b713a5bd209fc1d712864d920946401a8fda3f07"
+  },
+  {
+    "Path": "/_libraries/Microsoft .NET/.NET 10/dotnet-runtime-10.0.15-win-x64.exe",
+    "Size": 30661872,
+    "Sha256": "59b0da003d18b76e8dcc0dc05bf7e54a0e6e83e7c569d57e1ee5c270664bb128"
+  },
+  {
+    "Path": "/_libraries/Microsoft .NET/.NET 6/aspnetcore-runtime-6.0.36-win-x64.exe",
+    "Size": 9033496,
+    "Sha256": "06dbd26509079497c363b28060874d75d19c3797b83020f3c53f37faa755a61d"
+  },
+  {
+    "Path": "/_libraries/Microsoft .NET/.NET 6/dotnet-runtime-6.0.36-win-x64.exe",
+    "Size": 28101408,
+    "Sha256": "6bdad7bc4c41fe93d4ae7b0312b1d017cfe369d28e7e2e421f5b675f9feefe84"
+  },
+  {
+    "Path": "/_libraries/Microsoft .NET/.NET 8/aspnetcore-runtime-8.0.34-win-x64.exe",
+    "Size": 10506336,
+    "Sha256": "bca9f91d9acd40fe7d3f47f3371253d628fb2a9ebecfe33aac444e3225456704"
+  },
+  {
+    "Path": "/_libraries/Microsoft .NET/.NET 8/aspnetcore-runtime-8.0.34-win-x86.exe",
+    "Size": 9724064,
+    "Sha256": "cfd87fff8e744ad90138136e8123748d454c819aac537c1e32f5438dd2aeafd4"
+  },
+  {
+    "Path": "/_libraries/Microsoft .NET/.NET 8/dotnet-runtime-8.0.34-win-x64.exe",
+    "Size": 28451136,
+    "Sha256": "cd57fd46bed9134f61b735ebc94592fa3872c6ba2c3562326a8eb47cf139ca75"
+  },
+  {
+    "Path": "/_libraries/Microsoft .NET/.NET 8/dotnet-runtime-8.0.34-win-x86.exe",
+    "Size": 26163552,
+    "Sha256": "7309f41a395eacced0520801fbf0ec832bee108bba334f5a019cb3fc0efc0e7c"
+  },
+  {
+    "Path": "/_soft/_Drivers/DualConnector/DUALConnector (Common Connectors Installer) 2.1.0.22 (1.3.22.1).zip",
+    "Size": 69160949,
+    "Sha256": "bbe43ef8cf62800052f9409f24307e2f86efbf43323b3d45af7f56ff436938df"
+  },
+  {
+    "Path": "/_soft/_Drivers/DualConnector/OpenJDK11U-jre_x64_windows_hotspot_11.0.33.1_1.msi",
+    "Size": 31543296,
+    "Sha256": "e2b1104ddacaaf3482482ca3b7a52729b89cd51d074eb35173daf8c1133b66c5"
+  },
+  {
+    "Path": "/_soft/_Drivers/DualConnector/USBDriver_v2.42_20230804.zip",
+    "Size": 26905185,
+    "Sha256": "7732e5eda5f5b53ec85aab5387a0294ec97fc903d5cca88c9fdcb2c5fc3deebd"
+  },
+  {
+    "Path": "/_soft/_Drivers/DualConnector/USBDriver_v2.52_20250430.zip",
+    "Size": 64107663,
+    "Sha256": "632ab14529f7a7ecc89f3e746ba7cc0e335e0efe15f6d11e1ad609a83e55a376"
   }
 ]

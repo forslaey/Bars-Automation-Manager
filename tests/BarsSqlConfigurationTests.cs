@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Data.SqlClient;
 using System.IO;
 using System.IO.Compression;
@@ -263,12 +263,18 @@ namespace ServiceTool
                 var source = (BrandComboBox)module.GetField("sourcePicker", flags).GetValue(form);
                 var toggle = module.GetMethod("Toggle", flags);
                 WaitFor(() => grid.Rows.Count > 0, "Services catalog is loaded");
+                using (var dc = button.CreateGraphics())
+                    Check(button.MeasureCaptionHeight(dc) <= button.Height &&
+                        button.Left - source.Right >= ModuleNavigation.ActionGap,
+                        "SQL caption fits without overlapping the package source in both themes");
                 Check(!button.Enabled && button.Text == "Подключение к базе данных" && button.Palette.Dark == dark &&
                     Math.Abs(source.PointToScreen(System.Drawing.Point.Empty).Y + source.Height / 2 -
                         button.PointToScreen(System.Drawing.Point.Empty).Y - button.Height / 2) <= 1 &&
                     button.Height >= source.Height, "A group cannot open SQL and the standard button is centered on the source field");
-                if (!grid.Rows.Cast<DataGridViewRow>().Any(row => Equals(row.Cells[1].Value, archives[0])))
+                if (!grid.Rows.Cast<DataGridViewRow>().Any(row => Equals(row.Cells[1].Value, "Services")))
                     toggle.Invoke(form, new object[] { 0, 1 });
+                if (!grid.Rows.Cast<DataGridViewRow>().Any(row => Equals(row.Cells[1].Value, archives[0])))
+                    toggle.Invoke(form, new object[] { 1, 1 });
                 foreach (string archive in archives)
                 {
                     var row = grid.Rows.Cast<DataGridViewRow>().Single(item => Equals(item.Cells[1].Value, archive));

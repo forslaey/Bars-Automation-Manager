@@ -5,8 +5,8 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace ServiceTool
@@ -60,36 +60,58 @@ namespace ServiceTool
                     }
                     Exercise(colors, files, root, false);
                     Exercise(colors, files, root, true);
+                    ExerciseSingleKiosk(colors, WallpaperForm.Images(root, WallpaperForm.Kiosk), root);
+                    CheckOwnerFocus(colors, files, root, true);
+                    CheckOwnerFocus(colors, files, root, false);
                 }
                 using (var desktop = new DesktopWallpaperSession()) desktop.Restore();
-                Console.WriteLine("PASS: device selection, image order and wrap, corrupt files, confirmation, cancellation, DPI window bounds and native desktop snapshot. No desktop or profile settings changed.");
+                Console.WriteLine("PASS: device selection, image order and wrap, corrupt files, confirmation, cancellation, owner activation, BMP reuse, DPI window bounds and native desktop snapshot. No desktop or profile settings changed.");
                 return 0;
             }
             catch (Exception error) { Console.Error.WriteLine(error); return 1; }
             finally { Directory.Delete(root, true); }
         }
 
+        private static void ExerciseSingleKiosk(ThemePalette colors, string[] files, string root)
+        {
+            bool shown = false;
+            using (var form = new WallpaperPreviewForm(colors, new Rectangle(0, 0, 700, 530), files,
+                image => shown = true, image => { }, stagingRoot: root))
+            {
+                form.Show();
+                var row = form.Controls.OfType<TableLayoutPanel>().Single();
+                WaitFor(() => shown && row.GetControlFromPosition(4, 0).Enabled, "KSO preview opened");
+                Check(row.GetControlFromPosition(0, 0).Visible && !row.GetControlFromPosition(0, 0).Enabled &&
+                    row.GetControlFromPosition(2, 0).Visible && !row.GetControlFromPosition(2, 0).Enabled &&
+                    row.GetControlFromPosition(4, 0).Text == "ОСТАВЛЯЙ", "The KSO preview starts with three buttons even with one image.");
+                form.Close();
+            }
+        }
+
         private static void Exercise(ThemePalette colors, string[] files, string root, bool confirm)
         {
             var displayed = new List<int>();
-            int committed = 0, applied = 0;
+            var displayedPaths = new List<string>();
+            int committed = 0;
             bool closed = false;
             var area = new Rectangle(0,0,700,530);
             using (var form = new WallpaperPreviewForm(colors, area, files,
                 image =>
                 {
+                    displayedPaths.Add(image);
                     using (var bitmap = new Bitmap(image)) displayed.Add(bitmap.GetPixel(0,0).ToArgb());
                 },
                 image =>
                 {
                     using (var bitmap = new Bitmap(image)) committed = bitmap.GetPixel(0,0).ToArgb();
                 },
-                path => { applied++; return Task.FromResult("Тестовое предупреждение"); }, image => image, root))
+                image => image, root))
             {
                 form.FormClosed += delegate { closed = true; };
                 var buttons = form.Controls.OfType<TableLayoutPanel>().Single();
-                var more = (BrandButton)buttons.GetControlFromPosition(0,0);
-                var save = (BrandButton)buttons.GetControlFromPosition(2,0);
+                var back = (BrandButton)buttons.GetControlFromPosition(0,0);
+                var more = (BrandButton)buttons.GetControlFromPosition(2,0);
+                var save = (BrandButton)buttons.GetControlFromPosition(4,0);
                 Exception failure = null;
                 using (var watchdog = new System.Windows.Forms.Timer { Interval = 20000 })
                 {
@@ -105,16 +127,28 @@ namespace ServiceTool
                         {
                             try
                             {
-                                Check(more.Text == "ЕЩЁ" && save.Text == "КРУТО" && area.Contains(form.Bounds) &&
-                                    Math.Abs(more.Width - save.Width) <= 1 && more.Height == save.Height &&
-                                    save.Left - more.Right == (int)buttons.ColumnStyles[1].Width, "Preview buttons and window align.");
+                                Check(more.Text == "ДАЛЬШЕ" && save.Text == "ОСТАВЛЯЙ" && buttons.Controls.Count == 3 && back.Visible && !back.Enabled && area.Contains(form.Bounds) &&
+                                    Math.Abs(more.Width - save.Width) <= 2 && more.Height == save.Height &&
+                                    save.Left - more.Right == (int)buttons.ColumnStyles[1].Width && more.Left - back.Right == save.Left - more.Right, "Preview buttons and window align.");
                                 WaitFor(() => displayed.Count == 1 && more.Enabled, "first readable image");
                                 more.PerformClick();
                                 WaitFor(() => displayed.Count == 2 && more.Enabled, "next image");
                                 more.PerformClick();
                                 WaitFor(() => displayed.Count == 3 && more.Enabled, "wrap to the first image");
                                 Check(displayed.SequenceEqual(new[] { Color.Red.ToArgb(), Color.Blue.ToArgb(), Color.Red.ToArgb() }) &&
-                                    committed == 0 && applied == 0, "Preview cycles and neither preview applies to user profiles.");
+                                    committed == 0 && !form.Saved, "Preview cycles without committing any wallpaper.");
+                                Check(back.Text == "НАЗАД" && back.Right < more.Left && more.Right < save.Left &&
+                                    Math.Abs(back.Width - save.Width) <= 2, "Back appears to the left of Next. " + back.Bounds + " / " + more.Bounds + " / " + save.Bounds);
+                                back.PerformClick();
+                                WaitFor(() => displayed.Count == 4 && save.Enabled, "return to previous wallpaper");
+                                back.PerformClick();
+                                WaitFor(() => displayed.Count == 5 && save.Enabled && !back.Enabled, "return to first wallpaper");
+                                more.PerformClick();
+                                WaitFor(() => displayed.Count == 6 && save.Enabled, "move forward through preview history");
+                                Check(displayed.Skip(3).SequenceEqual(new[] { Color.Blue.ToArgb(), Color.Red.ToArgb(), Color.Blue.ToArgb() }),
+                                    "Navigation displays the actual preview sequence.");
+                                Check(displayedPaths.Distinct().Count() == 2 && displayedPaths[0] == displayedPaths[4] &&
+                                    displayedPaths[1] == displayedPaths[5], "Revisited images reuse the same prepared BMP.");
                                 if (confirm)
                                 {
                                     Check(save.CanSelect && save.Enabled, "The confirmation button can receive a click.");
@@ -130,10 +164,75 @@ namespace ServiceTool
                 }
                 if (failure != null) throw failure;
                 Check(closed, "The preview signals closure after confirmation or cancellation.");
-                Check(confirm ? form.Saved && committed == displayed.Last() && applied == 1 && form.Warning != null :
-                    !form.Saved && committed == 0 && applied == 0, "Only confirmation commits the currently displayed image.");
+                Check(confirm ? form.SavedPath == displayedPaths.Last() && committed == displayed.Last() :
+                    !form.Saved && committed == 0, "Only confirmation commits the currently displayed image.");
             }
             Check(!Directory.EnumerateDirectories(root, "WallpaperPreview-*").Any(), "Temporary previews are deleted.");
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetActiveWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hwnd);
+
+        private static void CheckOwnerFocus(ThemePalette colors, string[] files, string root, bool confirm)
+        {
+            using (var hub = new ManagerHub())
+            using (var owner = new InitialSystemSettingsForm(previewMode: true))
+            using (var preview = new WallpaperPreviewForm(colors, new Rectangle(0, 0, 700, 530), files,
+                image => { }, image => { }, image => image, root))
+            using (var alreadyMinimized = new Form())
+            using (var context = new ManagerApplicationContext(() => hub, () => hub))
+            {
+                hub.SetTheme(colors.Dark, false);
+                owner.SetTheme(colors.Dark, false);
+                alreadyMinimized.Show();
+                alreadyMinimized.WindowState = FormWindowState.Minimized;
+                context.OpenModule(typeof(InitialSystemSettingsForm), () => owner);
+                owner.WindowState = confirm ? FormWindowState.Normal : FormWindowState.Maximized;
+                var originalOwnerState = owner.WindowState;
+                owner.Activate();
+                Application.DoEvents();
+                var save = (BrandButton)preview.Controls.OfType<TableLayoutPanel>().Single().GetControlFromPosition(4, 0);
+                bool restored = false;
+                Exception failure = null;
+                preview.Shown += delegate
+                {
+                    preview.BeginInvoke((MethodInvoker)delegate
+                    {
+                        try
+                        {
+                            Check(preview.Visible && GetActiveWindow() == preview.Handle &&
+                                !IsWindowVisible(owner.Handle) && !IsWindowVisible(hub.Handle),
+                                "Only the preview window is visible over the desktop.");
+                            Check(alreadyMinimized.WindowState == FormWindowState.Minimized,
+                                "Previously minimized windows stay minimized.");
+                            WaitFor(() => save.Enabled, "the owner-focus fixture has a wallpaper");
+                            if (confirm) save.PerformClick();
+                            else preview.Close();
+                        }
+                        catch (Exception error) { failure = error; preview.Close(); }
+                    });
+                };
+                WallpaperForm.ShowDesktopPreview(owner, preview, () =>
+                {
+                    Check(!IsWindowVisible(owner.Handle) && !IsWindowVisible(hub.Handle),
+                        "Explorer starts with both manager windows hidden.");
+                }, () =>
+                {
+                    restored = true;
+                    Check(preview.Visible && GetActiveWindow() == preview.Handle &&
+                        !IsWindowVisible(owner.Handle) && !IsWindowVisible(hub.Handle),
+                        "Explorer restores its windows while the manager is still hidden.");
+                }, () => { });
+                if (failure != null) throw failure;
+                Application.DoEvents();
+                Check(restored && preview.Saved == confirm && IsWindowVisible(owner.Handle) && IsWindowVisible(hub.Handle) &&
+                    owner.WindowState == originalOwnerState && alreadyMinimized.WindowState == FormWindowState.Minimized &&
+                    GetActiveWindow() == owner.Handle && context.CurrentWindow == owner && owner.Enabled,
+                    "Windows returns focus to settings with launcher restored.");
+            }
         }
 
         private static void MakeImage(string path, Color color)

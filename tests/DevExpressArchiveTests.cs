@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -18,8 +18,28 @@ namespace ServiceTool
 
         private static void CheckProfiles(string root)
         {
-            var all = LibraryDevExpress.DefaultPackages().ToArray();
+            foreach (string resourceName in new[] { "BARS.DevExpressLegacyGac", "BARS.DevExpressModernGac", "BARS.DevExpressGacResources", "BARS.DevExpressModernGacConfig" })
+            using (var resource = typeof(LibraryDevExpress).Assembly.GetManifestResourceStream(resourceName))
+            using (var data = new MemoryStream())
+            {
+                Check(resource != null, "Registration module is embedded in the same EXE");
+                resource.CopyTo(data); data.Position = 0;
+                EmbeddedHelpers.VerifyGacResource(data, resourceName);
+                byte[] damagedModule = data.ToArray(); damagedModule[0] ^= 1;
+                bool rejected = false;
+                using (var corrupt = new MemoryStream(damagedModule))
+                    try { EmbeddedHelpers.VerifyGacResource(corrupt, resourceName); }
+                    catch (System.Security.SecurityException) { rejected = true; }
+                Check(rejected, "Modified registrar/configuration is rejected before execution");
+            }
+            var all = Versions.Select(v => LibraryDevExpress.DescribeArchives("DevExpress " + v + ".7z").Single()).ToArray();
             Check(all.Select(p => p.Version).SequenceEqual(Versions), "The four archive profiles are independent.");
+            Check(all.Take(2).All(p => !p.Recommended) && all.Skip(2).All(p => p.Recommended),
+                "DevExpress 8.2 is optional; the remaining supported generations remain recommended.");
+            Check(!LibraryCatalog.Deserialize(LibraryCatalog.Serialize(all[0])).Recommended,
+                "An older cached catalogue cannot re-enable automatic selection of 8.2.");
+            Check(LibraryVersions.Advice(new LibraryCheck { Package = all[0], State = LibraryState.Missing }).StartsWith("По необходимости"),
+                "A missing optional legacy package is not presented as mandatory.");
             Check(all.Select(p => p.Id).Distinct().Count() == 4 && all.All(LibraryDevExpress.IsArchive), "Every archive keeps a separate stable component ID.");
             var archive2013 = LibraryDevExpress.DescribeArchives("DevExpress 2013.2.7.7z").Single();
             Check(archive2013.Version == "13.2.7" && archive2013.Id == all[1].Id, "The original 2013 edition name maps to the same row.");
@@ -48,14 +68,13 @@ namespace ServiceTool
             var cloud = BundlePackageIdentity.Read(null, "/_libraries/11DevExpress 2013.2.7.7z");
             Check(cloud != null && cloud.Version == "13.2.7" && cloud.Key == "library|" + all[1].Id,
                 "The uploaded archive name maps to the same component as the local catalogue.");
-            Check(BundlePackageIdentity.Read(null, "/_libraries/12.devexpress.7z").Key !=
-                BundlePackageIdentity.Read(null, "/_libraries/DevExpress 22.1.4.7z").Key,
+            Check(!LibraryCatalog.CurrentBundlePath("/_libraries/12.devexpress.7z") && LibraryCatalog.CurrentBundlePath("/_libraries/7.DevExpress 22.1.4.7z"),
                 "The old combined package and the separate 22.1.4 archive are different cloud entries.");
             LibraryCatalog.MergeDiscovered(combined);
-            Check(LibraryCatalog.Find(all[2].Id).RelativePath == LibraryDevExpress.FileName,
+            Check(LibraryCatalog.Find(all[2].Id).RelativePath == "6.DevExpress 15.1.4.7z",
                 "The catalogue accepts the previous combined source.");
             LibraryCatalog.MergeDiscovered(new[] { all[3] });
-            Check(LibraryCatalog.Find(all[2].Id).RelativePath == all[2].RelativePath &&
+            Check(LibraryCatalog.Find(all[2].Id).RelativePath == "6.DevExpress 15.1.4.7z" &&
                 LibraryCatalog.Find(all[3].Id).RelativePath == all[3].RelativePath,
                 "A kit switch does not reuse the previous kit's combined archive.");
             const BindingFlags privateStatic = BindingFlags.Static | BindingFlags.NonPublic;
@@ -100,8 +119,8 @@ namespace ServiceTool
         {
             if (String.IsNullOrWhiteSpace(archiveSource)) return;
             var packages = LibraryDiscovery.Scan(archiveSource, _ => { }).Where(LibraryDevExpress.IsArchive).ToArray();
-            Check(packages.Select(package => package.Version).SequenceEqual(Versions), "All four copied archives are discoverable.");
-            Check(packages.Select(package => package.RelativePath).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 4, "Every version reads its own copied file.");
+            Check(packages.Select(package => package.Version).SequenceEqual(Versions.Skip(2)), "Only retained copied archives are discoverable.");
+            Check(packages.Select(package => package.RelativePath).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 2, "Every retained version reads its own copied file.");
             foreach (var package in packages)
             {
                 string target = Path.Combine(root, "check-" + package.Version);
@@ -125,7 +144,7 @@ namespace ServiceTool
                 var cacheType = typeof(LibraryDevExpress).GetNestedType("AssemblyCache", BindingFlags.NonPublic);
                 using ((IDisposable)Activator.CreateInstance(cacheType, BindingFlags.NonPublic | BindingFlags.Instance, null,
                     new[] { profile, new[] { SilverlightInteractivity, DesktopInteractivity } }, null))
-                    Console.WriteLine("Opened both native GAC interfaces without modifying installed assemblies.");
+                    Console.WriteLine("Opened isolated GAC registration backends without modifying installed assemblies.");
             }
         }
 

@@ -166,8 +166,8 @@ namespace ServiceTool
                     foreach (var target in new Control[] { window, hubButton, button, check, list, path, picker, popupList })
                     {
                         foreach (Keys key in new[] { Keys.Enter, Keys.Space })
-                            if (!FiltersKey(target, key) || !FiltersKey(target, key, 0x0101))
-                                throw new InvalidOperationException("Action keys must be blocked before a control can activate.");
+                            if (FiltersKey(target, key) || FiltersKey(target, key, 0x0101))
+                                throw new InvalidOperationException("Fresh Enter/Space and key release must reach controls; carried repeat is checked separately.");
                         foreach (Keys key in new[] { Keys.Escape, Keys.Up, Keys.Down, Keys.Tab, Keys.V })
                             if (FiltersKey(target, key))
                                 throw new InvalidOperationException("Escape, navigation and existing shortcuts must remain available.");

@@ -39,67 +39,106 @@ namespace ServiceTool
         }
         private static RegistryKey ReadKey(RegistryKey root,string name,ref bool partial)
         {try{return root.OpenSubKey(name);}catch(UnauthorizedAccessException){partial=true;return null;}catch(SecurityException){partial=true;return null;}}
-        internal static SoftwareCheck Check(string id, bool allowAnyDesk32, bool machineOnly=false, bool currentUserOnly=false)
+        internal static SoftwareCheck Check(string id, bool allowAnyDesk32, bool machineOnly = false, bool currentUserOnly = false)
         {
-            if (id == Win10Tweaker.Id) return Win10Tweaker.Detect();
-            var app=SoftwareCatalog.Find(id); var valid=new List<SoftwareCheck>(); bool registered=false,partial=false;
-            foreach (RegistryHive hive in machineOnly ? new[] { RegistryHive.LocalMachine } :
-                currentUserOnly ? new[] { RegistryHive.CurrentUser } : new[] { RegistryHive.LocalMachine,RegistryHive.CurrentUser })
-            foreach (RegistryView view in LibraryDetection.Views())
-            using (var baseKey=RegistryKey.OpenBaseKey(hive,view)) using (var root=baseKey.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall"))
-            {
-                if (root==null) continue;
-                foreach (string name in root.GetSubKeyNames())
+            return CheckAll(new[] { id }, allowAnyDesk32, null, machineOnly, currentUserOnly)[0];
+        }
+
+        internal static SoftwareCheck[] CheckAll(string[] ids, bool allowAnyDesk32, Func<bool> cancelled = null,
+            bool machineOnly = false, bool currentUserOnly = false)
+        {
+            var probes = ids.Where(id => id != Win10Tweaker.Id).Distinct(StringComparer.Ordinal)
+                .ToDictionary(id => id, id => new InstalledProbe(SoftwareCatalog.Find(id)), StringComparer.Ordinal);
+            bool partial = false;
+            if (probes.Count != 0)
+                foreach (RegistryHive hive in machineOnly ? new[] { RegistryHive.LocalMachine } :
+                    currentUserOnly ? new[] { RegistryHive.CurrentUser } : new[] { RegistryHive.LocalMachine, RegistryHive.CurrentUser })
+                foreach (RegistryView view in LibraryDetection.Views())
+                using (var baseKey = RegistryKey.OpenBaseKey(hive, view))
+                using (var root = ReadKey(baseKey, @"Software\Microsoft\Windows\CurrentVersion\Uninstall", ref partial))
                 {
-                    using (var key=ReadKey(root,name,ref partial))
+                    if (root == null) continue;
+                    foreach (string name in root.GetSubKeyNames())
                     {
-                        if(key==null)continue;
-                        string display=Convert.ToString(key.GetValue("DisplayName"));
-                        if(!Matches(id,display))continue;
-                        registered=true;
-                        string version=NormalizeVersion(id,Convert.ToString(key.GetValue("DisplayVersion"))), location=Convert.ToString(key.GetValue("InstallLocation"));
-                        var candidates=new List<string>();
-                        location=NormalizePath(location); if (location!=null) candidates.Add(Path.GetFileName(location).Equals(app.Exe,StringComparison.OrdinalIgnoreCase) ? location : Path.Combine(location,app.Exe));
-                        string icon=NormalizePath(IconPath(Convert.ToString(key.GetValue("DisplayIcon")))); if (icon!=null && Path.GetFileName(icon).Equals(app.Exe,StringComparison.OrdinalIgnoreCase)) candidates.Add(icon);
-                        string uninstall=Convert.ToString(key.GetValue("UninstallString"));
-                        string uninstaller=uninstall.StartsWith("\"") ? uninstall.Split('"').ElementAtOrDefault(1) : Regex.Match(uninstall,@"^(.+?\.exe)(?:\s|$)",RegexOptions.IgnoreCase).Groups[1].Value;
-                        uninstaller=NormalizePath(uninstaller);
-                        if (!String.IsNullOrWhiteSpace(uninstaller)) candidates.Add(Path.Combine(Path.GetDirectoryName(uninstaller),app.Exe));
-                        candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),app.Folder,app.Exe));
-                        if (id=="anydesk") candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),app.Folder,app.Exe));
-                        foreach (string candidate in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+                        if (cancelled != null && cancelled()) throw new OperationCanceledException();
+                        using (var key = ReadKey(root, name, ref partial))
                         {
-                            if (!Path.IsPathRooted(candidate) || !File.Exists(candidate)) continue;
-                            try
-                            {
-                                ToolsDeployment.SafePath(candidate); string arch=SoftwareCatalog.Architecture(candidate);
-                                if (arch!="x64" && !(arch=="x86" && (app.IsServicePackage && id!="telegram" || allowAnyDesk32 && id=="anydesk"))) continue;
-                                var meta=FileVersionInfo.GetVersionInfo(candidate); string expected=app.Name;
-                                if (id!="startallback" && (meta.ProductName ?? "").IndexOf(expected,StringComparison.OrdinalIgnoreCase)<0) continue;
-                                Version parsed; if (!Version.TryParse(version,out parsed)) continue;
-                                string fileVersion=String.Format("{0}.{1}.{2}.{3}",meta.FileMajorPart,meta.FileMinorPart,meta.FileBuildPart,meta.FilePrivatePart);
-                                // RuDesktop's FileVersion includes a literal @BUILD/private build
-                                // number. ProductVersion is its MSI/ARP version domain.
-                                string comparable=id=="rudesktop" ? meta.ProductVersion : fileVersion;
-                                Version comparableVersion;
-                                if(!Version.TryParse(comparable,out comparableVersion) ||
-                                    (app.IsServicePackage ? !VersionMatchesRegistration(comparableVersion,parsed) : SoftwareCatalog.Compare(comparable,version)!=0))continue;
-                                valid.Add(new SoftwareCheck { Id=id,Version=version,VersionLabel=DisplayVersion(id,display,parsed),
-                                    Executable=candidate,State=LibraryState.Installed,Detail="Регистрация и EXE подтверждены, разрядность "+arch });
-                            }
-                            catch (IOException) { } catch (UnauthorizedAccessException) { }
+                            if (key == null) continue;
+                            string display = Convert.ToString(key.GetValue("DisplayName"));
+                            foreach (var probe in probes.Values)
+                                if (Matches(probe.Id, display)) probe.Read(key, display, allowAnyDesk32);
                         }
                     }
                 }
-            }
-            if (valid.Count>0) return valid.Aggregate((a,b)=>SoftwareCatalog.Compare(a.Version,b.Version)>=0 ? a : b);
-            return new SoftwareCheck { Id=id,Version="",Executable="",State=registered||partial ? LibraryState.Unknown : LibraryState.Missing,Detail=!registered&&partial ? "Часть реестра недоступна; нужна проверка с правами администратора" : registered ? "Регистрация есть; версия, файл или нужная разрядность не подтверждены" : "Не установлено" };
+            if (cancelled != null && cancelled()) throw new OperationCanceledException();
+            return ids.Select(id => id == Win10Tweaker.Id ? Win10Tweaker.Detect() : probes[id].Result(partial)).ToArray();
         }
+
+        private sealed class InstalledProbe
+        {
+            private readonly SoftwareDefinition app;
+            private readonly List<SoftwareCheck> valid = new List<SoftwareCheck>();
+            private bool registered;
+            internal string Id { get { return app.Id; } }
+
+            internal InstalledProbe(SoftwareDefinition app) { this.app = app; }
+
+            internal void Read(RegistryKey key, string display, bool allowAnyDesk32)
+            {
+                registered = true;
+                string id = Id;
+                string version=NormalizeVersion(id,Convert.ToString(key.GetValue("DisplayVersion"))), location=Convert.ToString(key.GetValue("InstallLocation"));
+                var candidates=new List<string>();
+                location=NormalizePath(location); if (location!=null) candidates.Add(Path.GetFileName(location).Equals(app.Exe,StringComparison.OrdinalIgnoreCase) ? location : Path.Combine(location,app.Exe));
+                string icon=NormalizePath(IconPath(Convert.ToString(key.GetValue("DisplayIcon")))); if (icon!=null && Path.GetFileName(icon).Equals(app.Exe,StringComparison.OrdinalIgnoreCase)) candidates.Add(icon);
+                string uninstall=Convert.ToString(key.GetValue("UninstallString"));
+                string uninstaller=uninstall.StartsWith("\"") ? uninstall.Split('"').ElementAtOrDefault(1) : Regex.Match(uninstall,@"^(.+?\.exe)(?:\s|$)",RegexOptions.IgnoreCase).Groups[1].Value;
+                uninstaller=NormalizePath(uninstaller);
+                if (!String.IsNullOrWhiteSpace(uninstaller)) candidates.Add(Path.Combine(Path.GetDirectoryName(uninstaller),app.Exe));
+                candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),app.Folder,app.Exe));
+                if (id=="anydesk") candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),app.Folder,app.Exe));
+                foreach (string candidate in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    if (!Path.IsPathRooted(candidate) || !File.Exists(candidate)) continue;
+                    try
+                    {
+                        ToolsDeployment.SafePath(candidate); string arch=SoftwareCatalog.Architecture(candidate);
+                        if (arch!="x64" && !(arch=="x86" && (app.IsServicePackage && id!="telegram" || allowAnyDesk32 && id=="anydesk"))) continue;
+                        var meta=FileVersionInfo.GetVersionInfo(candidate); string expected=app.Name;
+                        if (id!="startallback" && (meta.ProductName ?? "").IndexOf(expected,StringComparison.OrdinalIgnoreCase)<0) continue;
+                        Version parsed; if (!Version.TryParse(version,out parsed)) continue;
+                        string fileVersion=String.Format("{0}.{1}.{2}.{3}",meta.FileMajorPart,meta.FileMinorPart,meta.FileBuildPart,meta.FilePrivatePart);
+                        // RuDesktop's FileVersion includes a literal @BUILD/private build
+                        // number. ProductVersion is its MSI/ARP version domain.
+                        string comparable=id=="rudesktop" ? meta.ProductVersion : fileVersion;
+                        Version comparableVersion;
+                        if(!Version.TryParse(comparable,out comparableVersion) ||
+                            (app.IsServicePackage ? !VersionMatchesRegistration(comparableVersion,parsed) : SoftwareCatalog.Compare(comparable,version)!=0))continue;
+                        valid.Add(new SoftwareCheck { Id=id,Version=version,VersionLabel=DisplayVersion(id,display,parsed),
+                            Executable=candidate,State=LibraryState.Installed,Detail="Регистрация и EXE подтверждены, разрядность "+arch });
+                    }
+                    catch (IOException) { } catch (UnauthorizedAccessException) { }
+                }
+            }
+
+            internal SoftwareCheck Result(bool partial)
+            {
+                if (valid.Count > 0) return valid.Aggregate((a, b) => SoftwareCatalog.Compare(a.Version, b.Version) >= 0 ? a : b);
+                return new SoftwareCheck
+                {
+                    Id = Id, Version = "", Executable = "", State = registered || partial ? LibraryState.Unknown : LibraryState.Missing,
+                    Detail = !registered && partial ? "Часть реестра недоступна; нужна проверка с правами администратора" :
+                        registered ? "Регистрация есть; версия, файл или нужная разрядность не подтверждены" : "Не установлено"
+                };
+            }
+        }
+
         internal static string Query(string mode)
         {
             if(mode!="x64-only" && mode!="allow-anydesk32" && mode!="service-local")throw new InvalidDataException("Неверный режим проверки");
             var doc=new XmlDocument();var root=doc.CreateElement("programs");doc.AppendChild(root);
-            foreach(var app in mode=="service-local" ? SoftwareCatalog.ServiceApps : SoftwareCatalog.Apps){var check=Check(app.Id,mode=="allow-anydesk32");var node=doc.CreateElement("app");node.SetAttribute("id",check.Id);node.SetAttribute("version",check.Version);node.SetAttribute("versionLabel",check.VersionLabel??"");node.SetAttribute("exe",check.Executable);node.SetAttribute("state",check.State.ToString());node.SetAttribute("detail",check.Detail);root.AppendChild(node);}return doc.OuterXml;
+            var ids = (mode == "service-local" ? SoftwareCatalog.ServiceApps : SoftwareCatalog.Apps).Select(app => app.Id).ToArray();
+            foreach (var check in CheckAll(ids, mode == "allow-anydesk32", () => LibraryCancellation.Requested)) {var node=doc.CreateElement("app");node.SetAttribute("id",check.Id);node.SetAttribute("version",check.Version);node.SetAttribute("versionLabel",check.VersionLabel??"");node.SetAttribute("exe",check.Executable);node.SetAttribute("state",check.State.ToString());node.SetAttribute("detail",check.Detail);root.AppendChild(node);}return doc.OuterXml;
         }
         internal static SoftwareCheck[] ParseQuery(string xml)
         { return ParseQuery(xml,false); }

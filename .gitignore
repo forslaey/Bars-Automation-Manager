@@ -35,3 +35,7 @@ LibraryReports/
 preview*.png
 **/preview*.png
 
+*.enc
+*.dtk
+target/
+releases/

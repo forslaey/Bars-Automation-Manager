@@ -91,6 +91,7 @@ namespace ServiceTool
                 if (!AssignProcessToJobObject(job, process.Process)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Не удалось организовать контроль дочерних процессов. Установка не запускалась.");
                 if (ResumeThread(process.Thread) == UInt32.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
                 resumed = true;
+                ApplicationJournal.Event("Установщики", "installer.start", "Запущен установщик «" + Path.GetFileName(start.FileName) + "».", "executable=" + start.FileName);
                 Stopwatch elapsed = Stopwatch.StartNew(); long last = -1, cancelAt = -1; bool forced = false;
                 while (true)
                 {
@@ -134,8 +135,11 @@ namespace ServiceTool
                 }
                 uint code;
                 if (!GetExitCodeProcess(process.Process, out code)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                ApplicationJournal.Result("Установщики", "installer.exit", unchecked((int)code), "Завершён установщик «" + Path.GetFileName(start.FileName) + "»");
+                ApplicationJournal.Event("Установщики", "installer.duration", null, "ms=" + elapsed.ElapsedMilliseconds);
                 return unchecked((int)code);
             }
+            catch (Exception error) { ApplicationJournal.Failure("Установщики", "installer.failure", error); throw; }
             finally
             {
                 // Closing this private kill-on-close job also cleans up its own tree after exceptions.
@@ -232,8 +236,11 @@ namespace ServiceTool
         {
             if (!Enum.IsDefined(typeof(LibraryOperation), operation)) throw new ArgumentException("Неизвестная операция");
             if (cancelSignal.WaitOne(0)) throw new OperationCanceledException("Очередь отменена до запуска следующего компонента");
-            Send(pipe, operation.ToString().ToLowerInvariant(), LibraryCatalog.Serialize(package), root ?? "");
-            return Receive(progress);
+            using (PerformanceTrace.Begin("libraries.worker.roundtrip." + operation))
+            {
+                Send(pipe, operation.ToString().ToLowerInvariant(), LibraryCatalog.Serialize(package), root ?? "");
+                return Receive(progress);
+            }
         }
         internal LibraryInstallResult ExecuteSystem(string action, string data, string path, Action<string> progress)
         {
@@ -251,6 +258,7 @@ namespace ServiceTool
                 int code, state;
                 if (response[0] != "result" || !Int32.TryParse(response[1], out code) || !Int32.TryParse(response[3], out state) || state < 0 || state > 3)
                     throw new InvalidDataException("Некорректный ответ установщика.");
+                ApplicationJournal.Result("Системные операции", "worker.result", code, "Получен результат системной операции");
                 return new LibraryInstallResult { ExitCode = code, Message = response[2], State = (LibraryState)state, LogPath = response[4] };
             }
         }
@@ -293,13 +301,13 @@ namespace ServiceTool
                             try { result = system ? ManagerSystemActions.Execute(request[0], request[1], request[2], heartbeat.SetPhase) : InstallVerified(package, request[2], pipeName.Substring(13), heartbeat.SetPhase, () => Volatile.Read(ref connected) == 1, operation); }
                             catch (Exception ex)
                             {
-                                string failure = "";
-                                try { string directory = LogDirectory(pipeName.Substring(13)); Directory.CreateDirectory(directory); failure = Path.Combine(directory, package.Id + "-error.txt"); File.WriteAllText(failure, DateTime.Now.ToString("O") + Environment.NewLine + request[0] + " " + package.Name + Environment.NewLine + ex.ToString(), Utf8); } catch { }
+                                ApplicationJournal.Failure("Системные операции", "worker.failure", ex);
                                 var native = ex as Win32Exception;
-                                result = new LibraryInstallResult { ExitCode = ex is OperationCanceledException ? 1602 : native == null ? -1 : native.NativeErrorCode, State = LibraryState.Unknown, Message = ex.Message, LogPath = failure };
+                                result = new LibraryInstallResult { ExitCode = ex is OperationCanceledException ? 1602 : native == null ? -1 : native.NativeErrorCode, State = LibraryState.Unknown, Message = ex.Message };
                             }
                         }
                         LibraryCancellation.Current = null;
+                        ApplicationJournal.Result("Системные операции", "worker.completed", result.ExitCode, system ? request[0] : request[0] + " " + package.Name);
                         if (Volatile.Read(ref connected) == 0) return 1;
                         Send(pipe, "result", result.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture), result.Message,
                             ((int)result.State).ToString(System.Globalization.CultureInfo.InvariantCulture), result.LogPath ?? "");
@@ -337,7 +345,7 @@ namespace ServiceTool
                 finally { gate.ReleaseMutex(); }
             }
         }
-        private static string LogDirectory(string session) { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "BARS", "Manager", "LibraryLogs", session); }
+        private static string LogDirectory(string session) { return Path.Combine(ApplicationJournal.InstallerFolder("LibraryLogs"), session); }
         private static LibraryInstallResult InstallCore(LibraryPackage package, string root, string session, Action<string> progress, Func<bool> connected, LibraryOperation operation)
         {
             if (package.Kind == LibraryKind.Composite) throw new InvalidOperationException("RuntimePack Full исключён из установки");
@@ -365,10 +373,8 @@ namespace ServiceTool
                 progress("Проверяем SHA-256 и подготавливаем локальную копию " + package.Name);
                 string source = LibrarySource.PackagePath(LibrarySource.NormalizeRoot(root), package);
                 using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
-                {
-                    LibrarySource.VerifyStream(input, package); input.Position = 0;
-                    using (var output = new FileStream(verified, FileMode.CreateNew, FileAccess.Write, FileShare.None)) LibraryCancellation.Copy(input, output);
-                }
+                using (var output = new FileStream(verified, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    LibrarySource.CopyVerified(input, output, package);
                 using (var locked = new FileStream(verified, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
                     LibrarySource.VerifyStream(locked, package);

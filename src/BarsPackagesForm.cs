@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -56,6 +56,9 @@ namespace ServiceTool
         {
             internal string Name, Path, RelativePath;
             internal string AndroidRelative;
+            internal string Pax;
+            internal bool Driver, Driver64, DriverOnYandex;
+            internal int DriverOrder;
             internal bool IsAndroid { get { return AndroidRelative != null; } }
             internal BarsReleaseCatalog.Artifact Remote;
             internal BundleRemoteFile YandexFile;
@@ -65,6 +68,10 @@ namespace ServiceTool
             internal bool Local, Exists;
             internal string LocalError;
             internal Version Version;
+            internal string WrappedName;
+            internal string LocalVersion;
+            internal int NameWidth;
+            internal Font NameFont;
             internal VersionGroup Group;
         }
 
@@ -88,6 +95,33 @@ namespace ServiceTool
         }
 
         private readonly List<VersionGroup> rootGroups = new List<VersionGroup>();
+        private readonly Dictionary<string, Bitmap> driverIcons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+
+        private readonly Dictionary<string, string> iconVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private void LoadDriverIcons(IEnumerable<Package> packages)
+        {
+            foreach (var item in packages.Where(p => p.Driver && p.Pax == null && p.Exists && String.IsNullOrEmpty(p.LocalError)))
+            {
+                try
+                {
+                    var file = new FileInfo(item.Path);
+                    string stamp = file.LastWriteTimeUtc.Ticks + "/" + file.Length;
+                    string previous;
+                    if (iconVersions.TryGetValue(item.Path, out previous) && previous == stamp) continue;
+                    Bitmap stale;
+                    if (driverIcons.TryGetValue(item.Path, out stale))
+                    {
+                        driverIcons.Remove(item.Path);
+                        iconVersions.Remove(item.Path);
+                        stale.Dispose();
+                    }
+                    using (var icon = System.Drawing.Icon.ExtractAssociatedIcon(item.Path))
+                        if (icon != null) { driverIcons.Add(item.Path, icon.ToBitmap()); iconVersions[item.Path] = stamp; }
+                }
+                catch (Exception error) { Log("Не удалось получить значок АТОЛ: " + error.Message); }
+            }
+        }
+
         private Package[] loadedPackages = new Package[0];
         private Dictionary<string, ArchiveStamp> archiveCache = new Dictionary<string, ArchiveStamp>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> expandedGroups = new HashSet<string>(StringComparer.Ordinal);
@@ -101,12 +135,14 @@ namespace ServiceTool
             DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Источник скачивания" };
         private readonly YandexBundleSource yandex = new YandexBundleSource();
         private List<BundleRemoteFile> yandexFiles = new List<BundleRemoteFile>();
+        private bool partialDriverScan;
+        private readonly List<BundleRemoteFile> driverFiles = new List<BundleRemoteFile>();
         private List<BundleRemoteFile> androidFiles = new List<BundleRemoteFile>();
         private readonly Label localSource;
         private readonly ServiceGrid grid = new ServiceGrid();
         private readonly LibraryGridScrollBar scroll = new LibraryGridScrollBar { Dock = DockStyle.Right, Width = 14, AlignToRows = true, AutoHideWhenUnused = true, UseCardBackground = true, DeferScrollCorrection = true };
         private readonly DownloadProgressView progress = new DownloadProgressView { Dock = DockStyle.Fill };
-        private readonly JournalTextBox journal = new JournalTextBox { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true };
+        private readonly JournalTextBox journal = new JournalTextBox { FollowUpdates = true, Dock = DockStyle.Fill, ReadOnly = true, Multiline = true };
         private readonly BrandButton scan, download, apply, cancel, menu, sql;
         private List<BarsReleaseCatalog.Artifact> remote = new List<BarsReleaseCatalog.Artifact>();
         private BarsReleaseCatalog catalog;
@@ -115,7 +151,7 @@ namespace ServiceTool
         private readonly HashSet<Package> markedPackages = new HashSet<Package>();
         private readonly Dictionary<string, string> deployedFolders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private bool sqlOpen;
-        private sealed class InstallerStillRunningException : IOException
+        internal sealed class InstallerStillRunningException : IOException
         {
             internal readonly Task Completion;
             internal readonly string PackageName;
@@ -126,8 +162,9 @@ namespace ServiceTool
                 Completion = Task.Run(() => { using (process) process.WaitForExit(); });
             }
         }
-        private bool installing;
+        private bool installing, operationVisible;
         private bool closeAfterOperation;
+        private int appliedSource;
 
         protected BarsPackagesForm(bool services, string localFolder = null) : base(services ? "Службы и агенты Барс" : "Программы Барс", new Size(1100, 780))
         {
@@ -143,6 +180,7 @@ namespace ServiceTool
                 body.RowStyles.Add(new RowStyle(height == 0 ? SizeType.Percent : SizeType.Absolute, height == 0 ? 100 : height));
             var heading = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
             heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            heading.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
             heading.Controls.Add(ModuleHeading(Text), 0, 0);
             body.Controls.Add(heading, 0, 0);
@@ -155,18 +193,64 @@ namespace ServiceTool
             sourcePicker.SelectedIndex = 0;
             sql = Button(services ? "Подключение к базе данных" : "Настройка подключения к базе данных", false);
             sql.Margin = Padding.Empty;
-            body.RowStyles[2].Height = ModuleNavigation.FooterButtonHeight + 8;
+            body.RowStyles[2].Height = ModuleNavigation.FooterButtonHeight + 4 + ModuleNavigation.ActionGap;
             var sourceRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty,
-                Padding = new Padding(0, 4, 0, 4) };
+                Padding = new Padding(0, 4, 0, ModuleNavigation.ActionGap) };
             sourceRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             sourceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            sourceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, services ? 226 : 312));
+            sourceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, services ? 260 : 332));
             sourcePicker.Anchor = AnchorStyles.Left;
             sourcePicker.Margin = Padding.Empty;
             sql.Dock = DockStyle.Fill;
             sourceRow.Controls.Add(sourcePicker, 0, 0);
             sourceRow.Controls.Add(sql, 1, 0);
+            // Measure with the current font after WinForms has scaled the controls.
+            sourceRow.RowCount = 2;
+            sourceRow.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
+            sql.Anchor = AnchorStyles.Right;
+            bool arrangingSource = false;
+            sourceRow.Layout += delegate
+            {
+                if (arrangingSource || !sourceRow.IsHandleCreated || sourceRow.ClientSize.Width <= 0) return;
+                arrangingSource = true;
+                try
+                {
+                    using (var dc = sourceRow.CreateGraphics())
+                    {
+                        float scale = dc.DpiX / 96f;
+                        int gap = (int)Math.Ceiling(ModuleNavigation.ActionGap * scale);
+                        int available = sourceRow.DisplayRectangle.Width;
+                        var flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+                        int picker = Math.Max(sourcePicker.MinimumSize.Width, (int)Math.Ceiling(230 * scale));
+                        foreach (object item in sourcePicker.Items)
+                            picker = Math.Max(picker, TextRenderer.MeasureText(dc, item.ToString(), sourcePicker.Font,
+                                Size.Empty, flags).Width + (int)Math.Ceiling(52 * scale));
+                        int preferred = Math.Max(TextRenderer.MeasureText(dc, sql.Text, sql.Font, Size.Empty, flags).Width + 24,
+                            (int)Math.Ceiling((services ? 260 : 332) * scale));
+                        bool stacked = available < picker + gap + preferred;
+                        int width = Math.Min(available, preferred);
+                        int height = Math.Max((int)Math.Ceiling(ModuleNavigation.FooterButtonHeight * scale),
+                            TextRenderer.MeasureText(dc, sql.Text, sql.Font, new Size(Math.Max(1, width - 16), Int32.MaxValue),
+                                TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak).Height + 12);
+                        int extra = stacked ? height + gap + 4 : 0;
+                        int total = sourceRow.Padding.Vertical + extra + (stacked ? sourcePicker.Height : Math.Max(height, sourcePicker.Height));
+                        if (sourceRow.GetRow(sql) != (stacked ? 1 : 0))
+                        {
+                            sourceRow.SetCellPosition(sql, new TableLayoutPanelCellPosition(stacked ? 0 : 1, stacked ? 1 : 0));
+                            sql.Margin = new Padding(0, stacked ? gap : 0, 0, 0);
+                        }
+                        sourceRow.ColumnStyles[1].Width = stacked ? 0 : width;
+                        sourceRow.RowStyles[1].Height = extra;
+                        sourcePicker.Width = Math.Min(available, picker);
+                        sourcePicker.DropDownWidth = picker;
+                        sql.Size = new Size(width, height);
+                        if (body.RowStyles[2].Height != total) body.RowStyles[2].Height = total;
+                    }
+                }
+                finally { arrangingSource = false; }
+            };
             body.Controls.Add(sourceRow, 0, 2);
+            Shown += delegate { sourceRow.PerformLayout(); body.PerformLayout(); };
             sourcePicker.SelectedIndexChanged += ChangeSource;
             var card = new Card { Dock = DockStyle.Fill, Padding = new Padding(10), Margin = Padding.Empty };
             grid.Dock = DockStyle.Fill;
@@ -189,8 +273,12 @@ namespace ServiceTool
             grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "", AutoSizeMode = DataGridViewAutoSizeColumnMode.None, Width = 36 });
             foreach (string label in new[] { "Файл", "Версия", "Источник", "Состояние" })
                 grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = label, FillWeight = label == "Файл" ? 185 : label == "Источник" ? 110 : 80,
-                    MinimumWidth = label == "Источник" ? 129 : 28, SortMode = DataGridViewColumnSortMode.NotSortable });
+                    MinimumWidth = label == "Файл" ? 160 : label == "Источник" ? 129 : 104, SortMode = DataGridViewColumnSortMode.NotSortable });
             grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Ярлык", FillWeight = 40, MinimumWidth = 68 });
+            foreach (int index in new[] { 1, 2, 3, 4 })
+                grid.Columns[index].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            grid.RowTemplate.MinimumHeight = grid.RowTemplate.Height;
+            grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCellsExceptHeaders;
             grid.ClientSizeChanged += delegate { FitColumns(); };
             grid.CellMouseDown += (sender, args) =>
             {
@@ -203,7 +291,12 @@ namespace ServiceTool
             {
                 var package = row.Tag as Package;
                 if (package == null) return TableIcon.None;
-                return services ? TableIcon.CommandPrompt : TableIcons.BarsPackage(package.Name, package.IsAndroid);
+                return package.Driver ? TableIcon.CashDesk : services ? TableIcon.CommandPrompt : TableIcons.BarsPackage(package.Name, package.IsAndroid);
+            }, row =>
+            {
+                var item = row.Tag as Package;
+                Bitmap icon;
+                return item != null && item.Driver && driverIcons.TryGetValue(item.Path, out icon) ? icon : null;
             });
             grid.KeyDown += (sender, args) =>
             {
@@ -243,12 +336,49 @@ namespace ServiceTool
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, 10, 0, 0) };
             footer.Controls.Add(menu);
             footer.Controls.Add(close);
-            ModuleNavigation.RightAlignedFooter(footer, showJournal, menu, close);
-            body.Controls.Add(footer, 0, 6);
-            Root.Controls.Add(TableWorkspace.WithFooter(body, grid, footer), 0, 1);
+            bool narrow;
+            using (var dc = Graphics.FromHwnd(IntPtr.Zero))
+                narrow = Screen.FromPoint(Cursor.Position).WorkingArea.Width < (3 * ModuleNavigation.FooterButtonWidth +
+                    2 * ModuleNavigation.ActionGap + Root.Padding.Horizontal + 16) * dc.DpiX / 96f;
+            if (narrow)
+            {
+                var journalRow = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, 10, 0, 0) };
+                ModuleNavigation.RightAlignedFooter(journalRow, showJournal);
+                body.RowCount++;
+                body.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+                body.Controls.Add(journalRow, 0, 6);
+                ModuleNavigation.RightAlignedFooter(footer, menu, close);
+            }
+            else ModuleNavigation.RightAlignedFooter(footer, showJournal, menu, close);
+            body.Controls.Add(footer, 0, body.RowCount - 1);
+            var workspace = (TableLayoutPanel)TableWorkspace.WithFooter(body, grid, footer, 2);
+            var frame = (FillContentPanel)workspace.GetControlFromPosition(0, 0);
+            frame.PreferredTable = null;
+            Root.Controls.Add(workspace, 0, 1);
+            Shown += delegate
+            {
+                using (var dc = grid.CreateGraphics())
+                {
+                    float scale = dc.DpiY / 96f;
+                    body.RowStyles[0].Height = Math.Max(body.RowStyles[0].Height, ThemeToggleButton.StandardSize(scale).Height + 8);
+                    var headerFont = grid.ColumnHeadersDefaultCellStyle.Font ?? grid.Font;
+                    foreach (DataGridViewColumn col in grid.Columns)
+                    {
+                        if (col.Index == 0) continue;
+                        Size measured = TextRenderer.MeasureText(dc, col.HeaderText, headerFont, Size.Empty,
+                            TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                        col.MinimumWidth = Math.Max(col.MinimumWidth, measured.Width + 16);
+                        grid.ColumnHeadersHeight = Math.Max(grid.ColumnHeadersHeight, measured.Height + 16);
+                    }
+                    FitColumns();
+                }
+                ActiveControl = sourcePicker;
+                frame.AutoScrollPosition = Point.Empty;
+            };
             scan.Click += Scan;
             download.Click += Download;
             apply.Click += Apply;
+            grid.CellFormatting += FormatPackageName;
             grid.CurrentCellChanged += delegate { UpdateSqlAction(); };
             grid.SelectionChanged += delegate { UpdateSqlAction(); };
             sql.Click += async delegate
@@ -266,26 +396,37 @@ namespace ServiceTool
                 deployedFolders.TryGetValue(item.Name, out deployed);
                 await ShowSqlSettings(item.Name, deployed);
             };
-            cancel.Click += delegate { if (operation != null) operation.Cancel(); };
-            menu.Click += delegate { if (!ModuleNavigation.ReturnToHub()) Close(); };
+            cancel.Click += delegate
+            {
+                if (operation != null) operation.Cancel();
+                UpdateActions();
+            };
+            menu.Click += delegate
+            {
+                if (operation == null && !sqlOpen && !ModuleNavigation.ReturnToHub()) Close();
+            };
             close.Click += delegate { Close(); };
-            Shown += async delegate { await Run("Проверяем локальный комплект…", false, _ => { }); };
+            Shown += async delegate
+            {
+                if (localFolder == null) ChooseCatalogs();
+                await RefreshLocalCatalog(cleanIdle: true);
+            };
             if (localFolder == null)
                 Activated += async delegate
                 {
-                    if (operation != null || sqlOpen) return;
+                    if (operation != null || sqlOpen || choosingCatalog) return;
                     string selectedRoot = BundlePreferences.Load(services ? BundleSection.BarsServices : BundleSection.BarsPrograms);
                     string selected = PackageFolder(selectedRoot, services);
-                    if (String.Equals(folder, selected, StringComparison.OrdinalIgnoreCase)) return;
+                    if (String.Equals(bundleRoot, selectedRoot, StringComparison.OrdinalIgnoreCase)) return;
                     bundleRoot = selectedRoot;
                     folder = selected;
+                    ChooseCatalogs();
                     localSource.Text = PackageSourceLabels.LocalBundle + ": " + folder;
                     markedPackages.Clear();
                     loadedPackages = new Package[0];
                     archiveCache.Clear();
                     downloadErrors.Clear();
-                    grid.Rows.Clear();
-                    await Run("Проверяем локальный комплект…", false, _ => { });
+                    await RefreshLocalCatalog(cleanIdle: true);
                 };
             FormClosing += (sender, args) =>
             {
@@ -407,6 +548,48 @@ namespace ServiceTool
             finally { sqlOpen = false; if (!IsDisposed && !Disposing) UpdateActions(); }
         }
 
+        private void FormatPackageName(object sender, DataGridViewCellFormattingEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.ColumnIndex != 1) return;
+            var package = grid.Rows[e.RowIndex].Tag as Package;
+            if (package == null) return;
+            int width = grid.Columns[1].Width - e.CellStyle.Padding.Horizontal - 8;
+            if (width <= 0) return;
+            if (package.WrappedName == null || package.NameWidth != width || package.NameFont != e.CellStyle.Font)
+            {
+                package.WrappedName = WrapFileName(package.Name, e.CellStyle.Font, width);
+                package.NameWidth = width;
+                package.NameFont = e.CellStyle.Font;
+            }
+            e.Value = package.WrappedName;
+            e.FormattingApplied = true;
+        }
+
+        internal static string WrapFileName(string name, Font font, int width)
+        {
+            var lines = new List<string>();
+            while (name.Length > 0)
+            {
+                int lo = 1, hi = name.Length;
+                while (lo < hi)
+                {
+                    int mid = (lo + hi + 1) / 2;
+                    if (TextRenderer.MeasureText(name.Substring(0, mid), font, Size.Empty,
+                        TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width <= width) lo = mid;
+                    else hi = mid - 1;
+                }
+                if (lo < name.Length)
+                {
+                    int split = name.LastIndexOfAny(new[] { '.', '_', '-', ' ' }, lo - 1);
+                    if (split >= lo / 2) lo = split + 1;
+                    if (Char.IsHighSurrogate(name[lo - 1])) lo = lo == 1 ? 2 : lo - 1;
+                }
+                lines.Add(name.Substring(0, lo));
+                name = name.Substring(lo);
+            }
+            return String.Join(Environment.NewLine, lines);
+        }
+
         private void FitColumns()
         {
             var columns = grid.Columns.Cast<DataGridViewColumn>().Skip(1).ToArray();
@@ -424,7 +607,7 @@ namespace ServiceTool
 
         internal static string PackageFolder(string root, bool services)
         {
-            return Path.Combine(root, "_soft", "_Bars", services ? "_Services" : "_Soft");
+            return BarsPackagePaths.LocalBranch(Path.Combine(root, "_soft", "_Bars"), services ? "Services" : "Soft");
         }
 
         string IModuleOperation.ActiveOperation { get { return operation == null ? null : Text; } }
@@ -473,6 +656,11 @@ namespace ServiceTool
                 return;
             }
             bool selected = !wasSelected;
+            if (selected && (item.Driver ? markedPackages.Count != 0 : markedPackages.Any(p => p.Driver)))
+            {
+                BrandMessageBox.Show(this, "Выбери один драйвер отдельно от других пакетов. Разные версии могут заменить друг друга.", Text);
+                return;
+            }
             if (selected) markedPackages.Add(item);
             else markedPackages.Remove(item);
             item.Shortcut = selected && CanCreateShortcut(item);
@@ -484,7 +672,7 @@ namespace ServiceTool
 
         private bool CanCreateShortcut(Package item)
         {
-            return !item.IsAndroid && (services || BarsReleaseCatalog.HasSilentProfile(item.Name));
+            return item.Pax == null && !item.IsAndroid && (services || item.Driver || BarsReleaseCatalog.HasSilentProfile(item.Name));
         }
 
         private void PaintCheck(object sender, DataGridViewCellPaintingEventArgs args)
@@ -513,7 +701,7 @@ namespace ServiceTool
             }
             if (item.Local || item.CanDownload)
                 ChoiceMark.DrawCell(args.Graphics, args.CellBounds, Colors, Equals(args.Value, true));
-            else if (args.ColumnIndex == 0)
+            else if (args.ColumnIndex == 0 && !(item.Driver && item.DriverOnYandex && !item.Exists))
                 ChoiceMark.DrawUnavailable(args.Graphics, args.CellBounds, Colors);
             else
                 ChoiceMark.DrawDash(args.Graphics, args.CellBounds, grid.Font, Colors.Muted);
@@ -556,18 +744,18 @@ namespace ServiceTool
         {
             var row = grid.CurrentRow;
             var package = row != null && row.Selected ? row.Tag as Package : null;
-            return package != null && !package.IsAndroid &&
+            return package != null && !package.Driver && !package.IsAndroid &&
                 (services || BarsSqlConfiguration.SupportsPackage(package.Name)) ? package : null;
         }
 
         private void UpdateSqlAction()
         {
-            sql.Enabled = operation == null && !sqlOpen && SqlSelection() != null;
+            sql.Enabled = !operationVisible && !sqlOpen && SqlSelection() != null;
         }
 
         private void UpdateActions()
         {
-            bool idle = operation == null && !sqlOpen;
+            bool idle = !operationVisible && !sqlOpen;
             var selected = Selected();
             bool android = selected.Length > 0 && selected.All(item => item.IsAndroid);
             scan.Enabled = menu.Enabled = sourcePicker.Enabled = idle;
@@ -576,9 +764,9 @@ namespace ServiceTool
             if (!services) apply.Text = android ? "Копировать APK" : "Установить";
             apply.Enabled = idle && (android ? selected.All(item => item.Local || item.YandexFile != null) :
                 selected.Length > 0 && selected.All(item => !item.IsAndroid && item.Local &&
-                (services || BarsReleaseCatalog.HasSilentProfile(item.Name))));
+                (services || item.Driver || BarsReleaseCatalog.HasSilentProfile(item.Name))));
             cancel.Text = installing ? "Прекратить ожидание" : "Отменить";
-            cancel.Enabled = !idle;
+            cancel.Enabled = operationVisible && operation != null && !operation.IsCancellationRequested;
         }
 
         private static string CheckServiceArchive(string path, CancellationToken token,
@@ -614,20 +802,53 @@ namespace ServiceTool
             }
         }
 
-        private async Task RefreshRows(CancellationToken token)
+        private bool choosingCatalog;
+        private string selectedAndroid;
+        internal static string BranchQuestion(string name)
+        {
+            return "В обеих папках есть файлы. Открыть " + name + "?\r\n\r\n«Да» — " + name + ".\r\n«Нет» — _" + name + ".\r\nФайлы останутся на своих местах.";
+        }
+        private string ChooseBranch(string parent, string name)
+        {
+            string current = Path.Combine(parent, name), legacy = Path.Combine(parent, "_" + name);
+            if (Directory.Exists(legacy) && Directory.Exists(current) &&
+                BarsPackagePaths.HasPackages(current, name) && BarsPackagePaths.HasPackages(legacy, name))
+            {
+                return BrandMessageBox.Show(this, BranchQuestion(name), "Выбор каталога Барс",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes ? current : legacy;
+            }
+            return BarsPackagePaths.LocalBranch(parent, name);
+        }
+        private void ChooseCatalogs()
+        {
+            choosingCatalog = true;
+            try
+            {
+                string parent = Path.Combine(bundleRoot, "_soft", "_Bars");
+                folder = ChooseBranch(parent, services ? "Services" : "Soft");
+                if (!services) selectedAndroid = ChooseBranch(parent, "Android");
+                localSource.Text = PackageSourceLabels.LocalBundle + ": " + folder;
+            }
+            finally { choosingCatalog = false; }
+        }
+
+        protected virtual IEnumerable<string> ReadLocalPackagePaths(string path, CancellationToken token)
+        {
+            return BarsPackagePaths.LocalFiles(path, services, token);
+        }
+
+        private async Task RefreshRows(CancellationToken token, bool localOnly = false)
         {
             var files = new Dictionary<string, Package>(StringComparer.OrdinalIgnoreCase);
-            var marked = new HashSet<string>(Selected().Select(item => item.RelativePath), StringComparer.OrdinalIgnoreCase);
-            var shortcuts = new HashSet<string>(loadedPackages.Where(item => item.Shortcut)
-                .Select(item => item.RelativePath), StringComparer.OrdinalIgnoreCase);
+            DualConnector.LocalCheck bankCheck = null;
             var previousCache = new Dictionary<string, ArchiveStamp>(archiveCache, StringComparer.OrdinalIgnoreCase);
             var nextCache = new ConcurrentDictionary<string, ArchiveStamp>(StringComparer.OrdinalIgnoreCase);
             await Task.Run(() =>
             {
-                foreach (string relative in BarsPackagePaths.LocalFiles(folder, services, token))
+                foreach (string relative in ReadLocalPackagePaths(folder, token))
                     files.Add(relative, NewPackage(relative));
                 var legacyByName = files.Values.ToLookup(item => item.Name, StringComparer.OrdinalIgnoreCase);
-                foreach (var file in remote.OrderBy(item => item.Channel != "stable"))
+                foreach (var file in remote.Where(item => !localOnly).OrderBy(item => item.Channel != "stable"))
                 {
                     string relative = BarsPackagePaths.Official(file.fileName, file.Version, services);
                     Package package;
@@ -639,7 +860,7 @@ namespace ServiceTool
                     }
                     if (package.Remote == null) package.Remote = file;
                 }
-                foreach (var file in yandexFiles)
+                foreach (var file in yandexFiles.Where(item => !localOnly))
                 {
                     string relative = BarsPackagePaths.Relative(file.Path, services);
                     Package package;
@@ -649,13 +870,73 @@ namespace ServiceTool
                 }
                 if (!services)
                 {
-                    string androidFolder = Path.Combine(Path.GetDirectoryName(folder), "_Android");
+                    string bank = Path.GetFullPath(Path.Combine(folder, "..", "..", "_Drivers", "DualConnector"));
+                    bankCheck = new DualConnector.LocalCheck(bank, token);
+                    foreach (string pax in DualConnector.Versions)
+                    {
+                        string path = Path.Combine(bank, DualConnector.Archive);
+                        string usb = Path.Combine(bank, DualConnector.Source(pax));
+                        bool onDisk = File.Exists(path) && File.Exists(usb);
+                        bool online = !localOnly && new[] { path, usb }.All(local => driverFiles.Any(file =>
+                            file.Size > 0 && String.Equals(file.Path, DualConnector.Branch + "/" + Path.GetFileName(local), StringComparison.OrdinalIgnoreCase) &&
+                            (!File.Exists(local) || file.Size == new FileInfo(local).Length)));
+                        if (!online && !onDisk && !File.Exists(usb) && !File.Exists(path)) continue;
+                        string id = "_Drivers/DualConnector/PAX-" + pax;
+                        files.Add(id, new Package { Driver = true, Pax = pax, DriverOnYandex = online, DriverOrder = pax == "2.52" ? 0 : 1,
+                            Name = "DualConnector 2 + DC Proxy + PAX " + pax, Version = new Version(DualConnector.Release),
+                            LocalVersion = DualConnector.Release, RelativePath = id, Path = path });
+                    }
+                    string drivers = Path.GetFullPath(Path.Combine(folder, "..", "..", "_Drivers", "ATOL"));
+                    foreach (string path in BarsPackagePaths.DriverFiles(drivers))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        string name = Path.GetFileName(path);
+                        var match = BarsPackagePaths.DriverName(name);
+                        if (!match.Success) continue;
+                        string relative = path.Substring(drivers.Length + 1).Replace('\\', '/');
+                        string key = "_Drivers/ATOL/" + relative;
+                        string ver = match.Groups[1].Value;
+                        bool x64 = match.Groups[2].Value == "64";
+                        Version version;
+                        if (!Version.TryParse(ver, out version)) continue;
+                        int kind = relative.StartsWith("Standard/", StringComparison.OrdinalIgnoreCase) ? 0 :
+                            relative.StartsWith("TS_PIOT/", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
+                        string edition = kind == 0 ? " — Стандартный" : kind == 1 ? " — ТС ПИоТ" : " — тип не указан";
+                        bool available = !localOnly && driverFiles.Any(file =>
+                            String.Equals(file.Path, "/_soft/" + key, StringComparison.OrdinalIgnoreCase) &&
+                            file.Size == new FileInfo(path).Length);
+                        files.Add(key, new Package { Driver = true, DriverOrder = kind * 2 + (x64 ? 1 : 0), DriverOnYandex = available, Version = version, Driver64 = x64, Path = path, RelativePath = key,
+                            Name = "АТОЛ ККТ " + (x64 ? "x64" : "x86") + edition, LocalVersion = ver });
+                    }
+                    if (!localOnly)
+                    {
+                        const string prefix = "/_soft/_Drivers/ATOL/";
+                        foreach (var cloud in driverFiles)
+                        {
+                            if (cloud.Size <= 0 || !cloud.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                            string[] parts = cloud.Path.Substring(prefix.Length).Split('/');
+                            if (parts.Length != 2) continue;
+                            int kind = String.Equals(parts[0], "Standard", StringComparison.OrdinalIgnoreCase) ? 0 :
+                                String.Equals(parts[0], "TS_PIOT", StringComparison.OrdinalIgnoreCase) ? 1 : -1;
+                            var match = BarsPackagePaths.DriverName(parts[1]);
+                            Version version;
+                            if (kind < 0 || !match.Success || !Version.TryParse(match.Groups[1].Value, out version)) continue;
+                            bool x64 = match.Groups[2].Value == "64";
+                            string key = "_Drivers/ATOL/" + parts[0] + "/" + parts[1];
+                            if (files.ContainsKey(key)) continue;
+                            files.Add(key, new Package { Driver = true, DriverOnYandex = true, Driver64 = x64,
+                                DriverOrder = kind * 2 + (x64 ? 1 : 0), Version = version, LocalVersion = match.Groups[1].Value,
+                                Path = Path.Combine(drivers, parts[0], parts[1]), RelativePath = key,
+                                Name = "АТОЛ ККТ " + (x64 ? "x64" : "x86") + (kind == 0 ? " — Стандартный" : " — ТС ПИоТ") });
+                        }
+                    }
+                    string androidFolder = selectedAndroid ?? BarsPackagePaths.LocalBranch(Path.GetDirectoryName(folder), "Android");
                     foreach (string relative in BarsPackagePaths.LocalFiles(androidFolder, BarsAndroidPackages.IsApk, token))
-                        files.Add("_Android/" + relative, NewAndroidPackage(androidFolder, relative));
-                    foreach (var file in androidFiles)
+                        files.Add("Android/" + relative, NewAndroidPackage(androidFolder, relative));
+                    foreach (var file in androidFiles.Where(item => !localOnly))
                     {
                         string relative = BarsAndroidPackages.Relative(file.Path);
-                        string key = "_Android/" + relative;
+                        string key = "Android/" + relative;
                         Package package;
                         if (!files.TryGetValue(key, out package))
                             files.Add(key, package = NewAndroidPackage(androidFolder, relative));
@@ -666,12 +947,16 @@ namespace ServiceTool
                 {
                     checkToken.ThrowIfCancellationRequested();
                     item.Exists = File.Exists(item.Path);
-                    if (!item.Exists) return item;
+                    if (item.Pax != null && item.DriverOnYandex && !File.Exists(Path.Combine(Path.GetDirectoryName(item.Path), DualConnector.Source(item.Pax))))
+                        item.Exists = false;
+                    if (!item.Exists && item.Pax != null && item.DriverOnYandex) return item;
+                    if (!item.Exists) { if (item.Pax != null) item.LocalError = "Нет архива DualConnector"; return item; }
                     try
                     {
                         ToolsDeployment.SafePath(item.Path);
-                        if (item.IsAndroid)
-                            BarsAndroidPackages.Validate(item.Path);
+                        if (item.Pax != null) bankCheck.Verify(item.Pax);
+                        else if (item.Driver) CheckDriver(item);
+                        else if (item.IsAndroid) BarsAndroidPackages.Validate(item.Path);
                         else if (services)
                         {
                             item.LocalError = CheckServiceArchive(item.Path, checkToken, previousCache, nextCache);
@@ -687,6 +972,8 @@ namespace ServiceTool
                             BarsReleaseCatalog.ValidateExecutable(item.Path);
                         }
                         item.Local = String.IsNullOrEmpty(item.LocalError);
+                        if (item.Local && services && BarsPackagePaths.DisplayVersion(item.Name, null) == "Не указана")
+                            item.LocalVersion = BarsPackagePaths.LocalModuleVersion(item.Path);
                     }
                     catch (InvalidDataException error) { item.LocalError = error.Message; }
                     catch (IOException) { item.LocalError = "Локальный файл недоступен"; }
@@ -697,63 +984,85 @@ namespace ServiceTool
             token.ThrowIfCancellationRequested();
             if (IsDisposed) return;
             archiveCache = new Dictionary<string, ArchiveStamp>(nextCache, StringComparer.OrdinalIgnoreCase);
+            if (localOnly)
+            {
+                remote.Clear();
+                yandexFiles.Clear();
+                driverFiles.Clear();
+                androidFiles.Clear();
+                catalog = null;
+                downloadErrors.Clear();
+            }
             foreach (var package in files.Values)
-                package.Version = BarsPackagePaths.PackageVersion(package.Name, package.Remote == null ? null : package.Remote.Version);
+                if (!package.Driver) package.Version = BarsPackagePaths.PackageVersion(package.Name, package.Remote == null ? null : package.Remote.Version);
 
+            if (!services) LoadDriverIcons(files.Values);
             if (loadedPackages.Length != 0 && TryUpdateRows(files))
             {
                 UpdateActions();
                 return;
             }
-            loadedPackages = files.Values.ToArray();
-            markedPackages.Clear();
-            grid.Rows.Clear();
-            rootGroups.Clear();
-            IEnumerable<Package> grouped = files.Values;
-            VersionGroup container = null;
-            if (!services)
+            var marked = new HashSet<string>(Selected().Select(item => item.RelativePath), StringComparer.OrdinalIgnoreCase);
+            var shortcuts = new HashSet<string>(loadedPackages.Where(item => item.Shortcut)
+                .Select(item => item.RelativePath), StringComparer.OrdinalIgnoreCase);
+            using (grid.BatchUpdate())
             {
-                AddPackageRows(files.Values.Where(item => item.IsAndroid), marked, shortcuts,
-                    AddGroup("android", "Android приложения", null));
-                grouped = files.Values.Where(item => !item.IsAndroid);
-            }
-            if (services)
-            {
-                var standalone = files.Values.Where(item => !item.RelativePath.Contains("/")).ToArray();
-                if (standalone.Length > 0)
-                    AddPackageRows(standalone, marked, shortcuts, AddGroup("services:root", "_Services", null));
-                grouped = files.Values.Where(item => item.RelativePath.Contains("/")).ToArray();
-                if (grouped.Any()) container = AddGroup("services:bin", "_bin", null);
-            }
-
-            foreach (var release in grouped.Where(item => item.Version != null)
-                .GroupBy(item => ReleaseNumber(item.Version)).OrderByDescending(group => group.Key))
-            {
-                var parent = AddGroup("release:" + release.Key, "Выпуск " + release.Key, container);
-                foreach (var version in release.GroupBy(item => item.Version)
-                    .OrderByDescending(group => RevisionNumber(group.Key)).ThenByDescending(group => group.Key))
+                loadedPackages = files.Values.ToArray();
+                markedPackages.Clear();
+                grid.Rows.Clear();
+                rootGroups.Clear();
+                IEnumerable<Package> grouped = files.Values;
+                VersionGroup container = null;
+                if (!services)
                 {
-                    var child = AddGroup("version:" + version.Key, "Версия " + version.Key, parent);
-                    AddPackageRows(version, marked, shortcuts, child);
+                    container = AddGroup("windows", "Приложения для Windows", null);
+                    AddPackageRows(files.Values.Where(item => item.IsAndroid), marked, shortcuts,
+                        AddGroup("android", "Приложения для Android", null));
+                    var bank = files.Values.Where(item => item.Pax != null).ToArray();
+                    var drivers = files.Values.Where(item => item.Driver && item.Pax == null).ToArray();
+                    if (drivers.Length > 0) AddPackageRows(drivers, marked, shortcuts, AddGroup("kkt", "Драйверы ККТ", null));
+                    if (bank.Length > 0) AddPackageRows(bank, marked, shortcuts, AddGroup("bank", DualConnector.BankGroup, null));
+                    grouped = files.Values.Where(item => !item.IsAndroid && !item.Driver);
                 }
+                if (services)
+                {
+                    var serviceRoot = AddGroup("services", "Службы", null);
+                    AddGroup("agents", "Агенты", null);
+                    var standalone = files.Values.Where(item => !item.RelativePath.Contains("/"));
+                    AddPackageRows(standalone, marked, shortcuts, AddGroup("services:root", "Services", serviceRoot));
+                    grouped = files.Values.Where(item => item.RelativePath.Contains("/")).ToArray();
+                    container = AddGroup("services:bin", "_bin", serviceRoot);
+                }
+
+                foreach (var release in grouped.Where(item => item.Version != null)
+                    .GroupBy(item => ReleaseNumber(item.Version)).OrderByDescending(group => group.Key))
+                {
+                    var parent = AddGroup("release:" + release.Key, "Выпуск " + release.Key, container);
+                    foreach (var version in release.GroupBy(item => item.Version)
+                        .OrderByDescending(group => RevisionNumber(group.Key)).ThenByDescending(group => group.Key))
+                    {
+                        var child = AddGroup("version:" + version.Key, "Версия " + version.Key, parent);
+                        AddPackageRows(version, marked, shortcuts, child);
+                    }
+                }
+                var unversioned = grouped.Where(item => item.Version == null).ToArray();
+                if (unversioned.Length > 0)
+                    AddPackageRows(unversioned, marked, shortcuts, AddGroup("unversioned", "Без версии", container));
+                InsertRows(0, rootGroups.SelectMany(VisibleRows));
+                expandedGroups.IntersectWith(AllGroups(rootGroups).Select(group => group.Key));
             }
-            var unversioned = grouped.Where(item => item.Version == null).ToArray();
-            if (unversioned.Length > 0)
-                AddPackageRows(unversioned, marked, shortcuts, AddGroup("unversioned", "Без версии", container));
-            InsertRows(0, rootGroups.SelectMany(VisibleRows));
-            expandedGroups.IntersectWith(AllGroups(rootGroups).Select(group => group.Key));
             if (files.Count == 0) Log("Локальный комплект пуст. Проверь доступные пакеты в сети.");
             UpdateActions();
         }
 
         private void AddPackageRows(IEnumerable<Package> items, HashSet<string> marked, HashSet<string> shortcuts, VersionGroup group)
         {
-            foreach (var item in items.OrderBy(package => package.Name, StringComparer.OrdinalIgnoreCase))
+            foreach (var item in items.OrderBy(package => package.DriverOrder).ThenBy(package => package.Name, StringComparer.OrdinalIgnoreCase).ThenByDescending(package => package.Version))
             {
                 item.Shortcut = marked.Contains(item.RelativePath) && shortcuts.Contains(item.RelativePath);
                 item.Group = group;
                 group.Packages.Add(item);
-                if (marked.Contains(item.RelativePath))
+                if (marked.Contains(item.RelativePath) && (item.Local || item.CanDownload))
                 {
                     markedPackages.Add(item);
                     CountSelection(group, 1);
@@ -775,12 +1084,17 @@ namespace ServiceTool
                 var incoming = files[existing.RelativePath];
                 existing.Remote = incoming.Remote;
                 existing.YandexFile = incoming.YandexFile;
+                existing.DriverOnYandex = incoming.DriverOnYandex;
                 existing.Local = incoming.Local;
                 existing.Exists = incoming.Exists;
                 existing.LocalError = incoming.LocalError;
+                if (existing.Pax != null && !existing.Local && markedPackages.Remove(existing))
+                    CountSelection(existing.Group, -1);
+                existing.LocalVersion = incoming.LocalVersion;
             }
-            foreach (DataGridViewRow row in grid.Rows)
-                if (row.Tag is Package) UpdatePackageRow(row, (Package)row.Tag);
+            using (grid.BatchUpdate())
+                foreach (DataGridViewRow row in grid.Rows)
+                    if (row.Tag is Package) UpdatePackageRow(row, (Package)row.Tag);
             return true;
         }
 
@@ -795,17 +1109,19 @@ namespace ServiceTool
 
         private void UpdatePackageRow(DataGridViewRow row, Package item)
         {
-            string onlineSource = item.YandexFile != null ? Yandex : item.Remote != null ? Official : null;
-            bool hasBothSources = item.Exists && onlineSource != null;
-            string source = PackageSourceLabels.Combine(item.Exists ? PackageSourceLabels.LocalBundle : null, onlineSource);
+            string onlineSource = item.DriverOnYandex || item.YandexFile != null ? Yandex : item.Remote != null ? Official : null;
+            bool showLocal = item.Pax == null ? item.Exists : item.Local;
+            bool hasBothSources = showLocal && onlineSource != null;
+            string source = PackageSourceLabels.Combine(showLocal ? PackageSourceLabels.LocalBundle : null, onlineSource);
             if (source.Length == 0) source = "—";
 
-            string state = item.IsAndroid && (item.Local || item.YandexFile != null) ? "Можно копировать" :
-                item.Local ? (services || BarsReleaseCatalog.HasSilentProfile(item.Name) ? "Готов к работе" : "Нет профиля тихой установки") : item.CanDownload ? "Можно скачать" : "Файл недоступен для скачивания";
+            string state = item.Driver && !item.Exists && item.DriverOnYandex ? "Доступен в «Скачать комплект»" :
+                item.IsAndroid && (item.Local || item.YandexFile != null) ? "Можно копировать" :
+                item.Local ? (services || item.Driver || BarsReleaseCatalog.HasSilentProfile(item.Name) ? "Готов к работе" : "Нет профиля тихой установки") : item.CanDownload ? "Можно скачать" : "Файл недоступен для скачивания";
             string failure;
             if (downloadErrors.TryGetValue(item.RelativePath, out failure)) state = failure;
             if (!String.IsNullOrEmpty(item.LocalError)) state = item.LocalError;
-            string version = item.Version == null ? "—" : item.Version.ToString();
+            string version = item.LocalVersion ?? BarsPackagePaths.DisplayVersion(item.Name, item.Version);
             if (item.Remote != null && !String.IsNullOrWhiteSpace(item.Remote.Channel))
                 version += " / " + item.Remote.Channel;
             object[] values = { markedPackages.Contains(item), item.Name, version, source, state, item.Shortcut };
@@ -814,7 +1130,7 @@ namespace ServiceTool
             row.Cells[3].ToolTipText = hasBothSources
                 ? source + "\r\nСовпадение содержимого с сетевой копией не подтверждено."
                 : source;
-            row.Cells[4].Tag = (!item.Local && !item.CanDownload) || !String.IsNullOrEmpty(item.LocalError) || !String.IsNullOrEmpty(failure);
+            row.Cells[4].Tag = (!item.Local && !item.CanDownload && !item.DriverOnYandex) || !String.IsNullOrEmpty(item.LocalError) || !String.IsNullOrEmpty(failure);
             StylePackageStatus(row, item);
             row.Cells[4].ToolTipText = state;
             if (services) row.Cells[5].ToolTipText = "Ярлык на папку распаковки";
@@ -903,8 +1219,7 @@ namespace ServiceTool
             bool opened = expandedGroups.Add(group.Key);
             if (!opened) expandedGroups.Remove(group.Key);
             int start = group.Header.Index + 1;
-            grid.SuspendLayout();
-            try
+            using (grid.BatchUpdate())
             {
                 if (opened)
                     InsertRows(start, group.Children.SelectMany(VisibleRows).Concat(group.Packages.Select(PackageRow)));
@@ -926,7 +1241,6 @@ namespace ServiceTool
                 }
                 group.Header.Cells[1].Value = GroupLabel(group);
             }
-            finally { grid.ResumeLayout(); }
             grid.InvalidateRow(group.Header.Index);
         }
 
@@ -947,30 +1261,99 @@ namespace ServiceTool
 
         private static Package NewAndroidPackage(string root, string relative)
         {
-            return new Package { RelativePath = "_Android/" + relative, AndroidRelative = relative,
+            return new Package { RelativePath = "Android/" + relative, AndroidRelative = relative,
                 Name = Path.GetFileName(relative), Path = YandexBundleSource.LocalPath(root, "/" + relative) };
         }
 
         private async void ChangeSource(object sender, EventArgs args)
         {
+            if (operation != null || sourcePicker.SelectedIndex == appliedSource) return;
+            await RefreshLocalCatalog(changeSource: true);
+        }
+
+        private async Task RefreshLocalCatalog(bool cleanIdle = false, bool changeSource = false)
+        {
             if (operation != null) return;
-            remote.Clear();
-            yandexFiles.Clear();
-            catalog = null;
-            downloadErrors.Clear();
-            await Run("Проверяем локальный комплект…", false, token => { });
+            const string checking = "Проверяем локальный комплект…";
+            using (var request = new CancellationTokenSource())
+            {
+                operation = request;
+                Log(checking);
+                partialDriverScan = false;
+                string outcome = "Готово.";
+                bool cancelled = false, failed = false;
+                using (new DelayedOperationFeedback(() =>
+                {
+                    if (IsDisposed || operation != request || request.IsCancellationRequested) return;
+                    operationVisible = true;
+                    UpdateActions();
+                    progress.Stage(checking);
+                }))
+                {
+                    try
+                    {
+                        if (cleanIdle) await Task.Run(() => BundleSession.CleanIdle(bundleRoot, Log));
+                        request.Token.ThrowIfCancellationRequested();
+                        await RefreshRows(request.Token, localOnly: changeSource);
+                        appliedSource = sourcePicker.SelectedIndex;
+                    }
+                    catch (OperationCanceledException) { cancelled = true; outcome = "Действие отменено."; }
+                    catch (Exception error) { failed = true; outcome = error.Message; }
+                    finally
+                    {
+                        if (changeSource && (failed || cancelled) && !IsDisposed)
+                            sourcePicker.SelectedIndex = appliedSource;
+                        operation = null;
+                        operationVisible = false;
+                        if (!IsDisposed)
+                        {
+                            UpdateActions();
+                            progress.Report(new TransferProgress
+                            {
+                                Stage = outcome, Complete = !failed && !cancelled, Failed = failed,
+                                Cancelled = cancelled, Active = false
+                            });
+                            Log(outcome);
+                        }
+                    }
+                }
+            }
+            if (closeAfterOperation && !IsDisposed) Close();
         }
 
         private async void Scan(object sender, EventArgs args)
         {
-            if (operation != null) return;
+            if (operation != null || sqlOpen) return;
             archiveCache.Clear();
             bool useYandex = sourcePicker.SelectedIndex == 1;
             await Run(useYandex ? "Проверяем Яндекс Диск…" : "Проверяем официальный репозиторий Барс…", false, token =>
             {
                 if (useYandex)
                 {
-                    if (!services) ScanAndroid(token);
+                    if (!services)
+                    {
+                        driverFiles.Clear();
+                        ScanAndroid(token);
+                        ScanDrivers(token);
+                        try
+                        {
+                            var bank = yandex.Scan(token, DualConnector.Branch, BarsPackagePaths.Include)
+                                .Where(file => file.Size > 0 && DualConnector.Supported(file.Path)).ToList();
+                            driverFiles.AddRange(bank);
+                            Log("Яндекс Диск. DualConnector и PAX, файлов найдено: " + bank.Count + ". Java 11 x64 " +
+                                (bank.Any(file => file.Path.EndsWith("/" + DualConnector.JavaMsi, StringComparison.OrdinalIgnoreCase)) ? "найдена." : "не найдена."));
+                        }
+                        catch (System.Net.WebException error)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            var response = error.Response as System.Net.HttpWebResponse;
+                            bool absent = response != null && response.StatusCode == System.Net.HttpStatusCode.NotFound;
+                            if (error.Response != null) error.Response.Dispose();
+                            if (!absent) partialDriverScan = true;
+                            Log(absent ? "На Яндекс Диске пока нет папки DualConnector." : "Не удалось проверить DualConnector на Яндекс Диске. " + error.Message);
+                        }
+                        catch (IOException error) { partialDriverScan = true; Log("Ошибка проверки DualConnector. " + error.Message); }
+                    }
                     string branch = BarsPackagePaths.Branch(services);
                     try
                     {
@@ -997,6 +1380,25 @@ namespace ServiceTool
                     remote = found;
                 }
             });
+        }
+
+        private void ScanDrivers(CancellationToken token)
+        {
+            partialDriverScan = false;
+            try
+            {
+                driverFiles.AddRange(yandex.Scan(token, "/_soft/_Drivers/ATOL", BarsPackagePaths.Include));
+                Log("Яндекс Диск. Файлов в каталоге АТОЛ: " + driverFiles.Count);
+            }
+            catch (Exception error)
+            {
+                if (!(error is System.Net.WebException || error is IOException || error is InvalidDataException)) throw;
+                var web = error as System.Net.WebException;
+                if (web != null && web.Response != null) web.Response.Dispose();
+                token.ThrowIfCancellationRequested();
+                partialDriverScan = true;
+                Log("Не удалось проверить драйверы АТОЛ на Яндекс Диске. " + error.Message);
+            }
         }
 
         private void ScanAndroid(CancellationToken token)
@@ -1035,6 +1437,7 @@ namespace ServiceTool
 
         private async void Download(object sender, EventArgs args)
         {
+            if (operation != null || sqlOpen) return;
             var items = Selected().Where(item => !item.IsAndroid && item.CanDownload).OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase).ToArray();
             if (items.Length == 0) return;
             await Run("Скачиваем выбранные пакеты", false, token =>
@@ -1063,13 +1466,14 @@ namespace ServiceTool
                     BundleSession.Begin(bundleRoot, message => Invoke((MethodInvoker)(() => Log(message)))) : null)
                 {
                 var failed = new List<string>();
+                bool repositoryOffline = false;
                 foreach (var item in items)
                 {
                     token.ThrowIfCancellationRequested();
                     try
                     {
                         if (item.YandexFile != null) DownloadYandex(item, originals[item], token);
-                        else catalog.Download(item.Remote, destinations[item], originals[item], services, token, progress.Report);
+                        else catalog.Download(item.Remote, destinations[item], originals[item], bundleRoot, services, token, progress.Report);
                         archiveCache.Remove(destinations[item]);
                         downloadErrors.Remove(item.RelativePath);
                     }
@@ -1079,10 +1483,16 @@ namespace ServiceTool
                         token.ThrowIfCancellationRequested();
                         string message = error is System.Net.WebException && item.YandexFile != null
                             ? "Не удалось скачать файл с Яндекс Диска." : error.Message;
+                        if (error is BarsReleaseCatalog.OfflineException) repositoryOffline = true;
                         downloadErrors[item.RelativePath] = message;
                         string detail = item.Name + ": " + message;
                         failed.Add(detail);
                     }
+                }
+                if (repositoryOffline)
+                {
+                    Invoke((MethodInvoker)delegate { foreach (string detail in failed) Log(detail); });
+                    throw new IOException(BarsReleaseCatalog.Offline);
                 }
                 if (failed.Count == 1) throw new IOException(failed[0]);
                 if (failed.Count > 1)
@@ -1178,10 +1588,109 @@ namespace ServiceTool
             }, items.Length, downloadOperation:items.Any(item=>!item.Local));
         }
 
+        private static bool DriverBinary(string path, Package driver)
+        {
+            if (!File.Exists(path) || FileVersionInfo.GetVersionInfo(path).ProductVersion != driver.LocalVersion) return false;
+            using (var input = new BinaryReader(File.OpenRead(path)))
+            {
+                input.BaseStream.Position = 60;
+                input.BaseStream.Position = input.ReadInt32();
+                return input.ReadUInt32() == 0x4550 && input.ReadUInt16() == (driver.Driver64 ? 0x8664 : 0x14c);
+            }
+        }
+
+        private void InstallDriver(Package driver, CancellationToken token)
+        {
+            string label = driver.Name + " " + driver.LocalVersion;
+            Log(label + ": проверяем установщик " + Path.GetFileName(driver.Path));
+            ToolsDeployment.SafePath(driver.Path);
+            using (File.Open(driver.Path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                CheckDriver(driver);
+                SoftwareTrust.Signature(driver.Path, "Limited liability company ATOL");
+                token.ThrowIfCancellationRequested();
+                var info = new ProcessStartInfo(driver.Path, "/S /AcceptLicense")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Environment.SystemDirectory
+                };
+                var process = Process.Start(info);
+                if (process == null) throw new IOException("Не удалось запустить установщик АТОЛ.");
+                try
+                {
+                    var clock = Stopwatch.StartNew();
+                    while (!process.WaitForExit(200))
+                    {
+                        if (!token.IsCancellationRequested && clock.Elapsed < TimeSpan.FromMinutes(20)) continue;
+                        var pending = new InstallerStillRunningException(process, label);
+                        process = null;
+                        throw pending;
+                    }
+                    Log(label + ": код завершения установщика " + process.ExitCode);
+                    if (process.ExitCode == 10) throw new IOException("Установщик АТОЛ не подтвердил принятие лицензии (10).");
+                    if (process.ExitCode != 0) throw new IOException("Установщик АТОЛ вернул код " + process.ExitCode + ".");
+                }
+                finally { if (process != null) process.Dispose(); }
+            }
+            string root = driver.Driver64 ? Environment.GetEnvironmentVariable("ProgramW6432") :
+                Environment.GetFolderPath(Environment.Is64BitOperatingSystem ? Environment.SpecialFolder.ProgramFilesX86 : Environment.SpecialFolder.ProgramFiles);
+            if (String.IsNullOrEmpty(root)) throw new IOException("Не найдена папка программ для АТОЛ.");
+            string parent = Path.Combine(root, "ATOL", "Drivers10");
+            string bin = Path.Combine(parent, "KKT", "bin");
+            if (!File.Exists(Path.Combine(bin, "fptr10.dll"))) bin = Path.Combine(parent, "bin");
+            string test = Path.Combine(bin, "fptr10_t.exe");
+            if (!DriverBinary(Path.Combine(bin, "fptr10.dll"), driver))
+                throw new IOException("Не подтверждены версия и разрядность драйвера в " + bin);
+            Log(label + ": установка подтверждена.");
+            if (driver.Shortcut)
+            {
+                if (!DriverBinary(test, driver)) throw new IOException("Драйвер установлен, тест АТОЛ не найден или отличается версией. Ярлык не создан.");
+                Invoke((MethodInvoker)delegate {
+                    ToolsDeployment.ProgramShortcutAt("Тест драйвера ККТ АТОЛ " + (driver.Driver64 ? "x64" : "x86"), test,
+                        Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+                });
+                Log("Создан ярлык для " + test);
+            }
+            progress.CompleteStep();
+        }
+
+        private static void CheckDriver(Package item)
+        {
+            if (item.Driver64 && !Environment.Is64BitOperatingSystem) throw new InvalidDataException("Требуется Windows x64");
+            var meta = FileVersionInfo.GetVersionInfo(item.Path);
+            if (meta.ProductVersion != item.LocalVersion || meta.ProductName != "Драйвер ККТ v.10")
+                throw new InvalidDataException("Проверь версию и название установщика АТОЛ");
+        }
+
         private async void Apply(object sender, EventArgs args)
         {
+            if (operation != null || sqlOpen) return;
             var items = Selected().OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase).ToArray();
             if (items.Length == 0) return;
+            if (items.Any(item => item.Driver))
+            {
+                if (items.Length != 1 || !items[0].Local) return;
+                var driver = items[0];
+                if (driver.Pax != null)
+                {
+                    if (BrandMessageBox.Show(this, DualConnector.Question(driver.Pax), Text, MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                    string result = null;
+                    await Run("Установка DualConnector и PAX…", true, token =>
+                    {
+                        result = DualConnector.Install(Path.GetDirectoryName(driver.Path), driver.Pax,
+                            message => { Log(message); progress.Stage(message); }, token);
+                        progress.CompleteStep();
+                    }, 1, false, () => result);
+                    return;
+                }
+                if (BrandMessageBox.Show(this, driver.Name + " " + driver.LocalVersion +
+                    "\r\nУстановить драйвер с базовыми компонентами? Установка может заменить предыдущую версию.\r\n" +
+                    (driver.Shortcut ? "Создать ярлык теста драйвера на рабочем столе.\r\n" : "") +
+                    "Нажимая «Да», ты принимаешь лицензионное соглашение АТОЛ.", Text,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                await Run("Установка драйвера ККТ…", true, token => InstallDriver(driver, token), 1);
+                return;
+            }
             if (items.All(item => item.IsAndroid)) { await CopyAndroid(items); return; }
             if (items.Any(item => item.IsAndroid)) return;
             string[] folders;
@@ -1349,19 +1858,22 @@ namespace ServiceTool
             }
         }
 
-        private async Task Run(string stage, bool install, Action<CancellationToken> work, int steps = 0, bool downloadOperation=false)
+        private async Task Run(string stage, bool install, Action<CancellationToken> work, int steps = 0, bool downloadOperation=false, Func<string> summary = null)
         {
             if (operation != null) return;
             using (var cancellation = new CancellationTokenSource())
             using (var pause = downloadOperation?new DownloadPause(progress,cancellation.Token):null)
             {
                 operation = cancellation;
+                operationVisible = true;
                 installing = install;
                 UpdateActions();
                 Log(stage);
                 if (steps > 0) progress.BeginOperation(stage, tasks: steps, showElapsed: true);
                 else progress.Stage(stage);
-                bool refreshed = false;
+                bool refreshed = false, cancelled = false, failed = false;
+                partialDriverScan = false;
+                string outcome = "Готово.";
                 IDisposable lease = null;
                 InstallerStillRunningException detached = null;
                 try
@@ -1384,19 +1896,28 @@ namespace ServiceTool
                     if (steps > 0) progress.Stage("Обновляем список…");
                     await RefreshRows(cancellation.Token);
                     refreshed = true;
-                    progress.Stage("Готово", complete:true);
-                    Log("Готово.");
+                    if (summary != null) outcome = summary();
+                    if (partialDriverScan) outcome = "Проверка завершена частично. Часть драйверов на Яндекс Диске не проверена. Подробности в журнале.";
                 }
-                catch (OperationCanceledException) { progress.Stage("Действие отменено.", cancelled:true); Log("Действие отменено."); }
-                catch (Exception error) { progress.Stage(error.Message, failed:true); Log(error.Message); }
+                catch (OperationCanceledException) { cancelled = true; outcome = "Действие отменено."; }
+                catch (Exception error) { failed = true; outcome = error.Message; }
+
+                try
                 {
-                    BundleSession.CleanIdle(bundleRoot, Log);
-                    try { if (!refreshed && !cancellation.IsCancellationRequested && !closeAfterOperation) await RefreshRows(cancellation.Token); }
-                    catch (OperationCanceledException) { }
-                    catch (Exception error) { Log(error.Message); }
-                    operation = null;
-                    installing = false;
+                    await Task.Run(() => BundleSession.CleanIdle(bundleRoot, Log));
+                    if (!refreshed && !cancellation.IsCancellationRequested && !closeAfterOperation)
+                        await RefreshRows(cancellation.Token);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception error) { Log(error.Message); }
+                operation = null;
+                operationVisible = false;
+                installing = false;
+                if (!IsDisposed)
+                {
                     UpdateActions();
+                    progress.Stage(outcome, complete: !failed && !cancelled, failed: failed, cancelled: cancelled);
+                    Log(outcome);
                 }
             }
             if (closeAfterOperation && !IsDisposed) Close();
@@ -1405,7 +1926,12 @@ namespace ServiceTool
         protected override void Dispose(bool disposing)
         {
             base.Dispose(disposing);
-            if (disposing) groupFont.Dispose();
+            if (disposing)
+            {
+                foreach (var icon in driverIcons.Values) icon.Dispose();
+                driverIcons.Clear();
+                groupFont.Dispose();
+            }
         }
         private void Log(string text)
         {
@@ -1416,6 +1942,7 @@ namespace ServiceTool
                 catch (InvalidOperationException) { }
                 return;
             }
+            ApplicationJournal.Event(Text, "packages.log", text);
             journal.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + text + Environment.NewLine);
         }
     }

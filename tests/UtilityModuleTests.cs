@@ -129,6 +129,23 @@ namespace ServiceTool
                 catch (OperationCanceledException) { cancelled = true; }
                 Check(cancelled && File.ReadAllText(Path.Combine(target, folders[0], "settings.ini")) == "user config", "Cancellation leaves published target intact");
                 Check(Directory.GetDirectories(Path.GetDirectoryName(target), ".bars-tools-*").Length == 0, "Cancelled staging removed");
+                string concurrent = Path.Combine(target, "new-neighbor.dat");
+                bool addedNeighbor = false, changeRejected = false;
+                try
+                {
+                    ToolsDeployment.CopyToTarget(source, target, progress =>
+                    {
+                        if (addedNeighbor || !progress.StartsWith("Копируем: ", StringComparison.Ordinal)) return;
+                        File.WriteAllText(concurrent, "added during copy");
+                        Directory.SetLastWriteTimeUtc(target, DateTime.UtcNow.AddSeconds(-10));
+                        addedNeighbor = true;
+                    }, () => false);
+                }
+                catch (IOException) { changeRejected = true; }
+                Check(addedNeighbor && changeRejected && File.ReadAllText(concurrent) == "added during copy",
+                    "Concurrent destination entry is retained and stale staging is not published");
+                Check(!Directory.EnumerateDirectories(Path.GetDirectoryName(target), ".t*").Any(),
+                    "A failed copy leaves no private staging folder");
                 string desktop = Path.Combine(temp, "desktop"); ToolsDeployment.ShortcutsAt(source, target, desktop);
                 Check(Directory.GetFiles(desktop, "*.lnk").Length == 4, "Exactly four desktop shortcuts");
                 ToolsDeployment.ShortcutsAt(source, target, desktop); Check(Directory.GetFiles(desktop, "*.lnk").Length == 4, "Repeated deployment updates own shortcuts without duplicates");

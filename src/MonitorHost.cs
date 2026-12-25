@@ -20,6 +20,7 @@ namespace ServiceTool
         internal const string Agent = "Bars.ServiceMonitor.exe";
         private const string TrayMutex = @"Local\Bars.Monitor.Tray";
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        internal const int RemovalIncomplete = 20001;
         internal static readonly string Local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BARS", "ServiceMonitor");
         internal static readonly string Machine = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BARS Service Monitor");
         internal static string DirectoryFor(bool machine) { return machine ? Machine : Local; }
@@ -187,6 +188,7 @@ namespace ServiceTool
 
         internal static string CommandError(int code)
         {
+            if (code == RemovalIncomplete) return "Службы мониторинга уже нет, но очистка общих файлов или автозапуска не завершена. Повтори удаление службы.\r\n" + Machine;
             if (code == 1060) return "Служба мониторинга не установлена.";
             if (code == 1072) return "Windows завершает удаление службы. Повтори команду через несколько секунд.";
             if (code == 32 || code == 33) return "Файл мониторинга занят работающим процессом.";
@@ -227,9 +229,94 @@ namespace ServiceTool
                 throw new IOException("Предыдущий экземпляр мониторинга ещё завершает работу.");
         }
 
-        internal static void CloseProcess()
+        internal static void RequireSeparateManagerForCleanup()
         {
-            Write(false, "stop.json", DateTime.UtcNow);
+            if (Environment.GetCommandLineArgs().Skip(1).Any(arg => arg == "--monitor-tray"))
+                throw new InvalidOperationException("Открой управление запуском из основного Менеджера Барс. Это окно работает внутри процесса, который нужно завершить.");
+        }
+
+        internal static string CloseProcess()
+        {
+            RequireSeparateManagerForCleanup();
+            if (!CanRunProcess())
+                throw new InvalidOperationException("Не подтверждено отсутствие службы мониторинга. Для удаления службы и её автозапуска используй «Удалить службу».");
+            bool wasRunning = ProcessTrayRunning();
+            RemoveStartupRegistrations(Registry.CurrentUser);
+            if (wasRunning) StopTrayAndWait(false);
+            try { CleanupFiles(false); }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is UnauthorizedAccessException)) throw;
+                throw new IOException("Процесс мониторинга не запущен. Пользовательский автозапуск очищен, но остались файлы мониторинга.\r\n" + error.Message, error);
+            }
+            return wasRunning ? "Процесс мониторинга завершён. Пользовательский автозапуск и файлы очищены." :
+                "Процесс мониторинга уже не запущен. Пользовательский автозапуск и файлы очищены.";
+        }
+
+        internal static bool IsMonitorStartup(string name, string command)
+        {
+            string path;
+            Version legacyVersion;
+            string legacyName = name ?? String.Empty;
+            if (legacyName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) legacyName = legacyName.Substring(0, legacyName.Length - 4);
+            return String.Equals(name, ServiceName, StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(name, ServiceName + ".Tray", StringComparison.OrdinalIgnoreCase) ||
+                (legacyName.StartsWith(ServiceName + ".", StringComparison.OrdinalIgnoreCase) &&
+                    Version.TryParse(legacyName.Substring(ServiceName.Length + 1), out legacyVersion)) ||
+                (ExecutablePaths.TryGetExecutable(command, out path) && (IsAgentPath(path, false) || IsAgentPath(path, true)));
+        }
+
+        internal static void RemoveStartupRegistrations(RegistryKey root)
+        {
+            var removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in new[] { RunKey, @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run" })
+            using (var run = root.OpenSubKey(key, true))
+            {
+                if (run == null) continue;
+                foreach (string name in run.GetValueNames())
+                    if (IsMonitorStartup(name, run.GetValue(name) as string))
+                    {
+                        run.DeleteValue(name, false);
+                        removed.Add(name);
+                    }
+            }
+            foreach (string branch in new[] { "Run", "Run32" })
+            using (var approved = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\" + branch, true))
+                if (approved != null)
+                    foreach (string name in approved.GetValueNames())
+                        if (removed.Contains(name) || IsMonitorStartup(name, null)) approved.DeleteValue(name, false);
+        }
+
+        private static void CleanupFiles(bool machine)
+        {
+            string directory = DirectoryFor(machine);
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(directory); }
+            catch (FileNotFoundException) { return; }
+            catch (DirectoryNotFoundException) { return; }
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Папка мониторинга перенаправлена. Очистка остановлена.");
+            foreach (string file in Directory.GetFiles(directory))
+                if (IsAgentPath(file, machine) || new[] { "rules.json", "status.json", "stop.json", "stop-service-tray.json", "boot.json", "events.log", "events.log.previous" }
+                    .Contains(Path.GetFileName(file), StringComparer.OrdinalIgnoreCase)) DeleteMonitorFile(file);
+            if (Directory.GetFileSystemEntries(directory).Length == 0) Directory.Delete(directory, false);
+        }
+
+        internal static void DeleteMonitorFile(string file)
+        {
+            // The tray mutex is released before Windows unmaps the executable image.
+            var elapsed = Stopwatch.StartNew();
+            while (true)
+            {
+                try { File.Delete(file); return; }
+                catch (Exception error)
+                {
+                    int code = error.HResult & 0xffff;
+                    bool retry = error is UnauthorizedAccessException || (error is IOException && (code == 32 || code == 33));
+                    if (!retry || elapsed.ElapsedMilliseconds >= 2500) throw;
+                    Thread.Sleep(100);
+                }
+            }
         }
 
         internal static void SaveRule(bool machine, string key, MonitorRule rule)
@@ -274,9 +361,10 @@ namespace ServiceTool
 
         internal static void DisableServiceTray()
         {
-            using (var run = Registry.CurrentUser.OpenSubKey(RunKey, true))
-                if (run != null) run.DeleteValue(ServiceName + ".Tray", false);
-            Write(false, "stop-service-tray.json", DateTime.UtcNow);
+            RemoveStartupRegistrations(Registry.CurrentUser);
+            if (ServiceTrayRunning()) StopTrayAndWait(true);
+            if (ProcessTrayRunning()) StopTrayAndWait(false);
+            CleanupFiles(false);
         }
 
         private static string ProcessAgent()
@@ -379,6 +467,36 @@ namespace ServiceTool
                 if (!IsRunning()) ServiceManagement.Execute(ServiceName, "start", "none");
                 return;
             }
+            if (command == "remove")
+            {
+                if (existing != null)
+                {
+                    try { ServiceManagement.Execute(ServiceName, "delete-matching", ServiceManagement.EncodeExpectedExecutable(oldAgent)); }
+                    catch (System.ComponentModel.Win32Exception error)
+                    {
+                        if (error.NativeErrorCode != 1060 && error.NativeErrorCode != 1072) throw;
+                    }
+                }
+                var elapsed = Stopwatch.StartNew();
+                while (!CanRunProcess())
+                {
+                    if (elapsed.ElapsedMilliseconds >= 5000) throw new System.ComponentModel.Win32Exception(1072);
+                    Thread.Sleep(100);
+                }
+                try
+                {
+                    if (ServiceTrayRunning()) StopTrayAndWait(true);
+                    RemoveStartupRegistrations(Registry.LocalMachine);
+                    CleanupFiles(true);
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is UnauthorizedAccessException)) throw;
+                    Console.Error.WriteLine(error.Message);
+                    throw new System.ComponentModel.Win32Exception(RemovalIncomplete);
+                }
+                return;
+            }
             if (existing == null) throw new System.ComponentModel.Win32Exception(1060);
             switch (command)
             {
@@ -387,7 +505,6 @@ namespace ServiceTool
                     ServiceManagement.Execute(ServiceName, "start", "none");
                     break;
                 case "stop": ServiceManagement.Execute(ServiceName, "stop", "none"); break;
-                case "remove": ServiceManagement.Execute(ServiceName, "delete-matching", ServiceManagement.EncodeExpectedExecutable(oldAgent)); break;
                 case "upgrade": UpgradeService(oldAgent); break;
                 case "all": TrackAll(true, true); break;
                 case "none": TrackAll(true, false); break;
@@ -441,35 +558,53 @@ namespace ServiceTool
 
         internal static void Log(bool machine, string message)
         {
-            string dir = DirectoryFor(machine);
-            Directory.CreateDirectory(dir);
-            string file = Path.Combine(dir, "events.log");
-            if (File.Exists(file) && new FileInfo(file).Length > 512 * 1024)
-            {
-                string archived = file + ".previous";
-                if (File.Exists(archived)) File.Delete(archived);
-                File.Move(file, archived);
-            }
-            File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " +
-                message.Replace('\r', ' ').Replace('\n', ' ') + Environment.NewLine);
+            ApplicationJournal.Event("Фоновый мониторинг", "monitor.background", message, machine ? "mode=service" : "mode=tray");
         }
 
         internal static string ReadJournal(bool machine)
         {
             var folder = DirectoryFor(machine);
-            var archived = ReadJournalFile(Path.Combine(folder, "events.log.previous"));
-            var current = ReadJournalFile(Path.Combine(folder, "events.log"));
-            var text = archived + current;
-            return text.Length == 0 ? "Событий пока нет." : FormatJournal(text);
+            var text = new StringBuilder(ReadJournalFile(Path.Combine(folder, "events.log.previous")))
+                .Append(ReadJournalFile(Path.Combine(folder, "events.log")));
+            if (ApplicationJournal.Current != null) ApplicationJournal.Current.Flush();
+            string history = Path.Combine(ApplicationJournal.Root, "Журналы", "Фоновый мониторинг");
+            AppendJournalHistory(text, history);
+            if (machine)
+            {
+                string systemHistory = Path.Combine(Environment.SystemDirectory, "config", "systemprofile", "AppData",
+                    "Local", "BARS", "Менеджер автоматизации Барс", "logs", "Журналы", "Фоновый мониторинг");
+                if (!String.Equals(history, systemHistory, StringComparison.OrdinalIgnoreCase)) AppendJournalHistory(text, systemHistory);
+            }
+            return text.Length == 0 ? "Событий пока нет." : FormatJournal(text.ToString());
         }
 
-        private static string ReadJournalFile(string path)
+        private static void AppendJournalHistory(StringBuilder text, string history)
+        {
+            try
+            {
+                foreach (string day in Directory.EnumerateDirectories(history).OrderByDescending(path => path, StringComparer.Ordinal).Take(2).Reverse())
+                    foreach (string file in Directory.EnumerateFiles(day, "*.txt").OrderByDescending(path => path, StringComparer.Ordinal).Take(4).Reverse())
+                        text.Append(ReadJournalFile(file, 256 * 1024));
+            }
+            catch (DirectoryNotFoundException) { }
+            catch (UnauthorizedAccessException) { text.AppendLine("Windows отказала в доступе к истории фонового мониторинга."); }
+        }
+
+        private static string ReadJournalFile(string path, int maxBytes = int.MaxValue)
         {
             try
             {
                 using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (var reader = new StreamReader(input))
-                    return reader.ReadToEnd();
+                {
+                    if (input.Length > maxBytes)
+                    {
+                        input.Seek(-maxBytes, SeekOrigin.End);
+                        int value;
+                        while ((value = input.ReadByte()) != -1 && value != '\n') { }
+                    }
+                    using (var reader = new StreamReader(input))
+                        return reader.ReadToEnd();
+                }
             }
             catch (FileNotFoundException) { return String.Empty; }
             catch (DirectoryNotFoundException) { return String.Empty; }
@@ -483,6 +618,7 @@ namespace ServiceTool
                 string line;
                 while ((line = reader.ReadLine()) != null)
                 {
+                    line = LegacyEventPrefix.Replace(line, "${time}  ");
                     int separator = line.Length > 21 && line[19] == ' ' && line[20] == ' '
                         ? line.IndexOf(": ", 21, StringComparison.Ordinal) : -1;
                     string caption = separator < 0 ? null : JournalHealthCaption(line.Substring(separator + 2), null);
@@ -492,6 +628,10 @@ namespace ServiceTool
             }
             return result.ToString();
         }
+
+        // 1.11.96 also wrote the internal event and operation IDs to the user history.
+        private static readonly System.Text.RegularExpressions.Regex LegacyEventPrefix =
+            new System.Text.RegularExpressions.Regex(@"^(?<time>\d{2}:\d{2}:\d{2})\.\d{3}  #\d+(?: \[[0-9a-f]{12}\])?  ");
 
         private static string JournalHealthCaption(string health, bool? registered)
         {
@@ -508,27 +648,31 @@ namespace ServiceTool
             }
         }
 
-        internal static string DescribeChange(MonitorItem item, MonitorItem previous)
+        internal static string DescribeChange(MonitorItem item, MonitorItem previous, bool includeDetail = true)
         {
             string status = JournalHealthCaption(item.Health, item.Registered) ?? item.Health;
             if (previous != null && previous.Health != item.Health)
                 status += " (прежнее состояние: «" + previous.Health + "»)";
-            if (!String.IsNullOrWhiteSpace(item.Detail)) status += ". " + item.Detail.Trim().TrimEnd('.');
+            if (includeDetail && !String.IsNullOrWhiteSpace(item.Detail)) status += ". " + item.Detail.Trim().TrimEnd('.');
             return item.Name + ": " + status + ".";
         }
 
         internal static void RecordChanges(bool machine, List<MonitorItem> before, List<MonitorItem> after)
         {
+            var previousByKey = before.ToLookup(row=>row.Key);
+            var previousByProcess = before.ToLookup(row=>new { row.Key, row.Pid, row.Started });
+            var current = after.ToLookup(row=>new { row.Key, row.Pid, row.Started });
             foreach (var item in after.Where(row => row.Health != "Не отслеживается"))
             {
-                var previous = before.FirstOrDefault(row => row.Key == item.Key &&
-                    (item.Registered || row.Pid == item.Pid && row.Started == item.Started));
+                var previous = item.Registered ? previousByKey[item.Key].FirstOrDefault() :
+                    previousByProcess[new { item.Key, item.Pid, item.Started }].FirstOrDefault();
                 if (previous == null || previous.Health != item.Health || previous.State != item.State)
-                    Log(machine, DescribeChange(item, previous));
+                    ApplicationJournal.Event("Фоновый мониторинг", "monitor.background", DescribeChange(item, previous, false),
+                        (machine ? "mode=service" : "mode=tray") + " | PID=" + item.Pid + " | " + item.Detail);
             }
             var rules = ReadRules(machine);
             foreach (var item in before.Where(row => !row.Registered &&
-                !after.Any(value => value.Key == row.Key && value.Pid == row.Pid && value.Started == row.Started)))
+                !current.Contains(new { row.Key, row.Pid, row.Started })))
             {
                 MonitorRule rule;
                 rule = MonitorCatalog.RuleFor(rules, item.Key);
@@ -542,18 +686,30 @@ namespace ServiceTool
             public DateTime Time { get; set; }
             public List<MonitorItem> Items { get; set; }
             public string Error { get; set; }
+            public string Warning { get; set; }
+            public bool AccessDenied { get; set; }
+        }
+
+        internal static bool IsAccessDenied(Exception error)
+        {
+            var native = error as System.ComponentModel.Win32Exception;
+            return error is UnauthorizedAccessException || error is System.Security.SecurityException ||
+                native != null && native.NativeErrorCode == 5;
         }
 
         internal static Report Scan(bool machine, CancellationToken token)
         {
             try
             {
-                var items = MonitorCatalog.Read();
-                MonitorCatalog.CheckAll(items, ReadRules(machine), token);
-                return new Report { Time = DateTime.UtcNow, Items = items };
+                string warning;
+                bool accessDenied;
+                var items = MonitorCatalog.Read(out warning, out accessDenied);
+                MonitorCatalog.CheckAll(items, ReadRules(machine), token, warning);
+                return new Report { Time = DateTime.UtcNow, Items = items, Warning = warning,
+                    AccessDenied = accessDenied || items.Any(row => row.Health == "Нет доступа к проверке") };
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception error) { return new Report { Time = DateTime.UtcNow, Error = error.Message }; }
+            catch (Exception error) { return new Report { Time = DateTime.UtcNow, Error = error.Message, AccessDenied = IsAccessDenied(error) }; }
         }
 
         private sealed class BackgroundService : ServiceBase
@@ -574,7 +730,7 @@ namespace ServiceTool
                     {
                         var report = Scan(true, stop.Token);
                         Write(true, "status.json", report);
-                        if (report.Items != null)
+                        if (report.Items != null && report.Warning == null)
                         {
                             RecordChanges(true, previous, report.Items);
                             previous = report.Items;

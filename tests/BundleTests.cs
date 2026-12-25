@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -12,7 +12,13 @@ namespace ServiceTool
  internal static class BundleTests
  {
   static int count;
-  static void Check(bool ok,string message){count++;if(!ok)throw new Exception(message);}
+  static void Check(bool ok,string message)
+  {
+    count++;
+    if (!ok) throw new Exception(message);
+    if (Environment.GetEnvironmentVariable("BARS_TRACE_TESTS") == "1")
+      Console.WriteLine(count + " " + message);
+  }
   private sealed class FixtureBarsPackages : BarsPackagesForm
   {
     internal FixtureBarsPackages(bool services, string root) : base(services, root) { }
@@ -27,6 +33,12 @@ namespace ServiceTool
 
   internal static void CheckBarsShortcutRows(string root)
   {
+    Check(BarsPackagePaths.DisplayVersion("Bars.PaymentProcessing.Service.0.14.1.win-x64.zip", null)=="0.14.1","Dotted version before platform");
+    Check(BarsPackagePaths.DisplayVersion("HttpService.1.24.zip",null)=="1.24","Two-part service version");
+    Check(BarsPackagePaths.DisplayVersion("Bars_AccessControllers_Agent_Service_v1_3_0_build_242_win_x64.zip",null)=="1.3.0\r\nСборка 242","Agent version and build");
+    Check(BarsPackagePaths.DisplayVersion("DKLinkMark_1.3.0.build.76_win-x64.zip",null)=="1.3.0\r\nСборка 76","Separate vendor build");
+    Check(BarsPackagePaths.DisplayVersion("Bars.Service_win-x64.zip", null)=="Не указана","Architecture is not a version");
+    Check(BarsPackagePaths.DisplayVersion("Bars.CashDesk_v2.12.2.168.exe",null)=="2.12.2.168","Release retained");
     const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
     var type = typeof(BarsPackagesForm);
     var toggle = type.GetMethod("Toggle", flags);
@@ -46,7 +58,7 @@ namespace ServiceTool
         File.Copy(Assembly.GetExecutingAssembly().Location, packagePath);
       if (!services)
       {
-        string android = Directory.CreateDirectory(Path.Combine(root,"_Android")).FullName;
+        string android = Directory.CreateDirectory(Path.Combine(root,"Android")).FullName;
         using (var stream = File.Create(Path.Combine(android,"Bars Terminal.apk")))
         using (var apk = new ZipArchive(stream,ZipArchiveMode.Create))
           apk.CreateEntry("AndroidManifest.xml");
@@ -63,26 +75,31 @@ namespace ServiceTool
         form.Show();
         Application.DoEvents();
         var grid = (ServiceGrid)type.GetField("grid", flags).GetValue(form);
+        int uiThread = Thread.CurrentThread.ManagedThreadId;
+        grid.RowsRemoved += delegate {
+          if (Thread.CurrentThread.ManagedThreadId != uiThread) throw new InvalidOperationException("Catalogue changed outside the UI thread");
+        };
         var operation = type.GetField("operation", flags);
         WaitForPackageScan(() => operation.GetValue(form) == null);
         var refreshMethod = type.GetMethod("RefreshRows", flags);
         Action refreshRows = () =>
         {
-          var refresh = (Task)refreshMethod.Invoke(form, new object[] { CancellationToken.None });
+          var refresh = (Task)refreshMethod.Invoke(form, new object[] { CancellationToken.None, false });
           WaitForPackageScan(() => refresh.IsCompleted);
           refresh.GetAwaiter().GetResult();
         };
         if (!services)
         {
-          Check(Convert.ToString(grid.Rows[0].Cells[1].Value).Contains("Android приложения"), "Android is the first section");
-          toggle.Invoke(form,new object[]{0,1});
-          Check(Equals(grid.Rows[1].Cells[1].Value,"Bars Terminal.apk"),"Expanding Android lists the local APK");
+          Check(grid.Rows.Count == 2 && Equals(grid.Rows[0].Cells[1].Value, "Приложения для Windows") &&
+            Equals(grid.Rows[1].Cells[1].Value, "Приложения для Android"), "Programs start with two platform roots");
           toggle.Invoke(form,new object[]{1,1});
+          Check(Equals(grid.Rows[2].Cells[1].Value,"Bars Terminal.apk"),"Expanding Android lists the local APK");
+          toggle.Invoke(form,new object[]{2,1});
           var apply = (BrandButton)type.GetField("apply",flags).GetValue(form);
-          Check(apply.Enabled && apply.Text=="Копировать APK" && Equals(grid.Rows[1].Cells[5].Value,false),
+          Check(apply.Enabled && apply.Text=="Копировать APK" && Equals(grid.Rows[2].Cells[5].Value,false),
             "The selected APK offers copying and no shortcut");
+          toggle.Invoke(form,new object[]{2,1});
           toggle.Invoke(form,new object[]{1,1});
-          toggle.Invoke(form,new object[]{0,1});
         }
         int index = 0;
         while (index < grid.Rows.Count && !Equals(grid.Rows[index].Cells[1].Value, package))
@@ -158,6 +175,12 @@ namespace ServiceTool
         Check(Equals(findRow(package).Cells[0].Value, true) && Equals(findRow(package).Cells[5].Value, true),
             "A catalogue update preserves both package marks");
 
+        if (!services)
+        {
+          toggle.Invoke(form, new object[] { findRow("Приложения для Android").Index, 1 });
+          Check(Equals(findRow("Bars Terminal.apk").Cells[3].Value, "Локальный комплект / Яндекс Диск") &&
+              Equals(findRow("Bars Mobile.apk").Cells[3].Value, "Яндекс Диск"), "APK source reflects the checked Yandex listing");
+        }
         selectedSource.SelectedIndex = 0;
         WaitForPackageScan(() => operation.GetValue(form) == null);
         Check(Equals(findRow(package).Cells[3].Value, "Локальный комплект") &&
@@ -176,9 +199,9 @@ namespace ServiceTool
         if (!services)
         {
           if (!grid.Rows.Cast<DataGridViewRow>().Any(item => Equals(item.Cells[1].Value, "Bars Terminal.apk")))
-            toggle.Invoke(form, new object[] { 0, 1 });
-          Check(Equals(findRow("Bars Terminal.apk").Cells[3].Value, "Локальный комплект / Яндекс Диск") &&
-              Equals(findRow("Bars Mobile.apk").Cells[3].Value, "Яндекс Диск"), "APK rows retain their independently checked Yandex source");
+            toggle.Invoke(form, new object[] { findRow("Приложения для Android").Index, 1 });
+          Check(Equals(findRow("Bars Terminal.apk").Cells[3].Value, "Локальный комплект") &&
+              !grid.Rows.Cast<DataGridViewRow>().Any(r => Equals(r.Cells[1].Value, "Bars Mobile.apk")), "Changing source clears Android cloud data");
         }
       }
     }
@@ -246,6 +269,21 @@ namespace ServiceTool
     }
   }
   [STAThread] static int Main()
+  {
+    // Match the launcher message loop. DoEvents alone can resume an awaited scan on a pool thread.
+    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+    int result = 1;
+    EventHandler start = null;
+    start = delegate {
+      Application.Idle -= start;
+      try { result = RunTests(); } finally { Application.ExitThread(); }
+    };
+    Application.Idle += start;
+    Application.Run();
+    return result;
+  }
+
+  static int RunTests()
   {
    string root=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"bundle-fixtures-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);
    try

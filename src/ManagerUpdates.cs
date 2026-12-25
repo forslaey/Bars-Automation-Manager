@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -72,6 +72,7 @@ namespace ServiceTool
             {
                 ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
                 Headers[HttpRequestHeader.UserAgent] = "Bars-Automation-Manager";
+                Encoding = System.Text.Encoding.UTF8;
             }
             protected override WebRequest GetWebRequest(Uri address)
             {
@@ -150,7 +151,37 @@ namespace ServiceTool
                 new Version(version.Major, version.Minor, Math.Max(0, version.Build), Math.Max(0, version.Revision)) : null;
         }
 
-        internal static async void Check(Form owner, bool manual)
+        private sealed class ReleaseNetworkError : IOException
+        {
+            internal readonly WebExceptionStatus NetworkStatus;
+            internal readonly HttpStatusCode? HttpStatus;
+
+            internal ReleaseNetworkError(WebException error, HttpStatusCode? status) : base(error.Message, error)
+            {
+                NetworkStatus = error.Status;
+                HttpStatus = status;
+            }
+        }
+
+        private static string DownloadReleaseText(WebClient client, string address)
+        {
+            try { return client.DownloadString(address); }
+            catch (WebException error)
+            {
+                HttpStatusCode? status = null;
+                using (var response = error.Response as HttpWebResponse)
+                {
+                    if (response != null)
+                    {
+                        try { status = response.StatusCode; }
+                        catch (ObjectDisposedException) { }
+                    }
+                }
+                throw new ReleaseNetworkError(error, status);
+            }
+        }
+
+        internal static async void Check(Form owner, bool manual, string releaseEndpoint = null)
         {
             if (busy)
             {
@@ -158,20 +189,20 @@ namespace ServiceTool
                 return;
             }
             busy = true;
+            ApplicationJournal.Event("Обновление программы", "update.check.start", "Начата проверка обновлений.", "manual=" + manual + " | current=" + Current);
             try
             {
                 var release = await Task.Run(() =>
                 {
                     using (var client = new Client())
                     {
-                        string endpoint = "https://api.github.com/repos/" + Repository + "/releases";
+                        string endpoint = releaseEndpoint ?? "https://api.github.com/repos/" + Repository + "/releases";
                         var serializer = new JavaScriptSerializer();
-                        try { return serializer.Deserialize<Release>(client.DownloadString(endpoint + "/latest")); }
-                        catch (WebException error)
+                        try { return serializer.Deserialize<Release>(DownloadReleaseText(client, endpoint + "/latest")); }
+                        catch (ReleaseNetworkError error)
                         {
-                            using (var response = error.Response as HttpWebResponse)
-                                if (response == null || response.StatusCode != HttpStatusCode.NotFound) throw;
-                            var releases = serializer.Deserialize<Release[]>(client.DownloadString(endpoint + "?per_page=20"));
+                            if (error.HttpStatus != HttpStatusCode.NotFound) throw;
+                            var releases = serializer.Deserialize<Release[]>(DownloadReleaseText(client, endpoint + "?per_page=20"));
                             return releases.FirstOrDefault(item => !item.draft && !item.prerelease);
                         }
                     }
@@ -181,6 +212,7 @@ namespace ServiceTool
                 if (release == null || release.draft || release.prerelease ||
                     !TryReleaseVersion(release.tag_name, out version) || version <= Current)
                 {
+                    ApplicationJournal.Event("Обновление программы", "update.check.current", "Новая версия не найдена.");
                     if (manual) BrandMessageBox.Show(owner, "Обновления не найдены.", "Обновление программы");
                     return;
                 }
@@ -188,6 +220,9 @@ namespace ServiceTool
                 string url = RepositoryUrl + "/releases/download/" + release.tag_name + "/" + name;
                 var asset = (release.assets ?? new Asset[0]).SingleOrDefault(item => item.name == name &&
                     item.browser_download_url == url && item.size > 0 && item.size <= 100 * 1024 * 1024);
+                ApplicationJournal.Event("Обновление программы", "update.check.result",
+                    asset == null ? "Для новой версии отсутствует подходящий установочный файл." : "Доступно обновление " + version.ToString(3) + ".",
+                    "version=" + version.ToString(3) + (asset == null ? "" : " | bytes=" + asset.size));
                 if (asset != null) asset.Notes = release.body;
                 if (manual) await Offer(owner, version, asset);
                 else if (asset != null && notified != version)
@@ -196,17 +231,19 @@ namespace ServiceTool
                     pendingAsset = asset;
                 }
             }
-            catch (WebException error)
+            catch (ReleaseNetworkError error)
             {
-                string message;
-                using (var response = error.Response as HttpWebResponse)
-                    message = response == null ? "Не удаётся установить соединение с сервером обновлений." :
-                        "Сервер обновлений не смог выполнить проверку. Попробуй позже.";
+                string message = error.HttpStatus.HasValue || error.NetworkStatus == WebExceptionStatus.ProtocolError
+                    ? "Сервер обновлений не смог выполнить проверку. Попробуй позже."
+                    : "Не удаётся установить соединение с сервером обновлений.";
+                ApplicationJournal.Event("Обновление программы", "update.check.network", message,
+                    "status=" + error.NetworkStatus + (error.HttpStatus.HasValue ? " | HTTP=" + (int)error.HttpStatus.Value : ""));
                 if (manual && !owner.IsDisposed && owner.Visible)
                     BrandMessageBox.Show(owner, message, "Обновление программы");
             }
             catch (Exception error)
             {
+                ApplicationJournal.Failure("Обновление программы", "update.check.failure", error);
                 if (manual && !owner.IsDisposed && owner.Visible)
                     BrandMessageBox.Show(owner, "Не удалось проверить обновления. " + error.Message, "Обновление программы");
             }
@@ -228,24 +265,24 @@ namespace ServiceTool
             if (!HasRoomForToast(owner, VisibleOwnerArea(owner))) return false;
             if (toast != null) toast.Close();
             var colors = ThemePalette.Create(owner.BackColor.GetBrightness() < .5F);
+            const int logicalWidth = 426, logicalHeight = 142;
             var window = new UpdateToast(colors) { BackColor = colors.Canvas, ForeColor = colors.Text,
                 FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
-                AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi,
-                ClientSize = new Size(426, 142), Font = owner.Font };
+                AutoScaleMode = AutoScaleMode.None, ClientSize = new Size(logicalWidth, logicalHeight), Font = owner.Font };
             toast = window;
             var captionColor = ColorTranslator.FromHtml(colors.Dark ? "#ACE9D8" : "#892A3C");
             var teal = ColorTranslator.FromHtml(colors.Dark ? "#60D7C2" : "#008C80");
-            var caption = new Label { BackColor = Color.Transparent, ForeColor = captionColor,
+            var caption = new HoverFreeLabel { BackColor = Color.Transparent, ForeColor = captionColor,
                 Text = "Доступно обновление", AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
-            var title = new Label { BackColor = Color.Transparent, ForeColor = colors.Text, AutoEllipsis = true,
+            var title = new HoverFreeLabel { BackColor = Color.Transparent, ForeColor = colors.Text, AutoEllipsis = true,
                 Text = "Менеджер автоматизации " + version.ToString(3), TextAlign = ContentAlignment.MiddleLeft };
-            var notes = new LinkLabel { BackColor = Color.Transparent, Text = "Что нового",
+            var notes = new LinkLabel { BackColor = Color.Transparent, Text = "Что нового?",
                 LinkColor = teal, ActiveLinkColor = captionColor, VisitedLinkColor = teal, TextAlign = ContentAlignment.MiddleCenter,
                 LinkBehavior = LinkBehavior.HoverUnderline };
-            var close = new Label { BackColor = Color.Transparent, Text = "×", AccessibleName = "Закрыть",
+            var close = new HoverFreeLabel { BackColor = Color.Transparent, Text = "×", AccessibleName = "Закрыть",
                 ForeColor = colors.Muted, TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand };
-            var download = new BrandButton { Text = "Скачать", Palette = colors, Primary = true };
-            var later = new BrandButton { Text = "Позже", Palette = colors, Primary = true };
+            var download = new BrandButton { Text = "Скачать", Palette = colors, Primary = true, PaintParentBackground = true };
+            var later = new BrandButton { Text = "Позже", Palette = colors, Primary = true, PaintParentBackground = true };
             var captionFont = new Font("Segoe UI", 9F, FontStyle.Bold);
             var titleFont = new Font("Segoe UI Semibold", 10.5F, FontStyle.Regular);
             var compactTitleFont = new Font("Segoe UI Semibold", 8.5F, FontStyle.Regular);
@@ -254,11 +291,11 @@ namespace ServiceTool
             window.Controls.AddRange(new Control[] { caption, title, notes, close, download, later });
             window.Layout += delegate
             {
-                float scale = window.DeviceDpi / 96F;
+                float scale = WindowScale(window);
                 int width = window.ClientSize.Width, height = window.ClientSize.Height;
                 int column = UpdateToast.IconColumnWidth(width, scale);
                 int contentX = column + (int)Math.Round(16 * scale), right = width - (int)Math.Round(16 * scale);
-                int buttonHeight = Math.Min((int)Math.Round(36 * scale), Math.Max(24, height / 3));
+                int buttonHeight = (int)Math.Round(36 * scale);
                 int buttonY = height - (int)Math.Round(16 * scale) - buttonHeight;
                 int gap = ModuleNavigation.ScaleGap(scale);
                 int split = Math.Max(0, (right - contentX - gap) / 2);
@@ -267,23 +304,26 @@ namespace ServiceTool
                 int titleY = Math.Min((int)Math.Round(43 * scale), (int)Math.Round(height * .32));
                 int titleWidth = Math.Max(0, right - contentX);
                 title.Font = TextRenderer.MeasureText(title.Text, titleFont).Width <= titleWidth ? titleFont : compactTitleFont;
-                title.SetBounds(contentX, titleY, titleWidth, Math.Max(0, buttonY - titleY - 5));
+                title.SetBounds(contentX, titleY, titleWidth, Math.Max(0, buttonY - titleY - (int)Math.Round(5 * scale)));
                 download.SetBounds(contentX, buttonY, split, buttonHeight);
                 later.SetBounds(contentX + split + gap, buttonY, Math.Max(0, right - contentX - split - gap), buttonHeight);
-                notes.SetBounds(0, buttonY + buttonHeight - (int)Math.Round(18 * scale), column, (int)Math.Round(18 * scale));
+                int notesHeight = (int)Math.Round(36 * scale);
+                notes.SetBounds(0, height - notesHeight - (int)Math.Round(7 * scale), column, notesHeight);
                 close.SetBounds(width - (int)Math.Round(30 * scale), (int)Math.Round(8 * scale), (int)Math.Round(22 * scale), (int)Math.Round(22 * scale));
             };
             close.Click += delegate { window.Close(); };
             notes.LinkClicked += delegate { if (owner.Visible && !owner.IsDisposed) ShowReleaseNotes(window, colors, version, asset.Notes); };
             window.Disposed += delegate { captionFont.Dispose(); titleFont.Dispose(); compactTitleFont.Dispose(); };
-            Size preferred = window.ClientSize;
             Action position = () =>
             {
                 if (owner.IsDisposed || owner.WindowState == FormWindowState.Minimized) return;
                 var area = VisibleOwnerArea(owner);
                 if (!HasRoomForToast(owner, area)) { window.Close(); return; }
-                window.Size = new Size(Math.Min(preferred.Width, area.Width - 24), Math.Min(preferred.Height, area.Height - 24));
-                window.Location = new Point(area.Right - window.Width - 12, area.Bottom - window.Height - 12);
+                float scale = WindowScale(owner);
+                int inset = (int)Math.Round(12 * scale);
+                window.ClientSize = new Size(Math.Min((int)Math.Round(logicalWidth * scale), area.Width - 2 * inset),
+                    (int)Math.Round(logicalHeight * scale));
+                window.Location = new Point(area.Right - window.Width - inset, area.Bottom - window.Height - inset);
             };
             position();
             window.Opacity = SystemInformation.IsMenuAnimationEnabled ? 0.08 : 1;
@@ -292,7 +332,11 @@ namespace ServiceTool
             timer.Tick += delegate
             {
                 if (window.Opacity < 1) window.Opacity = Math.Min(1, elapsed.Elapsed.TotalMilliseconds / 240);
-                else timer.Stop();
+                else
+                {
+                    timer.Stop();
+                    window.Invalidate(true);
+                }
             };
             EventHandler closeWithOwner = (sender, args) => window.Close();
             EventHandler moveWithOwner = (sender, args) => position();
@@ -317,7 +361,6 @@ namespace ServiceTool
                 finally { busy = false; }
             };
             window.Show(owner);
-            preferred = window.ClientSize;
             position();
             window.PerformLayout();
             if (!window.IsDisposed) timer.Start();
@@ -326,8 +369,13 @@ namespace ServiceTool
 
         private static bool HasRoomForToast(Form owner, Rectangle area)
         {
-            float scale = owner.DeviceDpi / 96F;
-            return area.Width >= (int)Math.Ceiling(355 * scale) && area.Height >= (int)Math.Ceiling(150 * scale);
+            float scale = WindowScale(owner);
+            return area.Width >= (int)Math.Ceiling(379 * scale) && area.Height >= (int)Math.Ceiling(166 * scale);
+        }
+
+        private static float WindowScale(Control window)
+        {
+            using (var graphics = window.CreateGraphics()) return graphics.DpiX / 96F;
         }
 
         private static Rectangle VisibleOwnerArea(Form owner)
@@ -372,7 +420,7 @@ namespace ServiceTool
                 if (ClientSize.Width < 2 || ClientSize.Height < 2) { base.OnPaintBackground(e); return; }
                 var start = ColorTranslator.FromHtml(colors.Dark ? "#13423B" : "#F9E1E5");
                 using (var fill = new LinearGradientBrush(ClientRectangle, start, colors.Surface, 14F))
-                    e.Graphics.FillRectangle(fill, e.ClipRectangle);
+                    e.Graphics.FillRectangle(fill, ClientRectangle);
             }
             protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -405,7 +453,7 @@ namespace ServiceTool
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 using (var path = Outline(bounds))
                 using (var pen = new Pen(colors.Border)) e.Graphics.DrawPath(pen, path);
-                float scale = DeviceDpi / 96F;
+                float scale = e.Graphics.DpiX / 96F;
                 int column = IconColumnWidth(Width, scale);
                 using (var pen = new Pen(colors.Border))
                     e.Graphics.DrawLine(pen, column, 15 * scale, column, Height - 16 * scale);
@@ -413,7 +461,7 @@ namespace ServiceTool
                 float iconScale = Math.Min(scale, Math.Min(column, Height) / 66F);
                 if (iconScale <= 0) return;
                 var state = e.Graphics.Save();
-                e.Graphics.TranslateTransform(column / 2F, Height / 2F);
+                e.Graphics.TranslateTransform(column / 2F, Height * .42F);
                 e.Graphics.ScaleTransform(iconScale, iconScale);
                 var ink = ColorTranslator.FromHtml(colors.Dark ? "#60D7C2" : "#008C80");
                 using (var pen = new Pen(ink, 3.2F) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
@@ -433,6 +481,32 @@ namespace ServiceTool
         }
 
         private sealed class UpdateProgressWindow : BrandWindow { }
+
+        internal static Form CreateUpdateProgress(Font font, ThemePalette colors, out DownloadProgressView bar, out BrandButton stop)
+        {
+            var window = new UpdateProgressWindow { Text = "Обновление программы", Font = font,
+                ClientSize = new Size(620, 178), Icon = BrandAssets.LoadIcon(),
+                StartPosition = FormStartPosition.Manual, FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false,
+                AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi,
+                BackColor = colors.Canvas, ForeColor = colors.Text };
+            NativeWindowTheme.Bind(window, () => colors.Dark);
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2,
+                Padding = new Padding(24, 16, 24, 16), Margin = Padding.Empty };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+            bar = new DownloadProgressView { Dock = DockStyle.Fill, Palette = colors, SmoothFill = false, Margin = Padding.Empty };
+            // Create the footer control now; DownloadPause attaches the real action before the window is shown.
+            bar.BindPause(delegate { });
+            stop = new BrandButton { Text = "Отменить", Palette = colors };
+            var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            ModuleNavigation.RightAlignedFooter(footer, bar.PauseButton, stop);
+            layout.Controls.Add(bar, 0, 0);
+            layout.Controls.Add(footer, 0, 1);
+            window.Controls.Add(layout);
+            return window;
+        }
 
         private static bool HasDigest(Asset asset)
         {
@@ -459,44 +533,21 @@ namespace ServiceTool
                 directory = Path.Combine(Path.GetTempPath(), "bars-update-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(directory);
                 string payload = Path.Combine(directory, "update.exe");
+                var colors = ThemePalette.Create(owner.BackColor.GetBrightness() < .5F);
+                DownloadProgressView bar;
+                BrandButton stop;
                 using (var tokenSource = new System.Threading.CancellationTokenSource())
-                using (var progress = new UpdateProgressWindow { Text = title, ClientSize = new Size(510, 193),
-                    StartPosition = FormStartPosition.Manual, FormBorderStyle = FormBorderStyle.FixedDialog,
-                    MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false,
-                    AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi })
+                using (var progress = CreateUpdateProgress(owner.Font, colors, out bar, out stop))
                 {
-                    var colors = ThemePalette.Create(owner.BackColor.GetBrightness() < .5F);
-                    progress.Icon = owner.Icon;
-                    progress.BackColor = colors.Canvas;
-                    progress.ForeColor = colors.Text;
-                    NativeWindowTheme.Bind(progress, () => colors.Dark);
-                    var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2,
-                        Padding = new Padding(24, 16, 24, 16) };
-                    layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-                    layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-                    var bar = new DownloadProgressView { Dock = DockStyle.Fill, Palette = colors };
                     var token=tokenSource.Token;
                     using(var pause=new DownloadPause(bar,token))
                     {
                     bar.Report(new TransferProgress {Stage="Соединяемся…",File=asset.name,Total=asset.size});
-                    var stop = new BrandButton { Text = "Отменить", Palette = colors };
-                    bar.PauseLowerButton = stop;
                     stop.Click += delegate { tokenSource.Cancel(); };
-                    var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-                    footer.Controls.Add(stop);
-                    ModuleNavigation.RightAlignedFooter(footer, stop);
-                    layout.Controls.Add(bar, 0, 0);
-                    layout.Controls.Add(footer, 0, 1);
-                    progress.Controls.Add(layout);
                     FormClosedEventHandler cancel = (sender, args) => tokenSource.Cancel();
                     owner.FormClosed += cancel;
                     progress.FormClosed += cancel;
-                    Action center = () =>
-                    {
-                        var area = Screen.FromControl(owner).WorkingArea;
-                        progress.Location = new Point(area.Left + (area.Width - progress.Width) / 2,
-                            area.Top + (area.Height - progress.Height) / 2);
-                    };
+                    Action center = () => WindowPlacement.Center(progress, Screen.FromControl(owner).WorkingArea);
                     progress.Shown += delegate { center(); };
                     center();
                     try

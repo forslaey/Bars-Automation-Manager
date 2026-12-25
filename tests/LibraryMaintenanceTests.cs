@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -26,7 +26,7 @@ namespace ServiceTool
             {
                 foreach (string version in new[] { "8.2", "13.2.7" })
                 {
-                    var package = LibraryCatalog.All().Single(p => p.Group == "DevExpress" && p.Version == version);
+                    var package = LibraryDevExpress.DescribeArchives("DevExpress " + version + ".7z").Single();
                     var broken = LibraryDetection.ProbeInnoRegistration(package, version, false);
                     Check(broken.State == LibraryState.Unknown && LibraryVersions.CanReinstall(broken) &&
                         LibraryVersions.BatchCaption(new[] { broken }) == "Действия с выбранными", "Broken DevExpress offers reinstall");
@@ -147,8 +147,8 @@ namespace ServiceTool
                     using (var form = new LibraryManagerForm(true))
                     {
                         form.SetTheme(dark, false); Show(form);
-                        var grid = Field<ServiceGrid>(form, "grid"); var install = Field<BrandButton>(form, "install"); var refresh = Field<BrandButton>(form, "refresh"); var actions = (TableLayoutPanel)install.Parent;
-                        Check(actions.GetColumn(install) == 0 && actions.GetColumn(refresh) == 3, "Install and check buttons swapped");
+                        var grid = Field<ServiceGrid>(form, "grid"); var install = Field<BrandButton>(form, "install"); var refresh = Field<BrandButton>(form, "refresh"); var actions = install.Parent.Controls.OfType<Button>().OrderBy(button => button.Top).ThenBy(button => button.Left).ToArray();
+                        Check(actions.Length == 6 && actions[0] == install && actions[3] == refresh, "Install and check buttons swapped");
                         Check(install.Height >= 52, "Action button can fit maintenance caption on two lines");
                         var checks = Field<Dictionary<string, LibraryCheck>>(form, "checks");
                         int installedRow = grid.Rows.Cast<DataGridViewRow>().First(row => checks[((LibraryPackage)row.Tag).Id].State == LibraryState.Installed).Index;

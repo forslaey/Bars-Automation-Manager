@@ -8,15 +8,35 @@ namespace ServiceTool
         internal static readonly object Gate=new object();
         // Same-volume rename transaction also works on FAT/exFAT. Never delete the
         // backup until the new destination is present. Failed rollback retains it.
-        internal static void Publish(string source,string destination,string expected,CancellationToken token,Action<string> checkpoint)
+        internal static void Publish(string source,string destination,string expected,CancellationToken token,Action<string> checkpoint,string barsKitRoot=null)
         {
             string backup=Path.Combine(Path.GetDirectoryName(destination),Guid.NewGuid().ToString("N").Substring(0,12)+".bak");
             bool moved=false;
+            bool retainedVersion=false;
             Action<string> step=name=>{token.ThrowIfCancellationRequested();if(checkpoint!=null)checkpoint(name);token.ThrowIfCancellationRequested();};
             step("before-publish");
             if(File.Exists(destination))
             {
                 if(expected==null||!String.Equals(YandexBundleSource.Hash(destination,token),expected,StringComparison.OrdinalIgnoreCase))throw new IOException("Локальный файл изменился; новая копия не опубликована");
+                if (barsKitRoot != null)
+                {
+                    if (expected.Length != 64) throw new InvalidDataException("Некорректная контрольная сумма прежнего файла Барса.");
+                    string history = Path.Combine(barsKitRoot, "_история Барс", expected.ToUpperInvariant());
+                    string archive = Path.Combine(history, Path.GetFileName(destination));
+                    ToolsDeployment.SafePath(archive);
+                    Directory.CreateDirectory(history);
+                    if (File.Exists(archive))
+                    {
+                        if (!String.Equals(YandexBundleSource.Hash(archive,token),expected,StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Содержимое сохранённой версии Барса изменилось. Файл комплекта сохранён.");
+                    }
+                    else
+                    {
+                        // This move doubles as rollback storage. Only the ordinary backup is disposable.
+                        backup=archive;
+                        retainedVersion=true;
+                    }
+                }
                 File.Move(destination,backup);moved=true;
             }
             else if(expected!=null)throw new IOException("Локальный файл исчез во время загрузки; требуется сверка");
@@ -34,7 +54,7 @@ namespace ServiceTool
                 }
                 throw;
             }
-            if(moved)
+            if(moved && !retainedVersion)
             {
                 try{File.Delete(backup);}catch(IOException){System.Diagnostics.Trace.WriteLine("Резервная копия сохранена: "+backup);}catch(UnauthorizedAccessException){}
             }

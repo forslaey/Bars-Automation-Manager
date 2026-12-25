@@ -32,11 +32,11 @@ namespace ServiceTool
                     for (int i = 0; i < 15; i++) Application.DoEvents();
 
                     var grid = Walk(form).OfType<ServiceGrid>().Single();
-                    var refresh = Walk(form).OfType<BrandButton>().Single(button => button.Text == "Проверить");
+                    var refresh = Walk(form).OfType<BrandButton>().Single(button => button.Text == "Проверить всё");
                     Control actions = refresh.Parent;
                     var progress = Walk(form).OfType<DownloadProgressView>().Single();
                     var firstRow = actions.Controls.OfType<BrandButton>().OrderBy(button => button.Left);
-                    if (!firstRow.Select(button => button.Text).SequenceEqual(new[] { "Применить", "Откатить", "Применить всё", "Откатить всё", "Проверить", "Отменить действие" }))
+                    if (!firstRow.Select(button => button.Text).SequenceEqual(new[] { "Применить", "Откатить", "Применить всё", "Откатить всё", "Проверить всё", "Отменить действие" }))
                         throw new Exception("Unexpected action buttons");
                     if (grid.Columns[2].DefaultCellStyle.WrapMode != DataGridViewTriState.True)
                         throw new Exception("Status wrap disabled");

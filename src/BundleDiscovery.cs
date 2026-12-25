@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -44,8 +44,8 @@ namespace ServiceTool
             new Marker(BundleSection.Wallpapers, "_wallpers", "Обои", 1, path => HasExtension(path, ".png", ".jpg", ".jpeg", ".bmp")),
             new Marker(BundleSection.Framework, "_barsmanager", ".NET Framework", 0, path => Path.GetFileName(path).Equals("NDP48-x86-x64-AllOS-ENU.exe", StringComparison.OrdinalIgnoreCase)),
             new Marker(BundleSection.Sql, @"_soft\_SQL", "SQL Server и SSMS", 2, path => HasExtension(path, ".exe", ".msi", ".iso", ".zip")),
-            new Marker(BundleSection.BarsPrograms, @"_soft\_Bars\_Soft", "Программы Барс", 2, path => BarsReleaseCatalog.ValidName(Path.GetFileName(path), false) && new FileInfo(path).Length >= BarsReleaseCatalog.MinimumProgramBytes),
-            new Marker(BundleSection.BarsServices, @"_soft\_Bars\_Services", "Службы и агенты Барс", 2, path => BarsReleaseCatalog.ValidName(Path.GetFileName(path), true))
+            new Marker(BundleSection.BarsPrograms, @"_soft\_Bars\Soft", "Программы Барс", 2, path => BarsReleaseCatalog.ValidName(Path.GetFileName(path), false) && new FileInfo(path).Length >= BarsReleaseCatalog.MinimumProgramBytes),
+            new Marker(BundleSection.BarsServices, @"_soft\_Bars\Services", "Службы и агенты Барс", 2, path => BarsReleaseCatalog.ValidName(Path.GetFileName(path), true))
         };
 
         private static readonly string[] Landmarks = { "_libraries", "_soft", "_tools", "_wallpers", "_barsmanager" };
@@ -101,10 +101,26 @@ namespace ServiceTool
 
         private static bool HasSection(string root, Marker marker, CancellationToken token)
         {
+            if (marker.Kind == BundleSection.BarsPrograms)
+            {
+                string soft = Path.Combine(root, "_soft");
+                if (!IsOrdinaryDirectory(soft)) return false;
+                string bars = Path.Combine(soft, "_Bars");
+                if (IsOrdinaryDirectory(bars) && HasPayload(BarsPackagePaths.LocalBranch(bars, "Android"),
+                    new Marker(marker.Kind, "", marker.Label, 2, file => BarsAndroidPackages.IsApk(Path.GetFileName(file))), 2, token)) return true;
+                string drivers = Path.Combine(soft, "_Drivers");
+                string bank = Path.Combine(drivers, "DualConnector");
+                if (IsOrdinaryDirectory(drivers) && IsOrdinaryDirectory(bank) && File.Exists(Path.Combine(bank, DualConnector.Archive))) return true;
+                string atol = Path.Combine(drivers, "ATOL");
+                if (IsOrdinaryDirectory(drivers) && IsOrdinaryDirectory(atol))
+                    foreach (string branch in new[] { "Standard", "TS_PIOT", "" })
+                        if (HasPayload(Path.Combine(atol, branch), new Marker(marker.Kind, "", marker.Label, 0,
+                            file => BarsPackagePaths.DriverName(Path.GetFileName(file)).Success), 0, token)) return true;
+            }
             string path = root;
             foreach (string part in marker.Path.Split(Path.DirectorySeparatorChar))
             {
-                path = Path.Combine(path, part);
+                path = part == "Soft" || part == "Services" ? BarsPackagePaths.LocalBranch(path, part) : Path.Combine(path, part);
                 if (!IsOrdinaryDirectory(path)) return false;
             }
             return HasPayload(path, marker, marker.Depth, token);
@@ -133,6 +149,8 @@ namespace ServiceTool
 
         internal static string SectionFolder(string root, BundleSection section)
         {
+            if (section == BundleSection.BarsPrograms || section == BundleSection.BarsServices)
+                return BarsPackagesForm.PackageFolder(root, section == BundleSection.BarsServices);
             return Path.Combine(root, Sections.First(marker => marker.Kind == section).Path);
         }
 

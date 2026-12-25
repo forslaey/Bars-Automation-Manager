@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -17,7 +17,7 @@ namespace ServiceTool
         private readonly ThemeToggleButton theme = new ThemeToggleButton();
         private readonly Image lightLogo;
         private bool initialScaleApplied;
-        private readonly ToolTip tips = new ToolTip();
+        private readonly ToolTip tips = new DisabledHoverToolTip();
         protected ManagerModuleForm(string title, Size size)
         {
             // Do not let Font/ClientSize trigger DPI scaling before the derived
@@ -122,7 +122,7 @@ namespace ServiceTool
         protected BrandButton Button(string text, bool primary)
         { return new BrandButton { Text = text, Primary = primary, Palette = Colors, Dock = DockStyle.Fill, Margin = new Padding(0, 0, ModuleNavigation.ActionGap, 0), Font = Font }; }
         protected Label Label(string text, bool muted)
-        { return new Label { Text = text, Tag = muted ? "muted" : "", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, AutoEllipsis = true }; }
+        { return new InheritedThemeLabel { Text = text, Tag = muted ? "muted" : "", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, AutoEllipsis = true }; }
         protected Label ModuleHeading(string text)
         { return ModuleHeadingStyle.Create(text,true); }
         protected Label Caption(string text, bool muted)
@@ -161,15 +161,18 @@ namespace ServiceTool
         [DllImport("user32.dll")] private static extern IntPtr GetMessageExtraInfo();
         private readonly System.Windows.Forms.Timer cardPress = new System.Windows.Forms.Timer { Interval = 160 };
         private Card pointerCard, accentedCard;
-        private readonly Func<Task<StartupSettingsSnapshot>> takeStartupSettings;
+        private readonly InitialSystemSettingsForm.SessionState settingsSession;
+        private readonly Func<string, Task<LibraryInstallResult>> querySettings;
         private readonly AdminSetupGuide adminGuide;
 
         public ManagerHub() : this(null) { }
 
         internal ManagerHub(Func<Task<StartupSettingsSnapshot>> takeStartupSettings, AdminSetupGuide adminGuide = null,
-            Task<StartupSettingsSnapshot> startupSettings = null) : base("Менеджер автоматизации Барс", new Size(1120, 770))
+            Task<StartupSettingsSnapshot> startupSettings = null, Func<string, Task<LibraryInstallResult>> querySettings = null) : base("Менеджер автоматизации Барс", new Size(1120, 770))
         {
-            this.takeStartupSettings = takeStartupSettings;
+            settingsSession = new InitialSystemSettingsForm.SessionState(
+                startupSettings == null ? takeStartupSettings : () => startupSettings);
+            this.querySettings = querySettings;
             this.adminGuide = adminGuide;
             cardPress.Tick += delegate { cardPress.Stop(); SetCardAccent(pointerCard); };
             FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false; MinimumSize = new Size(870, 740); ClientSize = new Size(1120, 770);
@@ -254,8 +257,8 @@ namespace ServiceTool
             if (adminGuide != null) BindAdminGuide(settingsCard, titleHost, startupSettings);
             modules.Controls.Add(ModuleCard("Логи программ", "Удобный сбор логов для модулей Барс.", "ЛОГИ ПРОГРАММ", delegate { OpenModule(() => new ApplicationLogsForm()); }), 2, 2);
             modules.Controls.Add(ModuleCard("SQL Server и SQL Server Management Studio", "Комплекты SQL Server и SSMS.", "SQL Server и SSMS", delegate { OpenBundleModule(BundleSection.Sql, () => new SqlModuleForm()); }), 0, 1);
-            modules.Controls.Add(ModuleCard("Программы и приложения", "Тихая установка программ Барс.\r\nРаспаковка и копирование Android-приложений.", "Программы и приложения", delegate { OpenBundleModule(BundleSection.BarsPrograms, () => new BarsProgramsForm()); }), 1, 1);
-            modules.Controls.Add(ModuleCard("Службы и агенты Барс", "Загрузка и распаковка архивов служб.", "Службы и агенты Барс", delegate { OpenBundleModule(BundleSection.BarsServices, () => new BarsServicesForm()); }), 2, 1);
+            modules.Controls.Add(ModuleCard("Программы и приложения", "Программы Барс и драйверы ККТ.\r\nКопирование приложений Android.", "Программы и приложения", delegate { OpenBundleModule(BundleSection.BarsPrograms, () => new BarsProgramsForm()); }), 1, 1);
+            modules.Controls.Add(ModuleCard("СЛУЖБЫ И АГЕНТЫ", "Загрузка и распаковка архивов служб.", "СЛУЖБЫ И АГЕНТЫ", delegate { OpenBundleModule(BundleSection.BarsServices, () => new BarsServicesForm()); }), 2, 1);
             body.Controls.Add(modules, 0, 1);
             var content = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -276,7 +279,13 @@ namespace ServiceTool
             var exit = Button("Закрыть программу", true);
             exit.Click += delegate { Close(); };
 
-            var footerButtons = new[] { guide, bundle, exit };
+            var system = Button("Сведения о системе", true);
+            system.Click += async delegate
+            {
+                using (var dialog = new SystemInformationForm())
+                    await ModuleNavigation.ShowOwnedAsync(this, dialog, false);
+            };
+            var footerButtons = new[] { guide, system, bundle, exit };
             foreach (var button in footerButtons)
             {
                 button.Dock = DockStyle.None;
@@ -292,24 +301,44 @@ namespace ServiceTool
                 try
                 {
                     var area = footer.DisplayRectangle;
-                    float scale = content.RowStyles[1].Height / 68F;
-                    int height = Math.Min(area.Height, (int)Math.Round(ModuleNavigation.FooterButtonHeight * scale));
-                    if (height <= 0) return;
-                    int top = area.Top + (area.Height - height) / 2;
+                    var firstCard = modules.GetControlFromPosition(0, 0);
+                    var lastCard = modules.GetControlFromPosition(modules.ColumnCount - 1, 0);
+                    if (firstCard != null && lastCard != null && firstCard.Width > 0 && lastCard.Width > 0)
+                    {
+                        int leftEdge = footer.PointToClient(firstCard.PointToScreen(Point.Empty)).X;
+                        int rightEdge = footer.PointToClient(lastCard.PointToScreen(new Point(lastCard.Width, 0))).X;
+                        if (rightEdge > leftEdge) { area.X = leftEdge; area.Width = rightEdge - leftEdge; }
+                    }
+                    float scale; using (var graphics = footer.CreateGraphics()) scale = graphics.DpiX / 96F;
+                    int height = (int)Math.Round(ModuleNavigation.FooterButtonHeight * scale);
+                    int gap = ModuleNavigation.ScaleGap(scale);
+                    int minimum = (int)Math.Round(ModuleNavigation.FooterButtonWidth * scale);
+                    int columns = Math.Max(1, Math.Min(footerButtons.Length, (area.Width + gap) / (minimum + gap)));
+                    int rows = (footerButtons.Length + columns - 1) / columns;
+                    int blockHeight = rows * height + (rows - 1) * gap;
+                    int required = Math.Max((int)Math.Round(68 * scale), blockHeight + footer.Padding.Vertical);
+                    if (content.RowStyles[1].Height != required) content.RowStyles[1].Height = required;
+                    int top = area.Top + Math.Max(0, (area.Height - blockHeight) / 2);
                     for (int column = 0; column < footerButtons.Length; column++)
                     {
-                        Control card = modules.GetControlFromPosition(column, 0);
+                        Control card = modules.GetControlFromPosition(0, 0);
                         if (card == null || card.Width <= 0) continue;
-                        int left = footer.PointToClient(modules.PointToScreen(card.Location)).X;
-                        footerButtons[column].SetBounds(left, top, card.Width, height);
+                        int row = column / columns, index = column % columns;
+                        int count = Math.Min(columns, footerButtons.Length - row * columns);
+                        int width = Math.Max(minimum, (area.Width - gap * (columns - 1)) / columns);
+                        int remainder = Math.Max(0, area.Width - gap * (columns - 1) - width * columns);
+                        int left = count == columns ? area.Left : area.Right - count * width - (count - 1) * gap;
+                        footerButtons[column].SetBounds(left + index * (width + gap) + Math.Min(index, remainder), top + row * (height + gap),
+                            width + (count == columns && index < remainder ? 1 : 0), height);
                     }
                 }
                 finally { layingOutFooter = false; }
             };
             footer.Layout += delegate { alignFooter(footer, EventArgs.Empty); };
-            for (int column = 0; column < footerButtons.Length; column++)
+            for (int column = 0; column < modules.ColumnCount; column++)
             {
                 Control card = modules.GetControlFromPosition(column, 0);
+                if (card == null) continue;
                 card.LocationChanged += alignFooter;
                 card.SizeChanged += alignFooter;
             }
@@ -479,8 +508,8 @@ namespace ServiceTool
 
         private InitialSystemSettingsForm CreateInitialSettings()
         {
-            return new InitialSystemSettingsForm(startupSettings: takeStartupSettings == null ? null : takeStartupSettings(),
-                adminGuide: adminGuide);
+            return new InitialSystemSettingsForm(querySettings: querySettings, adminGuide: adminGuide,
+                settingsSession: settingsSession);
         }
 
         private void BindAdminGuide(Card card, Control titleHost, Task<StartupSettingsSnapshot> startup)
@@ -510,18 +539,8 @@ namespace ServiceTool
             };
             adminGuide.Changed += changed;
             Disposed += delegate { adminGuide.Changed -= changed; };
-            bool opened = false;
-            Shown += async delegate { opened = true; await adminGuide.Refresh(startup); };
-            Activated += async delegate
-            {
-                changed();
-                if (opened) await adminGuide.Refresh();
-            };
-        }
-
-        internal async void RefreshAdminGuideOnReturn()
-        {
-            if (adminGuide != null) await adminGuide.Refresh(force: true);
+            Shown += async delegate { await adminGuide.Refresh(startup); };
+            Activated += delegate { changed(); };
         }
 
         private CancellationTokenSource bundleSearch;

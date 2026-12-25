@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -15,16 +15,19 @@ namespace ServiceTool
         {
             internal BundleRemoteFile File;internal string OriginalHash,State;internal bool Selected,Allowed,Done,ArchiveDamaged,Failed,LocalFailure;internal long Bytes;internal BundleCloud Source;
         }
-        readonly JournalTextBox journal=new JournalTextBox {Multiline=true,ReadOnly=true};
+        readonly JournalTextBox journal=new JournalTextBox { FollowUpdates = true,Multiline=true,ReadOnly=true};
         readonly BrandTextBox folder=new BrandTextBox{KeepCaretOnFocus=true};
         readonly Label summary;
         readonly BundleProgressBar total=new BundleProgressBar {Dock=DockStyle.Fill};
+        readonly FillContentPanel bundleViewport;
+        bool progressRevealed;
         readonly BrandButton scan,start,pause,back,choose,stop,results;
         readonly BundleCloudSource cloudSource=new BundleCloudSource();
         readonly BrandCheckBox libraries=new BrandCheckBox {Text="Библиотеки и .NET"},tools=new BrandCheckBox {Text="Утилиты и прошивки"};
         readonly BrandCheckBox software=new BrandCheckBox {Text="Прикладные программы"},wallpapers=new BrandCheckBox {Text="Обои для рабочего стола"},sql=new BrandCheckBox {Text="SQL server и SSMS"};
         readonly BrandCheckBox barsCatalog=new BrandCheckBox { Text="Программы, службы и агенты Барс" };
-        readonly BrandCheckBox launcher=new BrandCheckBox { Text="Компоненты B.A.M_МАБ" };
+        readonly BrandCheckBox launcher=new BrandCheckBox { Text="Компоненты менеджера" };
+        readonly BrandCheckBox bankDrivers=new BrandCheckBox { Text=DualConnector.BankGroup };
         readonly BrandCheckBox drivers=new BrandCheckBox { Text="Драйверы ККТ" };
         HashSet<string> sqlFolders;
         readonly bool toolsOnly;
@@ -87,7 +90,8 @@ namespace ServiceTool
             launcher.Checked = !toolsOnly;
             MinimumSize=SizeFromClientSize(toolsOnly?new Size(660,420):new Size(650,680));ClientSize=toolsOnly?new Size(1050,730):new Size(650,680);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;Root.RowStyles[0].Height=60;if(toolsOnly){FormBorderStyle=FormBorderStyle.Sizable;}
             var body=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=5,Margin=Padding.Empty};body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            foreach(float height in new[]{50F,40F,toolsOnly?90F:152F,0F,toolsOnly?32F:40F})body.RowStyles.Add(new RowStyle(height==0?SizeType.Percent:SizeType.Absolute,height==0?100:height));
+            foreach(float height in new[]{50F,40F,toolsOnly?90F:184F,0F,toolsOnly?32F:40F})body.RowStyles.Add(new RowStyle(height==0?SizeType.Percent:SizeType.Absolute,height==0?100:height));
+            Card bundleJournal = null;
             if (toolsOnly)
             {
                 var heading = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 6), ColumnCount = 2, RowCount = 1 };
@@ -98,7 +102,26 @@ namespace ServiceTool
                 body.Controls.Add(heading, 0, 0);
                 EnableCompactBanner(60, heading);
             }
-            else body.Controls.Add(ModuleHeading("Скачать комплект"),0,0);
+            else
+            {
+                var heading = new BufferedLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
+                heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
+                heading.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                heading.Controls.Add(ModuleHeading("Скачать комплект"), 0, 0);
+                body.Controls.Add(heading, 0, 0);
+                Action arrangeBanner = delegate
+                {
+                    if (!IsHandleCreated || WindowState == FormWindowState.Minimized) return;
+                    using (var graphics = CreateGraphics())
+                    {
+                        float scale = graphics.DpiY / 96f;
+                        SetResponsiveBanner(heading, ClientSize.Height / scale < 470, scale, 60);
+                    }
+                };
+                Shown += delegate { arrangeBanner(); };
+                ClientSizeChanged += delegate { arrangeBanner(); };
+            }
             var path=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,Margin=Padding.Empty};path.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,140));path.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));path.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,168));path.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             var caption=Caption("Папка комплекта",false);path.Controls.Add(caption,0,0);folder.ReadOnly=true;folder.AutoSize=false;folder.Text=libraryRoot==null?BundlePreferences.Load():BundleFolders.BundleRoot(libraryRoot);folder.Dock=DockStyle.None;folder.Anchor=AnchorStyles.Left|AnchorStyles.Right;folder.Margin=Padding.Empty;
             if(toolsOnly && localTools!=null &&
@@ -115,8 +138,8 @@ namespace ServiceTool
                     folderFrame.Margin=new Padding(0,0,gap,0);folderFrame.Height=PathFieldMetrics.Measure(folder).Height;
                 }
             };body.Controls.Add(path,0,1);
-            var groups=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=4,Margin=Padding.Empty,Padding=new Padding(0,12,0,12)};for(int column=0;column<2;column++)groups.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));for(int groupRow=0;groupRow<4;groupRow++)groups.RowStyles.Add(new RowStyle(SizeType.Percent,25));
-            int row=0;foreach(var option in new[]{launcher,libraries,sql,drivers,barsCatalog,software,tools,wallpapers}){option.Dock=DockStyle.Fill;option.Margin=Padding.Empty;option.Palette=Colors;option.CheckedChanged+=delegate{if(!busy){foreach(var entry in entries)entry.Selected=entry.Allowed&&!entry.Done&&FileSelected(entry.File)&&(entry.Selected||entry.OriginalHash==null);UpdateState();}};groups.Controls.Add(option,row%2,row/2);row++;}if(!toolsOnly)body.Controls.Add(groups,0,2);
+            var groups=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=5,Margin=Padding.Empty,Padding=new Padding(0,12,0,12)};for(int column=0;column<2;column++)groups.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));for(int groupRow=0;groupRow<5;groupRow++)groups.RowStyles.Add(new RowStyle(SizeType.Percent,20));
+            int row=0;foreach(var option in new[]{launcher,libraries,sql,drivers,barsCatalog,software,tools,wallpapers,bankDrivers}){option.Dock=DockStyle.Fill;option.Margin=Padding.Empty;option.Palette=Colors;option.CheckedChanged+=delegate{if(!busy){foreach(var entry in entries)entry.Selected=entry.Allowed&&!entry.Done&&FileSelected(entry.File)&&(entry.Selected||entry.OriginalHash==null);UpdateState();}};groups.Controls.Add(option,row%2,row/2);row++;}groups.SetColumnSpan(bankDrivers,2);if(!toolsOnly)body.Controls.Add(groups,0,2);
             if(toolsOnly)
             {
                 toolCloud=new BrandComboBox{Dock=DockStyle.None,Anchor=AnchorStyles.Left,Width=230,MinimumSize=new Size(210,0),DropDownStyle=ComboBoxStyle.DropDownList,UseManagedPopup=true};
@@ -171,14 +194,20 @@ namespace ServiceTool
                 body.Controls.Add(tableCard,0,3);
                 total.InlineDetails=true;
             }
-            else body.Controls.Add(JournalPanel.Create(journal,"Журнал загрузки комплекта",Colors),0,3);
+            else
+            {
+                bundleJournal = JournalPanel.Create(journal, "Журнал загрузки комплекта", Colors);
+                body.Controls.Add(bundleJournal, 0, 3);
+            }
             summary=Label(toolsOnly?"Отметь нужные наборы, затем нажми «Скачать» или «Распаковать».":"Проверка сверяет файлы; установка в Windows не выполняется.",!toolsOnly);summary.Margin=new Padding(0,4,0,4);body.Controls.Add(summary,0,4);
             total.Margin=new Padding(0,4,0,0);
             var actions=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=3,Margin=Padding.Empty};
             actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            int progressHeight=toolsOnly?90:114;
+            const int toolsProgressHeight = 90;
             actions.RowStyles.Add(new RowStyle(SizeType.Absolute,50));
-            actions.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            actions.RowStyles.Add(toolsOnly
+                ? new RowStyle(SizeType.Percent, 100)
+                : new RowStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
             actions.RowStyles.Add(new RowStyle(SizeType.Absolute,50));
             scan=Button(toolsOnly?"Проверить в сети":"Проверить",false);start=Button("Скачать",true);pause=Button("Пауза",false);stop=Button("Отменить",false);back=Button("В меню",false);results=Button(toolsOnly?"Перепроверить файлы":"Результаты",false);results.Click+=async delegate{if(toolsOnly)await RecheckTools();else await ShowResults();};
             scan.Click+=async delegate{await Scan();};start.Click+=async delegate{await Download();};pause.Click+=delegate{if(!downloading||preparingDownload)return;if(paused){paused=false;pause.Text="Пауза";}else{paused=true;pause.Enabled=false;pause.Text="Пауза…";if(cancellation!=null)cancellation.Cancel();}};
@@ -194,25 +223,51 @@ namespace ServiceTool
                 ModuleNavigation.StandardFooter(upper,scan,start,results,deployTools);
             }
             else ModuleNavigation.StandardFooter(upper, scan, start, results);
-            if(toolsOnly)
-            {
-                var liveJournal=new ModuleJournalPopup(this,journal,()=>Colors);
-                var showJournal=Button("Журнал",false);
-                showJournal.AccessibleName="Журнал";
-                showJournal.Click+=delegate{liveJournal.Show();};
+            var liveJournal = new ModuleJournalPopup(this, journal, () => Colors,
+                toolsOnly ? "Журнал текущего сеанса" : "Журнал загрузки комплекта");
+            var showJournal = Button("Журнал", false);
+            showJournal.Click += delegate { liveJournal.Show(); };
+            if (toolsOnly)
                 ModuleNavigation.RightAlignedFooter(lower, removeTools, showJournal, back, close);
-            }
-            else ModuleNavigation.RightAlignedFooter(lower, back, close);
+            else ModuleNavigation.StandardFooter(lower, showJournal, back, close);
             total.PauseLowerButton = close;
             total.PlaceCancelButton(stop);
             total.PlacePauseButton(pause);
             actions.Controls.Add(upper, 0, 0);
-            actions.Controls.Add(total, 0, 1);
             actions.Controls.Add(lower, 0, 2);
-            body.MinimumSize=toolsOnly?Size.Empty:new Size(0,360);
-            Control workspaceBody = toolsOnly ? TableWorkspace.Scroll(body, toolGrid.Grid) :
-                new FillContentPanel(body) { Margin = Padding.Empty, PreserveScrollOnFocus = true };
-            Root.Controls.Add(TableWorkspace.PinActions(workspaceBody, actions, 100 + progressHeight), 0, 1);
+            if (toolsOnly)
+            {
+                actions.Controls.Add(total, 0, 1);
+            }
+            else
+            {
+                total.CompactEmptyDetails = true;
+                total.AutoFitParentRow = false;
+                actions.Padding = new Padding(0, ModuleNavigation.ActionGap, 0, 0);
+                const int initialProgressHeight = 54;
+                body.RowCount++;
+                body.RowStyles.Add(new RowStyle(SizeType.Absolute, initialProgressHeight));
+                body.Controls.Add(total, 0, 5);
+                body.MinimumSize = new Size(0, 360 + initialProgressHeight);
+                LayoutEventHandler reserveProgress = delegate
+                {
+                    if (!IsHandleCreated || IsDisposed) return;
+                    int height = total.RequiredHeight;
+                    if (body.RowStyles[5].Height != height) body.RowStyles[5].Height = height;
+                    int journalHeight = bundleJournal.Padding.Vertical + journal.Font.Height * 3 +
+                        bundleJournal.Controls.OfType<Label>().Sum(label => label.Height);
+                    int minimum = journalHeight + (int)Math.Ceiling(body.RowStyles.Cast<RowStyle>()
+                        .Where(style => style.SizeType == SizeType.Absolute).Sum(style => style.Height));
+                    if (body.MinimumSize.Height != minimum) body.MinimumSize = new Size(0, minimum);
+                };
+                total.Layout += reserveProgress;
+                body.Layout += reserveProgress;
+            }
+            if (!toolsOnly) bundleViewport = new FillContentPanel(body) { Margin = Padding.Empty, PreserveScrollOnFocus = true };
+            Control workspaceBody = toolsOnly ? TableWorkspace.Scroll(body, toolGrid.Grid) : bundleViewport;
+            Root.Controls.Add(TableWorkspace.PinActions(workspaceBody, actions,
+                100 + (toolsOnly ? toolsProgressHeight : 2 * ModuleNavigation.ActionGap),
+                toolsOnly ? toolsProgressHeight : 0), 0, 1);
             timer.Tick+=delegate{RefreshProgress();};VisibleChanged+=delegate{timer.Enabled=Visible;};
             FormClosed+=delegate{if(toolRead!=null)toolRead.Cancel();};
             FormClosing+=delegate(object sender,FormClosingEventArgs e){if(busy){e.Cancel=true;if(extracting){closeAfter=true;CancelToolOperation();return;}if(!downloading || closeAfter || ModuleNavigation.ExitConfirmed || BrandMessageBox.Show(this,"Остановить загрузку и закрыть окно? Готовые файлы сохранятся. Частичные загрузки можно будет продолжить при следующем запуске.","Скачать комплект",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes){closeAfter=true;cancelRequested=true;paused=false;if(cancellation!=null)cancellation.Cancel();}}};
@@ -226,6 +281,7 @@ namespace ServiceTool
         }
         private async Task ChooseSource()
         {
+            if (busy || toolRead != null) return;
             using(var dialog=new FolderBrowserDialog {Description=toolsOnly?"Выбери папку комплекта Менеджер автоматизации Барс или папку _tools":"Выбери папку комплекта Менеджер автоматизации Барс",SelectedPath=BundleFolders.PickerStart(folder.Text)})
             {
                 if(ScopedDialogs.Show(this,dialog)!=DialogResult.OK)return;
@@ -277,7 +333,12 @@ namespace ServiceTool
             var token=pending.Token;
             string local=pendingFolder??ToolsFolder;
             var names=catalog.Keys.ToArray();
-            UpdateState();
+            var waiting = new DelayedOperationFeedback(() =>
+            {
+                if (IsDisposed || toolRead != pending || token.IsCancellationRequested) return;
+                toolReadVisible = true;
+                UpdateState();
+            });
             try
             {
                 var packages=await Task.Run(()=>ToolsWorkspaceGrid.ReadPackages(local,names,token,inspected),token);
@@ -296,7 +357,8 @@ namespace ServiceTool
             }
             finally
             {
-                if(toolRead==pending)toolRead=null;
+                waiting.Dispose();
+                if (toolRead == pending) { toolRead = null; toolReadVisible = false; }
                 pending.Dispose();
                 if(!IsDisposed)UpdateState();
             }
@@ -380,7 +442,7 @@ namespace ServiceTool
                     var item=CheckLocalWithInspection(root,entry.File,checkToken,inspected);
                     item.Source=entry.Source;
                     return item;
-                },token),token);
+                },token,fileWorkers:LibraryDiscovery.ReadLanes(root,2)),token);
                 await RefreshTools(token,()=>{entries.Clear();entries.AddRange(refreshed);},refreshed,inspected:inspected);
                 total.FinishOperation("Локальная сверка завершена.",success:true);
             }
@@ -395,37 +457,65 @@ namespace ServiceTool
         }
         static bool InBarsCatalog(BundleRemoteFile file)
         {
-            return file.Group != "Драйверы ККТ" && BundleRemoteFile.IsSoftContent(file.Path);
+            return file.Group != DualConnector.BankGroup && file.Group != "Драйверы ККТ" && BundleRemoteFile.IsSoftContent(file.Path);
         }
 
-        bool GroupSelected(string group){switch(group){case "Запускатель":return launcher.Checked;case "Драйверы ККТ":return drivers.Checked;case "Библиотеки":return libraries.Checked;case "Утилиты":return tools.Checked;case "Программы":return software.Checked;case "Обои":return wallpapers.Checked;case "SQL":return sql.Checked;default:return false;}}
+        bool GroupSelected(string group){switch(group){case "Запускатель":return launcher.Checked;case DualConnector.BankGroup:return bankDrivers.Checked;case "Драйверы ККТ":return drivers.Checked;case "Библиотеки":return libraries.Checked;case "Утилиты":return tools.Checked;case "Программы":return software.Checked;case "Обои":return wallpapers.Checked;case "SQL":return sql.Checked;default:return false;}}
         private bool FileSelected(BundleRemoteFile file)
-        { return GroupSelected(file.Group) || barsCatalog.Checked && InBarsCatalog(file); }
+        {
+            if(file.Group==DualConnector.BankGroup)return bankDrivers.Checked && DualConnector.Supported(file.Path);
+            return GroupSelected(file.Group) || barsCatalog.Checked && InBarsCatalog(file);
+        }
 
         internal static bool IncludesFile(BundleRemoteFile file, ISet<string> selectedGroups, bool allSoft, ISet<string> sqlFolders)
         {
+            if(file.Group==DualConnector.BankGroup)return selectedGroups.Contains(DualConnector.BankGroup) && DualConnector.Supported(file.Path);
             return file.Group=="SQL" ? selectedGroups.Contains("SQL") && BundleSqlFolders.Includes(file,sqlFolders) :
                 selectedGroups.Contains(file.Group) || allSoft && InBarsCatalog(file);
         }
         static string SizeText(long bytes){return (bytes/1048576.0).ToString("0.0")+" МиБ";}
-        void Log(string text){if(IsDisposed)return;if(InvokeRequired){try{BeginInvoke((MethodInvoker)delegate{Log(text);});}catch(InvalidOperationException){}return;}journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);}
+        void Log(string text) { Log(text, null); }
+
+        void Log(string text, string detail)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((MethodInvoker)delegate { Log(text, detail); }); }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            ApplicationJournal.Event(Text, "bundle.log", text, detail);
+            journal.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " +
+                OperationMessage.FinishSentence(ApplicationJournal.SafeText(text)) + Environment.NewLine);
+        }
+        private bool toolReadVisible;
         protected void UpdateState()
         {
-            results.Enabled = !busy && toolRead == null && scannedRoot != null;
-            scan.Enabled = choose.Enabled = !busy && toolRead == null;
-            start.Enabled = !busy && toolRead == null && entries.Any(e => e.Selected && e.Allowed && !e.Done);
+            results.Enabled = !busy && !toolReadVisible && scannedRoot != null;
+            scan.Enabled = choose.Enabled = !busy && !toolReadVisible;
+            start.Enabled = !busy && !toolReadVisible && entries.Any(e => e.Selected && e.Allowed && !e.Done);
             pause.Enabled = downloading && !preparingDownload;
             stop.Enabled = downloading;
             back.Enabled = !busy || ManagerApplicationContext.ActiveContext != null;
             libraries.Enabled = tools.Enabled = software.Enabled = wallpapers.Enabled = sql.Enabled =
-                barsCatalog.Enabled = launcher.Enabled = drivers.Enabled = !busy && !toolsOnly;
+                barsCatalog.Enabled = launcher.Enabled = bankDrivers.Enabled = drivers.Enabled = !busy && !toolsOnly;
             pause.Visible = stop.Visible = downloading;
             total.RefreshPauseLayout();
+            if (!busy) progressRevealed = false;
+            else if (!progressRevealed && bundleViewport != null && IsHandleCreated)
+            {
+                progressRevealed = true;
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (busy && !IsDisposed) bundleViewport.RevealContent(downloading && stop.Visible ? (Control)stop : total);
+                });
+            }
             if (toolGrid != null)
             {
                 toolGrid.Enabled = toolCloud.Enabled = ToolDestination.Enabled = targetPicker.Enabled =
-                    removeTools.Enabled = !busy && toolRead == null;
-                deployTools.Enabled = !busy && toolRead == null && deployFromWorkspace != null &&
+                    removeTools.Enabled = !busy && !toolReadVisible;
+                deployTools.Enabled = !busy && !toolReadVisible && deployFromWorkspace != null &&
                     (!toolGrid.HasLocal || toolGrid.Deployment.Length > 0 || toolGrid.DamagedPackages.Length > 0);
             }
         }
@@ -436,7 +526,7 @@ namespace ServiceTool
             using(var dialog=new BundleDifferencesForm(rows,recheck:async delegate(CancellationToken token)
             {
                 var refreshed=await Task.Run(()=>ZipCheckBatch.Run(source,entry=>ChecksZip(entry.File),
-                    (entry,checkToken)=>CheckLocal(root,entry.File,checkToken),token),token);
+                    (entry,checkToken)=>CheckLocal(root,entry.File,checkToken),token,fileWorkers:LibraryDiscovery.ReadLanes(root,2)),token);
                 token.ThrowIfCancellationRequested();
                 for(int i=0;i<source.Length;i++)
                 {
@@ -465,6 +555,9 @@ namespace ServiceTool
             token.ThrowIfCancellationRequested();
             string local=BundleFolders.PackageDestination(root,file.Path);
             var entry=new Entry {File=file};
+            if (BundleMaintenance.HasVersionSibling(root,file,true,token)) {
+                entry.Done=true;entry.State="В комплекте уже есть более новая версия";return entry;
+            }
             if(!File.Exists(local)){entry.Allowed=entry.Selected=true;entry.State="Отсутствует - будет скачано";return entry;}
             if(file.Group=="Утилиты"&&ToolArchives.Supports(local))
             {
@@ -512,7 +605,12 @@ namespace ServiceTool
                 return entry;
             }
             entry.Done=entry.OriginalHash==file.Sha256;
-            entry.Selected=!entry.Done&&new BundleReceipts(root).CanReplace(file,entry.OriginalHash);
+            if (entry.Done && BundleMaintenance.HasVersionSibling(root,file,false,token))
+            {
+                entry.Done=false;entry.Allowed=entry.Selected=true;
+                entry.State="Текущая версия на месте — удалить прежний установщик";return entry;
+            }
+            entry.Selected=!entry.Done&&(new BundleReceipts(root).CanReplace(file,entry.OriginalHash) || BundleMaintenance.VerifiedSoftwareAt(local,file));
             string extension=Path.GetExtension(file.Path);
             entry.Allowed=!entry.Done&&file.Group!="Утилиты"&&(extension.Equals(".exe",StringComparison.OrdinalIgnoreCase)||
                 extension.Equals(".msi",StringComparison.OrdinalIgnoreCase)||BundleRemoteFile.IsSoftContent(file.Path)||file.Group=="Запускатель"||
@@ -537,8 +635,8 @@ namespace ServiceTool
             {
                 var token=cancellation.Token;
                 bool allSoft=barsCatalog.Checked;
-                var selectedGroups=new HashSet<string>(new[]{"Запускатель","Библиотеки","Утилиты","Программы","Обои","SQL","Драйверы ККТ"}.Where(GroupSelected));
-                bool includeSoft=allSoft||selectedGroups.Contains("Драйверы ККТ");
+                var selectedGroups=new HashSet<string>(new[]{"Запускатель","Библиотеки","Утилиты","Программы","Обои","SQL","Драйверы ККТ",DualConnector.BankGroup}.Where(GroupSelected));
+                bool includeSoft=allSoft||selectedGroups.Contains(DualConnector.BankGroup)||selectedGroups.Contains("Драйверы ККТ");
                 var files=await Task.Run(()=>cloud==BundleCloud.Google&&(selectedGroups.Contains("SQL")||toolsOnly)?(toolsOnly?cloudSource.ScanGoogleTools(token,Log):cloudSource.ScanGoogleSql(token,Log,includeSoft)):cloudSource.Scan(cloud,token,Log,includeSoft:includeSoft));
                 token.ThrowIfCancellationRequested();
                 if(selectedGroups.Contains("SQL"))
@@ -556,6 +654,10 @@ namespace ServiceTool
                 }
                 var chosenFiles=files.Where(f=>IncludesFile(f,selectedGroups,allSoft,sqlFolders)
                     &&(!toolsOnly||ToolPackage(f)!=null)).ToArray();
+                string[] missingBank = selectedGroups.Contains(DualConnector.BankGroup)
+                    ? new[] { DualConnector.Archive, DualConnector.Source("2.52"), DualConnector.Source("2.42"), DualConnector.JavaMsi }
+                        .Where(name => !chosenFiles.Any(f => f.Size > 0 && String.Equals(f.Path, DualConnector.Branch + "/" + name, StringComparison.OrdinalIgnoreCase))).ToArray()
+                    : new string[0];
                 emptyToolCatalog=toolsOnly&&chosenFiles.Length==0;
                 var result=await Task.Run(()=>{
                     total.SetWork(chosenFiles.Length);
@@ -566,11 +668,16 @@ namespace ServiceTool
                         total.OperationReporter("Проверен файл: "+file.Path.TrimStart('/'));
                         total.CompleteStep();
                         return entry;
-                    },token).ToList();
+                    },token,fileWorkers:LibraryDiscovery.ReadLanes(root,2)).ToList();
                 });
                 var saved=BundleSession.Load(root);
-                if(!toolsOnly&&saved!=null&&saved.Count>0&&BrandMessageBox.Show(this,"Найдена сохранённая очередь. Восстановить выбор файлов, которые по-прежнему совпадают с актуальным источником?","Продолжение загрузки",MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes)
-                    foreach(var entry in result)entry.Selected=entry.Allowed&&!entry.Done&&(entry.OriginalHash==null&&entry.File.Group=="SQL"||saved.Contains(entry.File.Path+"|"+entry.File.Sha256));
+                if(!toolsOnly&&saved!=null&&saved.Count>0&&BrandMessageBox.Show(this,"Найдена сохранённая очередь. Восстановить выбор с учётом обновлений комплекта?","Продолжение загрузки",MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes)
+                {
+                    var families = BundleSession.SelectedSoftwareFamilies(saved);
+                    foreach (var entry in result)
+                        entry.Selected = entry.Allowed && !entry.Done && BundleSession.RestoreSelection(
+                            entry.File, entry.Selected, entry.OriginalHash == null, saved, families);
+                }
                 foreach(var entry in result)entry.Selected=entry.Selected&&FileSelected(entry.File);
                 if(toolsOnly&&String.Equals(scannedRoot,root,StringComparison.OrdinalIgnoreCase))
                 {
@@ -584,11 +691,17 @@ namespace ServiceTool
                     scannedRoot=root;
                     verifiedCloud=cloud;
                 },result,inspected:inspected);
-                foreach(var entry in entries.Where(e=>!e.Done))Log(entry.File.Path.TrimStart('/')+": "+entry.State);
                 var differences=entries.Where(e=>!e.Done).Select(e=>new[]{e.File.Path.TrimStart('/'),e.State}).ToArray();
+                foreach (var difference in differences)
+                    ApplicationJournal.Event(Text, "bundle.file.check", null, difference[0] + ": " + difference[1]);
                 Log("Проверка завершена. Требуют внимания: "+differences.Length+". Актуальных файлов: "+entries.Count(e=>e.Done)+".");
                 showResults = !toolsOnly&&differences.Length>0;
                 total.FinishOperation("Сверка завершена. Скачивание запускается отдельно.",success:true);summary.Text="Проверено: "+entries.Count+". На месте: "+entries.Count(e=>e.Done)+". К загрузке: "+entries.Count(e=>e.Selected)+". Защищено: "+entries.Count(e=>!e.Done&&!e.Allowed&&!e.Failed)+". Ошибок: "+entries.Count(e=>e.Failed)+".";
+                if (missingBank.Length > 0)
+                {
+                    Log("В облаке отсутствуют файлы для банковских терминалов: " + String.Join(", ", missingBank) + ".");
+                    summary.Text="Комплект банковских терминалов неполный. Подробности в журнале.";
+                }
                 RootAccepted=true;BundlePreferences.Save(root);
             }
             catch(Exception ex){emptyToolCatalog=false;summary.Text=cancellation.IsCancellationRequested?"Проверка отменена.":OperationMessage.FinishSentence("Не удалось проверить: "+ex.Message);total.Stage(summary.Text,failed:!cancellation.IsCancellationRequested,cancelled:cancellation.IsCancellationRequested);Log(summary.Text);suggestAlternative=!cancellation.IsCancellationRequested&&!(ex is ToolsReadException);}
@@ -649,9 +762,11 @@ namespace ServiceTool
                                     entry.State = stage;
                                     if (stage == "Ожидание повтора") workerLimit = Math.Max(1, workerLimit - 1);
                                 }
-                                BundleSession.Log(scannedRoot, entry.File.Path + ": " + stage);
+                                ApplicationJournal.Event(toolsOnly ? "Утилиты и прошивки" : "Скачать комплект",
+                                    "bundle.transfer", null, entry.File.Path + ": " + stage);
                             }, identities: identities);
                     }
+                    else BundleMaintenance.RetirePrevious(entry.File, BundleFolders.PackageDestination(scannedRoot,entry.File.Path),message=>Log(message,entry.File.Path));
                     string warning = entry.File.Sha256 == null ? null : BundlePublication.Record(scannedRoot, entry.File, null);
                     lock (sync)
                     {
@@ -660,14 +775,14 @@ namespace ServiceTool
                         entry.Selected = false;
                         entry.State = warning ?? "Готово";
                     }
-                    Log("Сохранён файл: " + entry.File.Path.TrimStart('/') + (warning == null ? "" : ". " + warning));
+                    Log("Сохранён файл: " + Path.GetFileName(entry.File.Path) + (warning == null ? "" : ". " + warning), entry.File.Path);
                 }
                 catch (Exception error)
                 {
                     bool stopped = token.IsCancellationRequested;
-                    string detail = stopped ? "Передача остановлена; полученные данные сохранены." : "Готовые файлы не затронуты. Подробности: " + error.Message;
-                    Log("Не удалось скачать файл из " + CloudGenitive(source) + ": " + entry.File.Path.TrimStart('/') + ". " + detail);
-                    BundleSession.Log(scannedRoot, entry.File.Path + ": " + (stopped ? "Прервано" : error.Message));
+                    string message = stopped ? "Передача остановлена. Полученные данные сохранены." :
+                        "Не удалось скачать файл из " + CloudGenitive(source) + ": " + Path.GetFileName(entry.File.Path) + ".";
+                    Log(message, entry.File.Path + " | " + error.Message);
                     lock (sync)
                     {
                         entry.State = stopped ? "Приостановлено / прервано" : "Ошибка: " + error.Message;
@@ -716,7 +831,8 @@ namespace ServiceTool
                 cancellation.Token.ThrowIfCancellationRequested();
                 if(cancelRequested||paused)return;
                 Directory.CreateDirectory(scannedRoot);
-                BundleSession.Save(scannedRoot,selected.Select(e=>e.File));BundleSession.Log(scannedRoot,"Начало очереди: "+selected.Count+" файлов");
+                BundleSession.Save(scannedRoot,selected.Select(e=>e.File));
+                ApplicationJournal.Event(Text, "bundle.queue", null, "files=" + selected.Count);
                 string probe=YandexBundleSource.LocalPath(scannedRoot,"/.bars-download/write-"+Guid.NewGuid().ToString("N")+".tmp");
                 Directory.CreateDirectory(Path.GetDirectoryName(probe));
                 using(var output=new FileStream(probe,FileMode.CreateNew,FileAccess.Write,FileShare.None,1,FileOptions.DeleteOnClose)){output.WriteByte(0);}

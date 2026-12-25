@@ -205,7 +205,7 @@ namespace ServiceTool
                 var service = serviceOnly ? FindServicePackage(file) : null;
                 string id = serviceOnly ? (service == null ? null : service.Id) : PackageId(file);
                 if (id == null) continue;
-                try { var package = Describe(id,file,sourceLabel); SoftwareTrust.Verify(package, onlineDigest); packages.Add(package); }
+                try { packages.Add(SoftwareTrust.ReadLocal(id, file, sourceLabel, onlineDigest)); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { progress(Path.GetFileName(file) + ": " + ex.Message); }
             }
@@ -240,7 +240,27 @@ namespace ServiceTool
             GC.KeepAlive(input);
         }
 
-        private static void VerifySignature(string file, string publisher, string[] certificateHashes, IntPtr handle)
+        internal static bool MatchesPublisher(string actual, string expected, bool installedAnyDesk)
+        {
+            return String.Equals(actual,expected,StringComparison.OrdinalIgnoreCase) ||
+                (installedAnyDesk && expected == SoftwareCatalog.Find("anydesk").Publisher &&
+                 String.Equals(actual,"philandro Software GmbH",StringComparison.OrdinalIgnoreCase));
+        }
+
+        internal static void CheckAnyDeskUpgradeTarget(string file)
+        {
+            if (!String.Equals(Path.GetFileName(file),"AnyDesk.exe",StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Проверь путь установленного AnyDesk.");
+            using (var input = File.OpenRead(file))
+            {
+                VerifySignature(file, SoftwareCatalog.Find("anydesk").Publisher, null,
+                    input.SafeFileHandle.DangerousGetHandle(), true);
+                GC.KeepAlive(input);
+            }
+        }
+
+        private static void VerifySignature(string file, string publisher, string[] certificateHashes, IntPtr handle,
+            bool installedAnyDesk = false)
         {
             var entry = new FileInfo { Size=(uint)Marshal.SizeOf(typeof(FileInfo)), Path=file, Handle=handle };
             IntPtr pointer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(FileInfo))); Marshal.StructureToPtr(entry,pointer,false);
@@ -258,23 +278,33 @@ namespace ServiceTool
                 }
                 else
                 {
-                    if (result != 0) throw new InvalidDataException("Цифровая подпись установщика не подтверждена Windows");
-                    using (var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(file)))
-                        if (!String.Equals(cert.GetNameInfo(X509NameType.SimpleName,false),publisher,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Неожиданный издатель установщика");
+                    if (result != 0) throw new InvalidDataException("Windows не подтвердила подпись файла «"+file+"» (0x"+result.ToString("X8")+").");
+                    using (var cert = installedAnyDesk ? VerifiedSigner(data.StateData) : new X509Certificate2(X509Certificate.CreateFromSignedFile(file)))
+                    {
+                        string actual = cert.GetNameInfo(X509NameType.SimpleName,false);
+                        if (!MatchesPublisher(actual,publisher,installedAnyDesk))
+                            throw new InvalidDataException("Неожиданный издатель файла «"+file+"». Ожидался «"+
+                                publisher+"», подпись принадлежит «"+actual+"». Операция остановлена.");
+                    }
                 }
             }
             finally { data.State=2; WinVerifyTrust(new IntPtr(-1),ref action,ref data); Marshal.DestroyStructure(pointer,typeof(FileInfo)); Marshal.FreeHGlobal(pointer); }
         }
 
-        private static void VerifyPinnedPublisher(IntPtr state, string[] expected)
+        private static X509Certificate2 VerifiedSigner(IntPtr state)
         {
             IntPtr provider = WTHelperProvDataFromStateData(state);
             IntPtr signer = provider == IntPtr.Zero ? IntPtr.Zero : WTHelperGetProvSignerFromChain(provider, 0, false, 0);
             IntPtr item = signer == IntPtr.Zero ? IntPtr.Zero : WTHelperGetProvCertFromChain(signer, 0);
-            if (item == IntPtr.Zero) throw new InvalidDataException("Издатель winac.exe не подтверждён.");
+            if (item == IntPtr.Zero) throw new InvalidDataException("Не удалось определить издателя файла.");
             var header = (ProviderCertHeader)Marshal.PtrToStructure(item, typeof(ProviderCertHeader));
-            if (header.Certificate == IntPtr.Zero) throw new InvalidDataException("Издатель winac.exe не подтверждён.");
-            using (var cert = new X509Certificate2(header.Certificate))
+            if (header.Certificate == IntPtr.Zero) throw new InvalidDataException("Не удалось определить издателя файла.");
+            return new X509Certificate2(header.Certificate);
+        }
+
+        private static void VerifyPinnedPublisher(IntPtr state, string[] expected)
+        {
+            using (var cert = VerifiedSigner(state))
             using (var sha256 = SHA256.Create())
             {
                 string actual = BitConverter.ToString(sha256.ComputeHash(cert.RawData)).Replace("-", "");
@@ -303,7 +333,13 @@ namespace ServiceTool
                 if(fileAcl.GetOwner(typeof(SecurityIdentifier)).Value!="S-1-5-32-544") return false;
                 foreach(FileSystemAccessRule rule in fileAcl.GetAccessRules(true,true,typeof(SecurityIdentifier)))
                     if(rule.AccessControlType==AccessControlType.Allow && rule.IdentityReference.Value!="S-1-5-32-544" && rule.IdentityReference.Value!="S-1-5-18" && (rule.FileSystemRights & (FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership))!=0) return false;
-                byte[] bytes=File.ReadAllBytes(path); if(bytes.Length>4096) return false;
+                byte[] bytes;
+                using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))
+                using(var reader=new BinaryReader(stream))
+                {
+                    if(stream.Length>4096) return false;
+                    bytes=reader.ReadBytes((int)stream.Length);
+                }
                 string value=Encoding.UTF8.GetString(ProtectedData.Unprotect(bytes,null,DataProtectionScope.LocalMachine));
                 return value==package.Id+"|"+package.Version+"|"+package.Sha256.ToLowerInvariant();
             }
@@ -325,9 +361,30 @@ namespace ServiceTool
             try {File.WriteAllBytes(temp,value); var fileAcl=File.GetAccessControl(temp); fileAcl.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null)); File.SetAccessControl(temp,fileAcl); if(File.Exists(path))File.Delete(path); File.Move(temp,path);}
             finally {if(File.Exists(temp))File.Delete(temp);}
         }
+        // Describe computes the digest while this read lease excludes replacement and writes.
+        // Never reuse it for an installer or a subsequent operation.
+        internal static SoftwarePackage ReadLocal(string id, string file, string source, bool onlineDigest)
+        {
+            ToolsDeployment.SafePath(file);
+            using (var lease = File.OpenRead(file))
+            {
+                var package = SoftwareCatalog.Describe(id, file, source);
+                if (!String.Equals(Path.GetFullPath(package.File), Path.GetFullPath(file), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Изменился путь пакета.");
+                LibraryCancellation.Check();
+                VerifyPublisher(package, onlineDigest, lease);
+                return package;
+            }
+        }
+
         internal static void Verify(SoftwarePackage package, bool onlineDigest)
         {
             if (!String.Equals(SoftwareCatalog.Hash(package.File),package.Sha256,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Файл изменился после проверки SHA-256");
+            VerifyPublisher(package, onlineDigest, null);
+        }
+
+        private static void VerifyPublisher(SoftwarePackage package, bool onlineDigest, FileStream lease)
+        {
             var definition = SoftwareCatalog.Find(package.Id);
             if (package.Id == Win10Tweaker.Id)
             {
@@ -350,6 +407,9 @@ namespace ServiceTool
             if (package.Id == "7zip")
             {
                 if (String.Equals(package.Sha256,Local7ZipHash,StringComparison.OrdinalIgnoreCase)) return;
+                // Official ip7z/7zip release 26.06, 7z2606-x64.exe. Offline bootstrap on a clean machine.
+                if (package.Architecture == "x64" && SoftwareCatalog.Compare(package.Version, "26.06") == 0 &&
+                    String.Equals(package.Sha256, "9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec", StringComparison.OrdinalIgnoreCase)) return;
                 lock (sessionDigests)
                 {
                     string version;
@@ -363,7 +423,12 @@ namespace ServiceTool
                 lock (sessionDigests) sessionDigests[package.Sha256] = package.Version;
                 return;
             }
-            Signature(package.File,SoftwareCatalog.Find(package.Id).Publisher);
+            if (lease == null) Signature(package.File, definition.Publisher);
+            else
+            {
+                VerifySignature(package.File, definition.Publisher, null, lease.SafeFileHandle.DangerousGetHandle());
+                GC.KeepAlive(lease);
+            }
         }
     }
 }

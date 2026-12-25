@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Linq;
 using System.Threading.Tasks;
@@ -32,6 +32,53 @@ namespace ServiceTool
             try { ScopedDialogs.Show(owner, form); return form; }
             finally { if(context==null)form.Dispose(); }
         }
+        private sealed class OwnerLock
+        {
+            internal bool WasEnabled;
+            internal int Count;
+            internal BrandButton[] ActiveButtons;
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Form, OwnerLock> ownerLocks =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<Form, OwnerLock>();
+
+        internal static System.Action LockOwner(Form owner)
+        {
+            var state = ownerLocks.GetValue(owner, form => new OwnerLock { WasEnabled = form.Enabled });
+            if (state.Count++ == 0)
+            {
+                state.ActiveButtons = EnabledButtons(owner).ToArray();
+                foreach (var button in state.ActiveButtons) button.KeepAppearanceWhileModal = true;
+                owner.Enabled = false;
+            }
+            bool released = false;
+            return () =>
+            {
+                if (released) return;
+                released = true;
+                if (--state.Count != 0) return;
+                ownerLocks.Remove(owner);
+                foreach (var button in state.ActiveButtons)
+                {
+                    if (button.IsDisposed) continue;
+                    button.KeepAppearanceWhileModal = false;
+                    button.Invalidate();
+                }
+                if (!owner.IsDisposed && !owner.Disposing) owner.Enabled = state.WasEnabled;
+            };
+        }
+
+        private static System.Collections.Generic.IEnumerable<BrandButton> EnabledButtons(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                if (!child.Enabled) continue;
+                var button = child as BrandButton;
+                if (button != null) yield return button;
+                foreach (var nested in EnabledButtons(child)) yield return nested;
+            }
+        }
+
         internal static Task<DialogResult> ShowOwnedAsync(Form owner, Form dialog, bool lockOwner = true,
             bool centerOnDisplay = false, bool reactivateOwner = true)
         {
@@ -39,22 +86,26 @@ namespace ServiceTool
             var completion = new TaskCompletionSource<DialogResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             dialog.DialogResult = DialogResult.None;
             CloseOnDialogResult(dialog, dialog);
-            bool wasEnabled = owner.Enabled;
+            System.Action release = lockOwner ? LockOwner(owner) : (System.Action)(() => { });
             dialog.FormClosed += delegate
             {
-                if (!owner.IsDisposed)
-                {
-                    if (lockOwner) owner.Enabled = wasEnabled;
-                    if (reactivateOwner && !ExitConfirmed && owner.Visible && wasEnabled) owner.Activate();
-                }
+                release();
+                if (reactivateOwner && !owner.IsDisposed && !owner.Disposing && !ExitConfirmed && owner.Visible && owner.Enabled)
+                    owner.Activate();
                 completion.TrySetResult(dialog.DialogResult);
             };
-            dialog.Disposed += delegate { completion.TrySetResult(DialogResult.Cancel); };
-            if (lockOwner) owner.Enabled = false;
-            if (centerOnDisplay) dialog.Load += delegate { WindowPlacement.Center(dialog, Screen.FromControl(owner).WorkingArea); };
-            else CenterOwned(owner, dialog);
-            try { dialog.Show(owner); }
-            catch { if (lockOwner && !owner.IsDisposed) owner.Enabled = wasEnabled; throw; }
+            dialog.Disposed += delegate
+            {
+                release();
+                completion.TrySetResult(DialogResult.Cancel);
+            };
+            try
+            {
+                if (centerOnDisplay) dialog.Load += delegate { WindowPlacement.Center(dialog, Screen.FromControl(owner).WorkingArea); };
+                else CenterOwned(owner, dialog);
+                dialog.Show(owner);
+            }
+            catch { release(); throw; }
             return completion.Task;
         }
 
@@ -143,6 +194,8 @@ namespace ServiceTool
 
         internal static void StandardFooter(TableLayoutPanel row, params Button[] buttons)
         { LayoutFooter(row, false, buttons); }
+        internal static void StandardFooterWithLastPair(TableLayoutPanel row, params Button[] buttons)
+        { LayoutFooter(row, false, buttons, keepLastPair: true); }
         internal static void RightAlignedFooter(TableLayoutPanel row, params Button[] buttons)
         { LayoutFooter(row, true, buttons); }
         internal static void RightAlignedFooterWithWideFirst(TableLayoutPanel row, int extraWidth, params Button[] buttons)
@@ -151,7 +204,37 @@ namespace ServiceTool
         internal static void FooterWithHeight(TableLayoutPanel row, bool rightAligned, int height, params Button[] buttons)
         { LayoutFooter(row, rightAligned, buttons, height: height); }
 
-        private static void LayoutFooter(TableLayoutPanel row, bool rightAligned, Button[] buttons, int firstExtra = 0, int height = FooterButtonHeight)
+        // Only the settings shortcut group opts in. Keep standard heights and gaps.
+        internal static void FitSingleLineCaptions(TableLayoutPanel row)
+        {
+            var panel = row.Controls.OfType<FooterPanel>().Single();
+            panel.FitCaptions = true;
+            panel.PerformLayout();
+        }
+
+        internal static int PreferredFooterHeight(Control row)
+        {
+            var panel = row.Controls.OfType<FooterPanel>().FirstOrDefault();
+            return panel == null ? row.Height : panel.RequiredHeight(Math.Max(1, row.ClientSize.Width - row.Padding.Horizontal)) + row.Padding.Vertical;
+        }
+
+        internal static int[] FooterRows(int width, int count, int exits, float scale)
+        {
+            int gap = ScaleGap(scale), minimum = (int)Math.Round(FooterButtonWidth * scale);
+            int capacity = Math.Max(1, Math.Min(count, (Math.Max(1, width) + gap) / (minimum + gap)));
+            int rows = (count + capacity - 1) / capacity;
+            var counts = Enumerable.Repeat(capacity, rows).ToArray();
+            counts[rows - 1] = count - capacity * (rows - 1);
+            int last = Math.Min(capacity, exits);
+            for (int i = rows - 2; i >= 0 && counts[rows - 1] < last; i--)
+            {
+                int move = Math.Min(counts[i] - 1, last - counts[rows - 1]);
+                counts[i] -= move; counts[rows - 1] += move;
+            }
+            return counts;
+        }
+
+        private static void LayoutFooter(TableLayoutPanel row, bool rightAligned, Button[] buttons, int firstExtra = 0, int height = FooterButtonHeight, bool keepLastPair = false)
         {
             var labels = row.Controls.Cast<Control>().Where(control => !(control is Button)).ToArray();
             row.SuspendLayout();
@@ -168,7 +251,7 @@ namespace ServiceTool
                 return branded != null ? branded.IsExitAction
                     : button.DialogResult == DialogResult.Cancel || button.DialogResult == DialogResult.No;
             }).ToArray();
-            var footer = new FooterPanel(labels, ordered, rightAligned, firstExtra, height) { Padding = row.Padding, Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var footer = new FooterPanel(labels, ordered, rightAligned, firstExtra, height, keepLastPair) { Padding = row.Padding, Dock = DockStyle.Fill, Margin = Padding.Empty };
             row.Padding = Padding.Empty;
             row.Controls.Add(footer, 0, 0);
             row.ResumeLayout(true);
@@ -179,13 +262,15 @@ namespace ServiceTool
             private readonly Control[] labels;
             private readonly Button[] buttons;
             private bool arranging;
+            private bool pendingLayout;
             private readonly bool rightAligned;
+            private readonly bool keepLastPair;
 
-            private float layoutScale = 1F;
             private readonly int firstExtra, logicalHeight;
-            internal FooterPanel(Control[] labels, Button[] buttons, bool rightAligned, int firstExtra, int height)
+            internal FooterPanel(Control[] labels, Button[] buttons, bool rightAligned, int firstExtra, int height, bool keepLastPair)
             {
                 this.rightAligned=rightAligned;
+                this.keepLastPair = keepLastPair;
                 this.firstExtra=firstExtra;
                 logicalHeight=height;
                 this.labels = labels;
@@ -201,10 +286,70 @@ namespace ServiceTool
                 }
             }
 
-            protected override void ScaleControl(SizeF factor,BoundsSpecified specified)
+            private float EffectiveScale
             {
-                layoutScale *= factor.Width;
-                base.ScaleControl(factor,specified);
+                get
+                {
+                    if (!IsHandleCreated) return 1F;
+                    using (var graphics = CreateGraphics()) return graphics.DpiX / 96F;
+                }
+            }
+
+            internal bool FitCaptions;
+            private int[] Rows(int width)
+            {
+                int exits = buttons.Reverse().TakeWhile(button =>
+                {
+                    var brand = button as BrandButton;
+                    return brand != null && brand.IsExitAction;
+                }).Count();
+                if (FitCaptions && buttons.Length > 0)
+                {
+                    int gap = ScaleGap(EffectiveScale);
+                    int widest = buttons.Max(b => TextRenderer.MeasureText(b.Text, b.Font, Size.Empty,
+                        TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width) + (int)Math.Ceiling(16 * EffectiveScale);
+                    int available = Math.Max(0, width - Padding.Horizontal);
+                    int capacity = Math.Max(1, (available + gap) / (Math.Max(widest, (int)Math.Round(FooterButtonWidth * EffectiveScale)) + gap));
+                    if (capacity < buttons.Length)
+                    {
+                        int rows = (buttons.Length + capacity - 1) / capacity;
+                        return Enumerable.Range(0, rows).Select(i => buttons.Length / rows + (i < buttons.Length % rows ? 1 : 0)).ToArray();
+                    }
+                }
+                return FooterRows(width - Padding.Horizontal, buttons.Length, keepLastPair ? Math.Max(2, exits) : exits, EffectiveScale);
+            }
+
+            internal int RequiredHeight(int width)
+            {
+                int count = Rows(width).Length;
+                return Padding.Vertical + count * (int)Math.Round(logicalHeight * EffectiveScale) +
+                    (count - 1) * ScaleGap(EffectiveScale);
+            }
+
+            private void ReserveHeight(int required)
+            {
+                var host = Parent as TableLayoutPanel;
+                if (host == null || FindForm() == null || !FindForm().Visible) return;
+                var parent = host.Parent as TableLayoutPanel;
+                if (parent != null && parent.GetRowSpan(host) == 1)
+                {
+                    var style = parent.RowStyles[parent.GetRow(host)];
+                    int height = required + host.Padding.Vertical + host.Margin.Vertical;
+                    if (style.SizeType == SizeType.Absolute && style.Height != height)
+                    {
+                        style.Height = height;
+                        if (!pendingLayout && IsHandleCreated)
+                        {
+                            pendingLayout = true;
+                            BeginInvoke((MethodInvoker)delegate {
+                                pendingLayout = false;
+                                if (IsDisposed || Parent == null) return;
+                                if (Parent.Parent != null) Parent.Parent.PerformLayout(Parent, "PreferredSize");
+                                Parent.PerformLayout(); PerformLayout();
+                            });
+                        }
+                    }
+                }
             }
             protected override void OnLayout(LayoutEventArgs e)
             {
@@ -212,33 +357,51 @@ namespace ServiceTool
                 arranging = true;
                 try
                 {
+                    // This panel is the only cell in its host. A nested layout
+                    // can resize that host during our own layout notification.
+                    if (Parent != null && Dock == DockStyle.Fill && Bounds != Parent.DisplayRectangle)
+                        Bounds = Parent.DisplayRectangle;
                     base.OnLayout(e);
                     if (buttons == null || buttons.Length == 0) return;
+                    float scale = EffectiveScale;
+                    ReserveHeight(RequiredHeight(Width));
+                    if (Parent != null && Dock == DockStyle.Fill && Bounds != Parent.DisplayRectangle)
+                        Bounds = Parent.DisplayRectangle;
                     var area = DisplayRectangle;
                     if (area.Width <= 0 || area.Height <= 0) return;
-                    float scale = 1F;
-                    if (IsHandleCreated) using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96F;
-                    int gap = ScaleGap(layoutScale);
+                    int gap = ScaleGap(scale);
                     bool fill = !rightAligned && labels.Length == 0;
-                    int available = Math.Max(0, area.Width - gap * (buttons.Length - 1));
-                    int extraFirst = Math.Min((int)Math.Round(firstExtra * scale), available / (buttons.Length + 1));
-                    int equalWidth = Math.Max(1, (available - extraFirst) / buttons.Length);
+                    var rows = Rows(Width);
+                    int columns = rows.Max();
+                    int available = Math.Max(0, area.Width - gap * (columns - 1));
+                    int extraFirst = Math.Min((int)Math.Round(firstExtra * scale),
+                        Math.Max(0, available - columns * (int)Math.Round(FooterButtonWidth * scale)));
+                    int equalWidth = Math.Max(1, (available - extraFirst) / columns);
                     int width = fill ? equalWidth : Math.Min((int)Math.Round(FooterButtonWidth * scale), equalWidth);
-                    int height = Math.Min(area.Height, (int)Math.Round(logicalHeight * scale));
-                    int x = fill ? area.Left : area.Right - width * buttons.Length - gap * (buttons.Length - 1) - extraFirst;
-                    int y = area.Top + (area.Height - height) / 2;
-                    var labelBounds = new Rectangle(area.Left, area.Top, Math.Max(0, x - area.Left - gap), area.Height);
+                    width = Math.Max((int)Math.Round(FooterButtonWidth * scale), width);
+                    int height = (int)Math.Round(logicalHeight * scale);
+                    int blockHeight = rows.Length * height + (rows.Length - 1) * gap;
+                    int y = area.Top + Math.Max(0, (area.Height - blockHeight) / 2);
+                    int x = fill ? area.Left : area.Right - width * rows[0] - gap * (rows[0] - 1) - extraFirst;
+                    // On a wrapped footer, buttons in lower rows can extend under the
+                    // space left beside the first row. Keep its status above those buttons.
+                    var labelBounds = new Rectangle(area.Left, rows.Length > 1 ? y : area.Top,
+                        Math.Max(0, x - area.Left - gap), rows.Length > 1 ? height : area.Height);
                     foreach (var label in labels)
                         if (label.Bounds != labelBounds) label.Bounds = labelBounds;
-                    int extra = fill ? area.Width - width * buttons.Length - gap * (buttons.Length - 1) : 0;
                     int buttonIndex = 0;
-                    foreach (var button in buttons)
+                    for (int row = 0; row < rows.Length; row++)
                     {
-                        int buttonWidth = width + (buttonIndex == 0 ? extraFirst : 0) + (buttonIndex < extra ? 1 : 0);
-                        var bounds = new Rectangle(x, y, buttonWidth, height);
-                        if (button.Bounds != bounds) button.Bounds = bounds;
-                        x += buttonWidth + gap;
-                        buttonIndex++;
+                        int extra = fill && rows[row] == columns ? area.Width - width * columns - gap * (columns - 1) : 0;
+                        x = fill && rows[row] == columns ? area.Left : area.Right - width * rows[row] - gap * (rows[row] - 1) - (row == 0 ? extraFirst : 0);
+                        for (int column = 0; column < rows[row]; column++)
+                        {
+                            var button = buttons[buttonIndex];
+                            int buttonWidth = width + (buttonIndex == 0 ? extraFirst : 0) + (column < extra ? 1 : 0);
+                            var bounds = new Rectangle(x, y + row * (height + gap), buttonWidth, height);
+                            if (button.Bounds != bounds) button.Bounds = bounds;
+                            x += buttonWidth + gap; buttonIndex++;
+                        }
                     }
                 }
                 finally { arranging = false; }

@@ -168,12 +168,14 @@ namespace ServiceTool
                 var names = await connect(Settings(false), true, token);
                 token.ThrowIfCancellationRequested();
                 database.Fill(names);
+                ApplicationJournal.Event(JournalUiEvents.Module(this), "sql.databases.complete", "Получен список баз SQL Server.", "count=" + names.Length);
                 SetStatus(names.Length == 0 ? "У этой учётной записи нет доступных баз." : "Выбери базу данных из списка.");
             }); };
             check.Click += async delegate { await Work("Проверяем подключение…", async token =>
             {
                 await connect(Settings(true), false, token);
                 token.ThrowIfCancellationRequested();
+                ApplicationJournal.Event(JournalUiEvents.Module(this), "sql.connection.confirmed", "Подключение к выбранной базе подтверждено.");
                 SetStatus("Подключение к выбранной базе подтверждено.", colors.Good);
             }); };
             save.Click += async delegate
@@ -181,6 +183,7 @@ namespace ServiceTool
                 await Work(pending.Count == total ? "Проверяем подключение перед сохранением…" : "Сохраняем оставшиеся файлы…", async token =>
                 {
                     if (pending.Count == 0) return;
+                    string journalModule = JournalUiEvents.Module(this);
                     var settings = Settings(true);
                     if (pending.Count == total) await connect(settings, false, token);
                     token.ThrowIfCancellationRequested();
@@ -199,6 +202,7 @@ namespace ServiceTool
                                 try { target.Save(settings); }
                                 catch (Exception error)
                                 {
+                                    ApplicationJournal.Failure(journalModule, "sql.config.save.failure", error);
                                     string message = SaveFailureMessage(error, target.Path);
                                     result.Add(new KeyValuePair<BarsSqlConfiguration.Target, string>(target, message));
                                 }
@@ -210,6 +214,8 @@ namespace ServiceTool
                     if (token.IsCancellationRequested || IsDisposed) return;
                     pending.Clear();
                     pending.AddRange(failures.Select(failure => failure.Key));
+                    ApplicationJournal.Event(journalModule, "sql.config.save.result",
+                        "Файлов конфигурации SQL сохранено: " + (total - pending.Count) + " из " + total + ".");
                     saveErrors.Clear();
                     foreach (var failure in failures) saveErrors.Add(failure.Key, failure.Value);
                     foreach (DataGridViewRow row in programs.Rows)
@@ -357,6 +363,8 @@ namespace ServiceTool
             var dialogToken = lifetime.Token;
             var searchLifetime = CancellationTokenSource.CreateLinkedTokenSource(dialogToken);
             searching = true;
+            string module = JournalUiEvents.Module(this);
+            ApplicationJournal.Event(module, "sql.discovery.start", "Начат поиск SQL Server в сети.");
             UpdateButtons();
             SetStatus(message);
             bool failed = false;
@@ -367,12 +375,13 @@ namespace ServiceTool
                     if (!dialogToken.IsCancellationRequested) AddServer(address);
                 }), searchLifetime.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) { ApplicationJournal.Event(module, "sql.discovery.cancel", "Поиск SQL Server отменён."); }
             catch (Exception error)
             {
                 if (!dialogToken.IsCancellationRequested)
                 {
                     failed = true;
+                    ApplicationJournal.Failure(module, "sql.discovery.failure", error);
                     System.Diagnostics.Trace.TraceWarning("Не удалось завершить поиск SQL Server: " + error.Message);
                 }
             }
@@ -382,6 +391,7 @@ namespace ServiceTool
                 if (dialogToken.IsCancellationRequested) return;
                 searching = false;
                 UpdateButtons();
+                if (!failed) ApplicationJournal.Event(module, "sql.discovery.complete", "Поиск SQL Server завершён. Найдено: " + serverOptions.Count + ".");
                 if (notice != message) return;
                 if (failed) SetStatus("Не удалось завершить поиск SQL Server. Введи адрес вручную.");
                 else SetStatus(serverOptions.Count == 0 ? "Серверы в сети не ответили. Введи адрес вручную."
@@ -400,24 +410,29 @@ namespace ServiceTool
         {
             if (busy || lifetime == null) return;
             busy = true; UpdateButtons(); SetStatus(message);
+            string module = JournalUiEvents.Module(this);
+            ApplicationJournal.Event(module, "sql.action.start", message);
             var source = lifetime;
             var token = source.Token;
             try { await action(token); }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) { ApplicationJournal.Event(module, "sql.action.cancel", "Операция SQL отменена."); }
             catch (SqlException ex)
             {
+                ApplicationJournal.Failure(module, "sql.action.failure", ex);
                 if (!token.IsCancellationRequested) SetStatus(ex.Number == 18456
                     ? "SQL Server отклонил вход. Проверь имя пользователя и пароль."
                     : ex.Number == 4060 ? "У этой учётной записи нет доступа к выбранной базе."
                     : "Подключение к SQL Server не удалось. Код " + ex.Number + ".", colors.Danger);
             }
-            catch (InvalidOperationException ex) { if (!token.IsCancellationRequested) SetStatus(ex.Message, colors.Danger); }
-            catch (ArgumentException)
+            catch (InvalidOperationException ex) { ApplicationJournal.Failure(module, "sql.action.failure", ex); if (!token.IsCancellationRequested) SetStatus(ex.Message, colors.Danger); }
+            catch (ArgumentException error)
             {
+                ApplicationJournal.Failure(module, "sql.action.invalid", error);
                 if (!token.IsCancellationRequested) SetStatus("Проверь введённые параметры SQL Server.", colors.Danger);
             }
             catch (Exception error)
             {
+                ApplicationJournal.Failure(module, "sql.action.failure", error);
                 if (!token.IsCancellationRequested) SetStatus("Не удалось выполнить запрос к SQL Server. Код 0x" + error.HResult.ToString("X8") + ".", colors.Danger);
             }
             finally
@@ -551,16 +566,10 @@ namespace ServiceTool
 
         internal void Fill(string[] values)
         {
-            choices.BeginUpdate();
-            try
-            {
-                choices.Items.Clear();
-                choices.Items.AddRange(choices.LiveManagedItems
-                    ? values.Where(value => !String.IsNullOrWhiteSpace(value)).Select(value => value.Trim())
-                        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
-                    : values);
-            }
-            finally { choices.EndUpdate(); }
+            choices.ReplaceChoices(choices.LiveManagedItems
+                ? values.Where(value => !String.IsNullOrWhiteSpace(value)).Select(value => value.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+                : values, choices.SelectedItem as string);
         }
 
         internal void Append(string value)

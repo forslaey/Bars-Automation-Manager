@@ -87,7 +87,16 @@ namespace ServiceTool
         }
         public static void VerifyStream(Stream input, LibraryPackage package, Func<bool> cancelled = null)
         {
-            string hash = LibraryCancellation.Hash(input, cancelled);
+            VerifyHash(LibraryCancellation.Hash(input, cancelled), package);
+        }
+
+        internal static void CopyVerified(Stream input, Stream stage, LibraryPackage package, Func<bool> cancelled = null)
+        {
+            VerifyHash(LibraryCancellation.CopyAndHash(input, stage, cancelled), package);
+        }
+
+        private static void VerifyHash(string hash, LibraryPackage package)
+        {
             if (!String.Equals(hash, package.Sha256, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Файл отличается от проверенного набора: " + package.RelativePath + ". Обнови каталог пакетов; изменённый файл не запускался.");
         }
@@ -120,13 +129,33 @@ namespace ServiceTool
             return "";
         }
         internal static RegistryView[] Views() { return Environment.Is64BitOperatingSystem ? new[] { RegistryView.Registry64, RegistryView.Registry32 } : new[] { RegistryView.Registry32 }; }
-        public static List<LibraryCheck> Scan(Action<int,int,string> progress=null)
+        public static List<LibraryCheck> Scan(Action<int, int, string> progress = null)
+        {
+            return CheckSelected(LibraryCatalog.All().ToArray(), null, progress);
+        }
+
+        internal static List<LibraryCheck> CheckSelected(IList<LibraryPackage> packages, Func<bool> cancelled,
+            Action<int, int, string> progress = null)
         {
             List<LibraryRegisteredProduct> inventory = null;
-            string inventoryError=null;
-            try { inventory = LibraryMaintenance.Inventory(); } catch(Exception ex) { inventoryError=ex.Message; }
-            var packages=LibraryCatalog.All().ToList();var result=new List<LibraryCheck>();foreach(var package in packages){result.Add(Check(package,inventory,inventoryError));if(progress!=null)progress(result.Count,packages.Count,package.Name);}return result;
+            string inventoryError = null;
+            LibraryCancellation.Check(cancelled);
+            if (packages.Count > 1)
+            {
+                try { inventory = LibraryMaintenance.Inventory(); }
+                catch (Exception error) { inventoryError = error.Message; }
+            }
+            var result = new List<LibraryCheck>(packages.Count);
+            foreach (var package in packages)
+            {
+                LibraryCancellation.Check(cancelled);
+                result.Add(Check(package, inventory, inventoryError));
+                if (progress != null) progress(result.Count, packages.Count, package.Name);
+            }
+            LibraryCancellation.Check(cancelled);
+            return result;
         }
+
         private static List<LibraryRegisteredProduct> InventoryOrThrow(List<LibraryRegisteredProduct> inventory,string error)
         {
             if(error!=null)throw new InvalidOperationException("Не удалось прочитать список установленных программ: "+error);
@@ -360,34 +389,54 @@ namespace ServiceTool
             var requested = selected.Where(p => p.Kind != LibraryKind.Composite).ToArray();
             var catalogue = LibraryCatalog.All();
             var items = new Dictionary<string, LibraryPackage>(StringComparer.OrdinalIgnoreCase);
-            if (requested.Any(p => !RequiredFirst(p)))
+            if (requested.Any(p => !IsRedistributable(p)))
             {
-                foreach (var prerequisite in new[] { LibraryKind.VcLegacy, LibraryKind.VcBundle, LibraryKind.Framework })
+                var kinds = requested.Any(p => !RequiredFirst(p))
+                    ? new[] { LibraryKind.VcLegacy, LibraryKind.VcBundle, LibraryKind.Framework }
+                    : new[] { LibraryKind.VcLegacy, LibraryKind.VcBundle };
+                foreach (var prerequisite in kinds)
                 {
                     var package = catalogue.FirstOrDefault(p => p.Kind == prerequisite && RequiredFirst(p));
                     if (package == null)
                         throw new InvalidOperationException(prerequisite == LibraryKind.Framework
                             ? "В каталоге нет обязательного .NET Framework 4.8.1 Developer Pack."
-                            : "В каталоге нет обязательного профиля Visual C++ 2005–2022 (" + (prerequisite == LibraryKind.VcLegacy ? "2005–2013" : "2015–2022") + ").");
+                            : "В каталоге нет обязательного профиля Visual C++ " + (prerequisite == LibraryKind.VcLegacy ? "2005–2013" : "2015 и новее") + ".");
                     items[package.Id] = package;
                 }
             }
             foreach (LibraryPackage item in requested)
             {
                 items[item.Id] = item;
-                IEnumerable<LibraryPackage> dependencies = catalogue.Where(p =>
-                    (item.Kind == LibraryKind.Msi && item.Name.Contains("Management Objects") && p.Kind == LibraryKind.Msi && p.Name.Contains("CLR") && p.Architecture == item.Architecture && Major(p.Version) == Major(item.Version)) ||
-                    (item.RuntimeFamily == "Microsoft.AspNetCore.App" && p.RuntimeFamily == "Microsoft.NETCore.App" && p.Version == item.Version && p.Architecture == item.Architecture));
-                foreach (LibraryPackage dependency in dependencies) items[dependency.Id] = dependency;
+                foreach (LibraryPackage dependency in catalogue.Where(p => IsDirectDependency(item, p)))
+                    items[dependency.Id] = dependency;
             }
             return items.Values.OrderBy(InstallPosition).ThenBy(p => p.Order)
                 .ThenBy(p => p.Id, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
+        private static bool IsRedistributable(LibraryPackage package)
+        {
+            return package.Kind == LibraryKind.VcLegacy || package.Kind == LibraryKind.VcBundle;
+        }
+
         internal static bool RequiredFirst(LibraryPackage package)
         {
-            return package.Kind == LibraryKind.VcLegacy || package.Kind == LibraryKind.VcBundle ||
-                package.Kind == LibraryKind.Framework && package.FrameworkVersion == "4.8.1";
+            return IsRedistributable(package) || package.Kind == LibraryKind.Framework && package.FrameworkVersion == "4.8.1";
+        }
+
+        private static bool IsDirectDependency(LibraryPackage package, LibraryPackage candidate)
+        {
+            if (candidate.Architecture != package.Architecture) return false;
+            return (package.Kind == LibraryKind.Msi && package.Name.Contains("Management Objects") &&
+                candidate.Kind == LibraryKind.Msi && candidate.Name.Contains("CLR") && Major(candidate.Version) == Major(package.Version)) ||
+                (package.RuntimeFamily == "Microsoft.AspNetCore.App" && candidate.RuntimeFamily == "Microsoft.NETCore.App" && candidate.Version == package.Version);
+        }
+
+        internal static LibraryPackage[] VerifyBefore(LibraryPackage step, IEnumerable<LibraryPackage> plan, bool foundationVerified)
+        {
+            return plan.Where(candidate => IsDirectDependency(step, candidate) ||
+                step.Kind == LibraryKind.Framework && IsRedistributable(candidate) ||
+                !RequiredFirst(step) && !foundationVerified && RequiredFirst(candidate)).ToArray();
         }
 
         internal static string QueueFailure(LibraryPackage package, LibraryOperation operation, LibraryInstallResult result, LibraryCheck observed)

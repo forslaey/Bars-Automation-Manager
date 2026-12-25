@@ -32,34 +32,81 @@ namespace ServiceTool
         [DllImport("fusion.dll")]
         private static extern int CreateAssemblyCache(out IAssemblyCache cache, int reserved);
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr LoadLibraryEx(string path, IntPtr reserved, int flags);
-        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Ansi)]
-        private static extern IntPtr GetProcAddress(IntPtr module, string name);
-        [DllImport("kernel32.dll")]
-        private static extern bool FreeLibrary(IntPtr module);
-
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int CreateLegacyCache(out IAssemblyCache cache, int reserved);
-
         internal static void VerifyPrerequisite(LibraryPackage package)
         {
             if (!IsArchive(package) || (package.Version != "8.2" && package.Version != "13.2.7")) return;
+            // Read-only preflight runs before elevation; the worker provisions missing NetFx3.
+            if (package.Version == "8.2" && !LegacyRuntimePresent()) return;
             string identity = "System.Windows.Interactivity, Version=4.0.5.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35";
             using (var cache = new AssemblyCache(ForVersion(package.Version), new[] { identity })) { }
+        }
+
+        private static bool LegacyRuntimePresent()
+        {
+            if (!File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                "Microsoft.NET", "Framework", "v2.0.50727", "mscorwks.dll"))) return false;
+            using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,
+                Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Registry32))
+            using (var setup = machine.OpenSubKey(@"SOFTWARE\Microsoft\NET Framework Setup\NDP\v3.5"))
+                return setup != null && Convert.ToString(setup.GetValue("Install")) == "1";
+        }
+
+        internal static void EnsureLegacyRuntime(Action<string> progress)
+        {
+            if (LegacyRuntimePresent()) return;
+            LibraryCancellation.Check();
+            progress("Включаем .NET Framework 3.5 для DevExpress 8.2. Перезагрузка не выполняется");
+            LibraryInstallResult result;
+            try
+            {
+                string source = LocalNet35Source();
+                if (source.Length != 0) progress("Используем локальный источник .NET Framework 3.5: " + source);
+                result = WindowsComponents.Run(WindowsComponents.EnableLocalScript(WindowsComponents.NetFx3, source), progress,
+                    workingMessage: "Windows устанавливает .NET Framework 3.5. Перезагрузка не выполняется…");
+            }
+            catch (Exception error)
+            {
+                if (error is OperationCanceledException) throw;
+                throw new IOException("Windows не смогла включить .NET Framework 3.5. Регистрация DevExpress 8.2 не изменялась. " +
+                    error.Message + " Скачивание отключено. Если файлы компонента удалены из Windows, выбери локальную папку sources\\sxs от этой версии Windows в разделе «Компоненты».", error);
+            }
+            if (!LibraryPlan.Success(result.ExitCode))
+                throw new IOException("Не удалось автоматически включить .NET Framework 3.5. DevExpress 8.2 не изменён. " +
+                    result.Message + " При недоступной загрузке Windows выбери sources\\sxs от этой версии Windows в разделе «Компоненты».");
+            if ((result.Message ?? "").Contains(WindowsComponents.RestartMarker))
+                throw new InvalidOperationException("Windows включила .NET Framework 3.5, но требует перезагрузку. Автоматическая перезагрузка не выполнялась; операция DevExpress 8.2 остановлена.");
+            if (!LegacyRuntimePresent()) throw new IOException("Windows не подтвердила доступность .NET Framework 3.5. Операция DevExpress 8.2 не выполнялась.");
+            LibraryCancellation.Check();
+            progress(".NET Framework 3.5 включён и проверен");
+        }
+
+        private static string LocalNet35Source()
+        {
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    if (drive.DriveType != DriveType.CDRom || !drive.IsReady) continue;
+                    string source = Path.Combine(drive.RootDirectory.FullName, "sources", "sxs");
+                    if (Directory.Exists(source) && Directory.GetFiles(source, "*netfx3*ondemand*.cab").Length != 0) return source;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return "";
         }
 
         private sealed class AssemblyCache : IDisposable
         {
             private readonly Profile profile;
-            private IntPtr module;
-            private IAssemblyCache modern, legacy;
+            private IAssemblyCache modern;
 
             internal AssemblyCache(Profile profile, IEnumerable<string> identities)
             {
                 this.profile = profile;
                 try
                 {
+                    if (profile.InventoryVersion == "13.2.7") { RunLegacy("/l BARS.Nonexistent.Prerequisite.Probe"); return; }
                     var scopes = identities.Select(id => UsesLegacyGac(profile, new AssemblyName(id))).Distinct().ToArray();
                     if (scopes.Contains(false)) Marshal.ThrowExceptionForHR(CreateAssemblyCache(out modern, 0));
                     if (scopes.Contains(true)) OpenLegacy();
@@ -69,30 +116,106 @@ namespace ServiceTool
 
             private void OpenLegacy()
             {
-                string folder = Environment.Is64BitProcess ? "Framework64" : "Framework";
-                string fusion = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-                    "Microsoft.NET", folder, "v2.0.50727", "fusion.dll");
-                module = LoadLibraryEx(fusion, IntPtr.Zero, 8); // LOAD_WITH_ALTERED_SEARCH_PATH
-                IntPtr entry = module == IntPtr.Zero ? IntPtr.Zero : GetProcAddress(module, "CreateAssemblyCache");
-                if (entry == IntPtr.Zero)
-                {
-                    int error = Marshal.GetLastWin32Error();
-                    throw new InvalidOperationException("Не удалось открыть интерфейс GAC .NET Framework 2.0 для " + profile.Display +
-                        ". Включи .NET Framework 3.5 в разделе «Компоненты». Для установки без сети выбери " +
-                        "sources\\sxs с установочного носителя этой версии Windows. Код Windows " + error + ".");
-                }
-                var create = (CreateLegacyCache)Marshal.GetDelegateForFunctionPointer(entry, typeof(CreateLegacyCache));
-                Marshal.ThrowExceptionForHR(create(out legacy, 0));
+                string runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    "Microsoft.NET", "Framework", "v2.0.50727", "mscorwks.dll");
+                if (!File.Exists(runtime)) throw new InvalidOperationException(
+                    "Для старых библиотек DevExpress требуется .NET Framework 3.5. Включи его в разделе «Компоненты Windows» и повтори установку.");
+                RunLegacy("/l BARS.Nonexistent.Prerequisite.Probe");
             }
 
-            internal IAssemblyCache For(string identity)
-            { return UsesLegacyGac(profile, new AssemblyName(identity)) ? legacy : modern; }
+            private void RunLegacy(string arguments)
+            {
+                string file = EmbeddedHelpers.PrepareLegacyGac(profile.InventoryVersion == "13.2.7");
+                using (var executable = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var config = File.Open(file + ".config", FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var resources = profile.InventoryVersion == "13.2.7" ?
+                    File.Open(Path.Combine(Path.GetDirectoryName(file), "gacutlrc.dll"), FileMode.Open, FileAccess.Read, FileShare.Read) : null)
+                {
+                    EmbeddedHelpers.VerifyGacResource(executable, profile.InventoryVersion == "13.2.7" ? "BARS.DevExpressModernGac" : "BARS.DevExpressLegacyGac");
+                    if (resources != null)
+                    {
+                        EmbeddedHelpers.VerifyGacResource(resources, "BARS.DevExpressGacResources");
+                        EmbeddedHelpers.VerifyGacResource(config, "BARS.DevExpressModernGacConfig");
+                    }
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    bool timedOut = false;
+                    int code;
+                    try { code = LibraryProcess.Run(new System.Diagnostics.ProcessStartInfo(file, arguments) {
+                        UseShellExecute = false, CreateNoWindow = true, WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
+                        WorkingDirectory = Path.GetDirectoryName(file)
+                    }, _ => { }, () => LibraryCancellation.Requested || (timedOut = clock.ElapsedMilliseconds > 45000)); }
+                    catch (OperationCanceledException error)
+                    {
+                        if (timedOut && !LibraryCancellation.Requested)
+                            throw new TimeoutException("Превышено время регистрации старой библиотеки DevExpress", error);
+                        throw;
+                    }
+                    if (timedOut) throw new TimeoutException("Превышено время регистрации старой библиотеки DevExpress");
+                    LibraryCancellation.Check();
+                    if (code != 0) throw new IOException("Модуль регистрации DevExpress завершился с кодом " + code +
+                        ". Проверь компоненты .NET и права администратора. Установка не подтверждена.");
+                }
+            }
 
+            internal void Install(string identity, string file)
+            {
+                if (profile.LegacyRuntime || profile.InventoryVersion == "13.2.7") RunLegacy("/i " + LibraryPlan.Quote(file));
+                else Marshal.ThrowExceptionForHR(modern.InstallAssembly(0, file, IntPtr.Zero));
+            }
+
+            internal void InstallMany(IEnumerable<KeyValuePair<string, string>> files)
+            {
+                var pending = files.ToArray();
+                if (pending.Length == 0) return;
+                if (!profile.LegacyRuntime && profile.InventoryVersion != "13.2.7")
+                { foreach (var file in pending) { LibraryCancellation.Check(); Install(file.Key, file.Value); } return; }
+                RunList("/il", pending.Select(file => file.Value));
+            }
+
+            internal void UninstallMany(IEnumerable<string> identities)
+            {
+                var pending = identities.ToArray();
+                if (pending.Length == 0) return;
+                if (!profile.LegacyRuntime && profile.InventoryVersion != "13.2.7")
+                { foreach (var id in pending) { LibraryCancellation.Check(); Uninstall(id); } return; }
+                RunList("/ul", pending.Select(id => id.Replace(", ", ",")));
+            }
+
+            private void RunList(string command, IEnumerable<string> values)
+            {
+                string helper = EmbeddedHelpers.PrepareLegacyGac(profile.InventoryVersion == "13.2.7");
+                string list = Path.Combine(Path.GetDirectoryName(helper), "gac-list-" + Guid.NewGuid().ToString("N") + ".txt");
+                try
+                {
+                    var entries = values.ToArray();
+                    var encoding = System.Text.Encoding.GetEncoding(0, System.Text.EncoderFallback.ExceptionFallback,
+                        System.Text.DecoderFallback.ExceptionFallback);
+                    try { foreach (string value in entries) encoding.GetBytes(value); }
+                    catch (System.Text.EncoderFallbackException)
+                    {
+                        foreach (string value in entries) { LibraryCancellation.Check(); RunLegacy((command == "/il" ? "/i " : "/u ") + LibraryPlan.Quote(value)); }
+                        return;
+                    }
+                    // Bound each registrar invocation; hundreds of cold GAC writes can exceed
+                    // the per-process deadline even though the registrar is making progress.
+                    for (int offset = 0; offset < entries.Length; offset += 32)
+                    {
+                        LibraryCancellation.Check();
+                        File.WriteAllLines(list, entries.Skip(offset).Take(32), encoding);
+                        RunLegacy(command + " " + LibraryPlan.Quote(list));
+                    }
+                }
+                finally { if (File.Exists(list)) File.Delete(list); }
+            }
+
+            internal void Uninstall(string identity)
+            {
+                if (profile.LegacyRuntime || profile.InventoryVersion == "13.2.7") RunLegacy("/u " + LibraryPlan.Quote(identity));
+                else { int disposition; Marshal.ThrowExceptionForHR(modern.UninstallAssembly(0, identity.Replace(", ", ","), IntPtr.Zero, out disposition)); }
+            }
             public void Dispose()
             {
                 if (modern != null) { Marshal.ReleaseComObject(modern); modern = null; }
-                if (legacy != null) { Marshal.ReleaseComObject(legacy); legacy = null; }
-                if (module != IntPtr.Zero) { FreeLibrary(module); module = IntPtr.Zero; }
             }
         }
 
@@ -325,6 +448,7 @@ namespace ServiceTool
             {
                 string folder = ArchiveFolder(profile, extracted, Combined(package.RelativePath));
                 var files = ArchiveAssemblies(profile, folder);
+                if (profile.LegacyRuntime) EnsureLegacyRuntime(progress);
                 using (var cache = new AssemblyCache(profile, files.Keys))
                 using (var machine = Machine())
                 using (var key = machine.CreateSubKey(RegistryPath))
@@ -348,11 +472,8 @@ namespace ServiceTool
                             receipt.Owned.Add(id);
                     Save(key, package.Version, receipt);
                     PublishFiles(profile, folder);
-                    foreach (var file in files)
-                    {
-                        LibraryCancellation.Check();
-                        if (!Registered(profile, file.Key)) Marshal.ThrowExceptionForHR(cache.For(file.Key).InstallAssembly(0, file.Value, IntPtr.Zero));
-                    }
+                    LibraryCancellation.Check();
+                    cache.InstallMany(files.Where(file => !Registered(profile, file.Key)));
                     if (!receipt.Required.All(id => Registered(profile, id))) throw new IOException("Часть сборок DevExpress не зарегистрировалась.");
                     receipt.Complete = true;
                     Save(key, package.Version, receipt);
@@ -539,14 +660,14 @@ namespace ServiceTool
                 }
                 progress(Removing);
                 string[] remove = receipt.Owned.Where(id => !keep.Contains(id) && Registered(profile, id)).ToArray();
+                if (remove.Length > 0 && profile.LegacyRuntime) EnsureLegacyRuntime(progress);
                 if (remove.Length > 0)
                 using (var cache = new AssemblyCache(profile, remove))
                 {
+                    cache.UninstallMany(remove);
                     foreach (string id in remove)
                     {
                         LibraryCancellation.Check();
-                        int disposition;
-                        Marshal.ThrowExceptionForHR(cache.For(id).UninstallAssembly(0, id.Replace(", ", ","), IntPtr.Zero, out disposition));
                         if (Registered(profile, id))
                             throw new IOException("Не удалось снять регистрацию сборки " + new AssemblyName(id).Name);
                     }

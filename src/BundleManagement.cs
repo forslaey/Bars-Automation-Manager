@@ -275,6 +275,126 @@ namespace ServiceTool
             }
         }
 
+        internal static bool CloudVersion(BundleRemoteFile file, out string key, out string version)
+        {
+            key=null; version=null;
+            var runtime=LibraryCatalog.RuntimeForBundle(file.Path);
+            if(runtime!=null) { key=runtime.Id;version=runtime.Version;return true; }
+            if(file.Path.StartsWith("/_libraries/",StringComparison.OrdinalIgnoreCase) && IsCatalogArchive(file.Path))
+            {
+                var identity=BundlePackageIdentity.Read(null,file.Path);
+                if(identity!=null) { key=identity.Key;version=identity.Version;return true; }
+            }
+            if(file.Group!="Программы") return false;
+            string name=Path.GetFileName(file.Path);
+            string id=SoftwareCatalog.PackageId(name);
+            string pattern = id=="notepad" ? @"^npp\.(\d+(?:\.\d+){1,3})\.Installer\.x64\.exe$" :
+                id=="rudesktop" ? @"^rudesktop-(\d+(?:\.\d+){1,3})-x64\.msi$" :
+                id=="7zip" ? @"^7z(\d{2})(\d{2})-x64\.exe$" : null;
+            if(pattern==null) return false;
+            var match=System.Text.RegularExpressions.Regex.Match(name,pattern,System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if(!match.Success) return false;
+            key="software|"+id+"|x64";version=match.Groups[1].Value+(id=="7zip"?"."+match.Groups[2].Value:"");
+            return true;
+        }
+
+        private static bool IsCatalogArchive(string path)
+        {
+            return path.LastIndexOf('/')=="/_libraries".Length && BundlePackageIdentity.IsDynamicLibraryArchive(path);
+        }
+
+        internal static bool HasVersionSibling(string root, BundleRemoteFile file, bool newer, CancellationToken token)
+        {
+            var runtime = LibraryCatalog.RuntimeForBundle(file.Path);
+            string key, version;
+            if ((runtime==null && file.Group!="Программы") || !CloudVersion(file,out key,out version)) return false;
+            string folder = Path.GetDirectoryName(BundleFolders.PackageDestination(root, file.Path));
+            if (!Directory.Exists(folder)) return false;
+            string prefix = file.Path.Substring(0, file.Path.LastIndexOf('/') + 1);
+            foreach (string candidate in Directory.EnumerateFiles(folder,"*"+Path.GetExtension(file.Path)))
+            {
+                token.ThrowIfCancellationRequested();
+                string candidateKey,candidateVersion;
+                var sibling = new BundleRemoteFile {Path=prefix+Path.GetFileName(candidate)};
+                if (!CloudVersion(sibling,out candidateKey,out candidateVersion) || candidateKey!=key) continue;
+                int comparison=LibraryVersions.Compare(candidateVersion,version);
+                if (newer ? comparison<=0 : comparison>=0) continue;
+                try
+                {
+                    ToolsDeployment.SafePath(candidate);
+                    if (runtime != null)
+                    {
+                        var actual=LibraryDiscovery.Describe(candidate,sibling.Path);
+                        if(actual!=null && actual.Id==runtime.Id && actual.Version==candidateVersion) return true;
+                    }
+                    else
+                    {
+                        var product=SoftwareCatalog.Describe(SoftwareCatalog.PackageId(candidate),candidate,"Комплект");
+                        if(product.Architecture=="x64" && SoftwareCatalog.Compare(product.Version,candidateVersion)==0) return true;
+                    }
+                }
+                catch(Exception error)
+                {
+                    if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException || error is System.ComponentModel.Win32Exception)) throw;
+                    ApplicationJournal.Event("Скачать комплект","bundle.sibling.inspect",null,Path.GetFileName(candidate)+" | "+error.GetType().Name);
+                }
+            }
+            return false;
+        }
+
+        internal static bool VerifiedSoftwareAt(string file, BundleRemoteFile remote)
+        {
+            if(remote.Group!="Программы" || String.IsNullOrEmpty(remote.Sha256)) return false;
+            string id=SoftwareCatalog.PackageId(remote.Path);
+            if(id==null) return false;
+            try
+            {
+                var old=SoftwareCatalog.Describe(id,file,"Комплект");
+                SoftwareTrust.Verify(old,false);
+                return true;
+            }
+            catch(Exception error)
+            {
+                if(!(error is InvalidDataException || error is IOException || error is UnauthorizedAccessException ||
+                    error is System.Security.Cryptography.CryptographicException || error is System.ComponentModel.Win32Exception)) throw;
+                return false;
+            }
+        }
+
+        internal static void RetirePrevious(BundleRemoteFile file, string destination, Action<string> log)
+        {
+            if (String.IsNullOrEmpty(file.Sha256)) return;
+            var runtime = LibraryCatalog.RuntimeForBundle(file.Path);
+            bool regular = file.Group == "Программы" && SoftwareCatalog.PackageId(file.Path) != null;
+            if (runtime == null && !regular) return;
+            try
+            {
+                ToolsDeployment.SafePath(destination);
+                using (var guard = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (!String.Equals(LibraryCancellation.Hash(guard,null), file.Sha256, StringComparison.OrdinalIgnoreCase)) return;
+                    if (runtime != null)
+                    {
+                        var package = LibraryDiscovery.Describe(destination, file.Path);
+                        if (package == null || package.Id != runtime.Id || package.Version != runtime.Version)
+                            throw new InvalidDataException("Содержимое установщика не соответствует имени.");
+                        if (!InstallerRetention.PublishDotNet(package, destination, false, log))
+                            log("Новый файл сохранён. Очистка прежнего установщика отложена.");
+                    }
+                    else
+                    {
+                        var product = SoftwareCatalog.Describe(SoftwareCatalog.PackageId(file.Path), destination, "Комплект");
+                        SoftwarePackageStorage.CleanupPrevious(product, Path.GetDirectoryName(destination), log);
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is UnauthorizedAccessException || error is InvalidDataException)) throw;
+                log("Новый файл сохранён. Очистка прежней версии: " + error.Message);
+            }
+        }
+
         internal static void ValidateAgainstLocal(string root,string staged,BundleRemoteFile file,CancellationToken token, IdentityCache identities=null)
         {
             if(file.Group=="Утилиты")return;

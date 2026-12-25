@@ -1,14 +1,16 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace ServiceTool
 {
     internal sealed class AboutDialog : BrandWindow
     {
+        internal const int TechnologyTopGap = 32;
         private readonly Font bodyFont = new Font("Segoe UI", 10F);
         private readonly Font titleFont = new Font("Segoe UI", 20F, FontStyle.Bold);
         private readonly Font greetingFont = new Font("Segoe UI Semibold", 11.5F);
@@ -19,7 +21,8 @@ namespace ServiceTool
         private readonly Icon ownedIcon;
         private readonly Bitmap portrait;
 
-        public AboutDialog(ThemePalette palette, Icon applicationIcon, string moduleName = null, string moduleDescription = null)
+        public AboutDialog(ThemePalette palette, Icon applicationIcon, string moduleName = null, string moduleDescription = null,
+            int? technologyTopGap = null)
         {
             SuspendLayout();
             ThemePalette colors = palette ?? ThemePalette.Create(true);
@@ -56,6 +59,8 @@ namespace ServiceTool
                 Margin = Padding.Empty
             };
             int textColumn = 0;
+            Label productTitle = null;
+            JustifiedText productGreeting = null;
             if (isProduct)
             {
                 content.RowStyles.Add(new RowStyle(SizeType.Absolute, 104F));
@@ -89,10 +94,10 @@ namespace ServiceTool
             }
             else
             {
-                var title = MakeLabel("МЕНЕДЖЕР АВТОМАТИЗАЦИИ БАРС", productTitleFont, colors.Text);
-                content.Controls.Add(title, textColumn, textRow);
+                productTitle = MakeLabel("МЕНЕДЖЕР АВТОМАТИЗАЦИИ БАРС", productTitleFont, colors.Text);
+                content.Controls.Add(productTitle, textColumn, textRow);
                 content.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
-                var technologies = CreateTechnologyRow(colors);
+                var technologies = CreateTechnologyRow(colors, technologyTopGap ?? TechnologyTopGap);
                 content.Controls.Add(technologies, 0, 0);
                 content.SetColumnSpan(technologies, content.ColumnCount);
             }
@@ -126,9 +131,9 @@ namespace ServiceTool
             const string greeting = "Привет, меня зовут Полина, я написала программу для всех коллег из компании ДатаКрат по Указу одного из ваших. Присылайте предложения для добавления новых функций и обязательно сообщайте об ошибках, сами знаете кому. Тогда программа будет полезной.";
             if (isProduct)
             {
-                var address = Prose(greeting, greetingFont, colors.Text);
-                address.Margin = new Padding(0, 12, 0, 0);
-                content.Controls.Add(address, textColumn, textRow + 2);
+                productGreeting = Prose(greeting, greetingFont, colors.Text);
+                productGreeting.Margin = new Padding(0, 12, 0, 0);
+                content.Controls.Add(productGreeting, textColumn, textRow + 2);
             }
             else content.Controls.Add(MakeLabel(moduleDescription ?? (moduleName == null ? greeting :
                 "Проверка и установка компонентов BARS"), bodyFont, colors.Text), 0, 3);
@@ -167,6 +172,8 @@ namespace ServiceTool
                 Margin = Padding.Empty, BackColor = colors.Canvas, LinkArea = new LinkArea(0, websiteLabel.Length) };
             website.LinkClicked += delegate { System.Diagnostics.Process.Start(BrandAssets.WebsiteStartInfo()); };
             actions.Controls.Add(website, 0, 0);
+            TableLayoutPanel productLinks = null;
+            BrandButton check = null;
             if (isProduct)
             {
                 var workstation = new LinkLabel { Text = "Настройки объекта", AccessibleName = "Настройки объекта",
@@ -175,7 +182,7 @@ namespace ServiceTool
                     BackColor = colors.Canvas, Margin = Padding.Empty };
                 workstation.LinkClicked += delegate
                 {
-                    using (var settings = new WorkstationPasswordDialog(colors)) settings.ShowDialog(this);
+                    using (var settings = new WorkstationPasswordDialog(colors)) ScopedDialogs.Show(this, settings);
                 };
                 var links = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1, Margin = Padding.Empty };
                 links.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
@@ -185,7 +192,7 @@ namespace ServiceTool
                 links.Controls.Add(website, 0, 0);
                 links.Controls.Add(workstation, 0, 1);
                 actions.Controls.Add(links, 0, 0);
-                var check = new BrandButton { Text = "Проверить обновления", AccessibleName = "Проверить обновления",
+                check = new BrandButton { Text = "Проверить обновления", AccessibleName = "Проверить обновления",
                     Palette = colors, Font = bodyFont, Anchor = AnchorStyles.Left | AnchorStyles.Right,
                     Height = ModuleNavigation.FooterButtonHeight, Margin = new Padding(0, 0, ModuleNavigation.ActionGap, 0) };
                 check.Click += delegate { ManagerUpdates.Check(this, true); };
@@ -194,6 +201,7 @@ namespace ServiceTool
                 actions.SetColumn(close, 2);
                 actions.Controls.Add(check, 1, 0);
                 close.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+                productLinks = links;
             }
             else ModuleNavigation.StandardFooter(actions, close);
             var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2,
@@ -204,14 +212,76 @@ namespace ServiceTool
             bottom.Controls.Add(actions, 0, 1);
             content.Controls.Add(bottom, 0, content.RowCount - 1);
             content.SetColumnSpan(bottom, content.ColumnCount);
-            Controls.Add(content);
+            if (isProduct)
+                AddProductLayout(content, bottom, actions, productLinks, check, close, productTitle, productGreeting, joke);
+            else Controls.Add(content);
             AcceptButton = close;
             CancelButton = close;
             if (isProduct) ActiveControl = close;
             ResumeLayout(true);
         }
 
-        private static Control CreateTechnologyRow(ThemePalette colors)
+        private void AddProductLayout(TableLayoutPanel content, TableLayoutPanel credits, TableLayoutPanel actions,
+            TableLayoutPanel links, BrandButton check, BrandButton close, Label title, JustifiedText greeting, Label legal)
+        {
+            credits.Controls.Remove(actions);
+            actions.Controls.Remove(links);
+            credits.Controls.Add(links, 0, 1);
+            content.Padding = new Padding(28, 0, 28, 0);
+            actions.Padding = new Padding(28, ModuleNavigation.ActionGap, 28, 17);
+            ModuleNavigation.RightAlignedFooterWithWideFirst(actions, 56, check, close);
+            var scroll = new FillContentPanel(content) { BackColor = BackColor };
+            Controls.Add(TableWorkspace.PinActions(scroll, actions, 67));
+            content.RowStyles[4].SizeType = SizeType.Absolute;
+            bool fitPending = false;
+            Action fit = delegate
+            {
+                if (fitPending || !IsHandleCreated || IsDisposed) return;
+                fitPending = true;
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    fitPending = false;
+                    if (IsDisposed || scroll.ClientSize.Width <= content.Padding.Horizontal) return;
+                    using (var graphics = CreateGraphics())
+                    {
+                        float scale = graphics.DpiX / 96f;
+                        int fullWidth = scroll.ClientSize.Width - content.Padding.Horizontal;
+                        int photoWidth = portrait == null ? 0 : Math.Min((int)Math.Round(240 * scale), fullWidth / 3);
+                        if (portrait != null && content.ColumnStyles[0].Width != photoWidth)
+                            content.ColumnStyles[0].Width = photoWidth;
+                        int textWidth = Math.Max(1, fullWidth - photoWidth);
+                        int titleHeight = Math.Max((int)Math.Round(44 * scale), WrappedHeight(graphics, title, textWidth));
+                        int legalHeight = WrappedHeight(graphics, legal, fullWidth);
+                        int lastHeight = Math.Max((int)Math.Round(104 * scale), legalHeight + (int)Math.Round(44 * scale));
+                        if (content.RowStyles[2].Height != titleHeight) content.RowStyles[2].Height = titleHeight;
+                        if (content.RowStyles[5].Height != lastHeight) content.RowStyles[5].Height = lastHeight;
+                        int greetingHeight = greeting.LayoutText(graphics, textWidth, false) + greeting.Margin.Vertical;
+                        if (portrait != null)
+                        {
+                            int pictureWidth = Math.Max(0, photoWidth - (int)Math.Round(20 * scale));
+                            int pictureHeight = Math.Min((int)Math.Round(290 * scale),
+                                (int)Math.Ceiling(pictureWidth * (double)portrait.Height / portrait.Width));
+                            int photoRows = (int)Math.Ceiling(content.RowStyles[1].Height + titleHeight + content.RowStyles[3].Height);
+                            greetingHeight = Math.Max(greetingHeight, pictureHeight - photoRows);
+                        }
+                        if (content.RowStyles[4].Height != greetingHeight) content.RowStyles[4].Height = greetingHeight;
+                        int minimum = (int)Math.Ceiling(content.RowStyles.Cast<RowStyle>()
+                            .Sum(row => row.Height));
+                        if (content.MinimumSize.Height != minimum) content.MinimumSize = new Size(0, minimum);
+                    }
+                });
+            };
+            scroll.ClientSizeChanged += delegate { fit(); };
+            Shown += delegate { fit(); };
+        }
+
+        private static int WrappedHeight(Graphics graphics, Label label, int width)
+        {
+            return TextRenderer.MeasureText(graphics, label.Text, label.Font, new Size(width, Int32.MaxValue),
+                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height + label.Margin.Vertical;
+        }
+
+        private static Control CreateTechnologyRow(ThemePalette colors, int topGap)
         {
             string theme = colors.Dark ? "dark" : "light";
             string[] assets = { "rust-" + theme, "CSharp-Microsoft", "powershell", "bat", "openai-" + theme };
@@ -219,10 +289,10 @@ namespace ServiceTool
             int[] heights = { 51, 47, 52, 36, 49 };
             var row = new Panel
             {
-                Name = "AboutTechnologies", Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 22),
+                Name = "AboutTechnologies", Dock = DockStyle.Fill, Margin = Padding.Empty,
                 BackColor = colors.Canvas
             };
-            var credits = new ToolTip();
+            var credits = new DisabledHoverToolTip();
             row.Disposed += delegate { credits.Dispose(); };
             for (int i = 0; i < assets.Length; i++)
             {
@@ -245,11 +315,13 @@ namespace ServiceTool
                 int available = row.ClientSize.Width - totalWidth;
                 if (available < 0) return;
                 int consumed = 0;
+                int largestHeight = 0;
+                foreach (Control logo in logos) largestHeight = Math.Max(largestHeight, logo.Height);
                 for (int i = 0; i < logos.Count; i++)
                 {
                     var logo = logos[i];
                     logo.Location = new Point(i == 1 ? logo.Left : consumed + (int)Math.Round(i * available / 4.0),
-                        Math.Max(0, (row.ClientSize.Height - logo.Height) / 2));
+                        (int)Math.Round(topGap * largestHeight / 52.0 + (largestHeight - logo.Height) / 2.0));
                     consumed += logo.Width;
                 }
                 var rust = logos[0];
@@ -262,7 +334,7 @@ namespace ServiceTool
 
         private static Bitmap LoadPortrait()
         {
-            using (var stream = typeof(AboutDialog).Assembly.GetManifestResourceStream("BARS.PolinaPortrait.png"))
+            using (var stream = typeof(AboutDialog).Assembly.GetManifestResourceStream("BARS.PolinaPortrait.jpg"))
             {
                 if (stream == null) return null;
                 using (var image = Image.FromStream(stream))
@@ -313,7 +385,7 @@ namespace ServiceTool
             return amount * amount * (3 - 2 * amount);
         }
 
-        private static Label Prose(string text, Font font, Color ink)
+        private static JustifiedText Prose(string text, Font font, Color ink)
         {
             return new JustifiedText { Text = text, Font = font, ForeColor = ink, AccessibleName = text,
                 Dock = DockStyle.Fill, Margin = Padding.Empty };
@@ -321,7 +393,7 @@ namespace ServiceTool
 
         private static Label MakeLabel(string text, Font font, Color color)
         {
-            return new Label
+            return new HoverFreeLabel
             {
                 Text = text,
                 Font = font,

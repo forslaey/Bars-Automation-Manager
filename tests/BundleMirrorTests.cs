@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Linq;
 using System.Windows.Forms;
 namespace ServiceTool
@@ -95,6 +95,9 @@ namespace ServiceTool
    var first = new object[16]; first[0]="first"; first[2]="01.png"; first[13]=7L;
    string embedded = @"<div class=""flip-entry"" id=""entry-first""><div class=""flip-entry-title"">01.png</div>"
        + @"<div class=""flip-entry"" id=""entry-extra""><div class=""flip-entry-title"">51.png</div>";
+   Check(baseline.Count(file=>DualConnector.Supported(file.Path))==4,"Bank files in embedded fallback");
+   var scoped=GoogleBundleSource.CompletePublicPage(new object[]{first},embedded,"/_wallpers/КСО",new System.Collections.Generic.Dictionary<string,BundleRemoteFile>(),true);
+   Check(scoped.Length==1,"Unselected entry outside the first page must not block a partial transfer");
    var recovered = GoogleBundleSource.CompletePublicPage(new object[]{first}, embedded, "/_wallpers/КСО", confirmedWallpaper);
    Check(recovered.Length==2 && (string)((object[])recovered[1])[0]=="extra" && (long)((object[])recovered[1])[13]==8L,
        "Google supplemental entries preserve checked length and avoid duplicates");

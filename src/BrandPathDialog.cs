@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Collections.Generic;
 using System.IO;
@@ -19,6 +19,51 @@ namespace ServiceTool
         private readonly string extension;
         private string directory;
         private readonly string suggestedFolder;
+        private readonly string historyFile;
+        private int addressRevision, readingRevision;
+
+        internal static string HistoryFile(string title, bool folders, bool save)
+        {
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+            {
+                string key = (folders ? "folder:" : save ? "save:" : "open:") + title;
+                string id = BitConverter.ToString(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(key))).Replace("-", "");
+                return Path.Combine(ApplicationStorage.DirectoryPath, "picker-history", id + ".txt");
+            }
+        }
+
+        internal static string RememberedDirectory(string history)
+        {
+            try
+            {
+                if (!File.Exists(history)) return null;
+                string saved = File.ReadAllText(history);
+                if (Path.IsPathRooted(saved) && Directory.Exists(WindowsFilePath.ForIo(saved))) return saved;
+            }
+            catch (Exception e)
+            {
+                if (!(e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
+                      e is NotSupportedException || e is System.Security.SecurityException)) throw;
+            }
+            return null;
+        }
+
+        internal static void RememberDirectory(string history, string folder)
+        {
+            if (String.IsNullOrEmpty(folder)) return;
+            try
+            {
+                if (!Directory.Exists(WindowsFilePath.ForIo(folder))) return;
+                Directory.CreateDirectory(Path.GetDirectoryName(history));
+                File.WriteAllText(history, folder);
+            }
+            catch (Exception e)
+            {
+                if (!(e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
+                      e is NotSupportedException || e is System.Security.SecurityException)) throw;
+                ApplicationJournal.Event("Выбор папки", "picker.history.error", "Не удалось запомнить папку.", e.GetType().Name);
+            }
+        }
         private bool folderSelectionExplicit;
         private readonly List<string> history=new List<string>();
         private int historyIndex=-1;
@@ -30,6 +75,7 @@ namespace ServiceTool
 
         private void SetReading(bool reading)
         {
+            if (reading) readingRevision = addressRevision;
             readingFolder = reading;
             UpdateAcceptButton();
             if (!makeFolder.IsDisposed) makeFolder.Enabled = !reading;
@@ -46,20 +92,28 @@ namespace ServiceTool
             string address = path.Text.Trim();
             bool absolute = address.StartsWith(@"\\", StringComparison.Ordinal) ||
                 (address.Length >= 3 && address[1] == ':' && (address[2] == '\\' || address[2] == '/'));
-            return absolute && !String.Equals(address, directory, StringComparison.OrdinalIgnoreCase) &&
-                !String.Equals(address, addressBeingReplaced, StringComparison.OrdinalIgnoreCase);
+            return absolute && (addressRevision != readingRevision || !String.Equals(address, directory, StringComparison.OrdinalIgnoreCase) &&
+                !String.Equals(address, addressBeingReplaced, StringComparison.OrdinalIgnoreCase));
         }
         private string lastTapPath;
         private long lastTapTime;
         internal string SelectedPath {get;private set;}
-        internal BrandPathDialog(string title,string start,string file,string filter,string defaultExtension,bool folders,bool save,bool create,bool suggestNewFolder=false)
+        internal BrandPathDialog(string title,string start,string file,string filter,string defaultExtension,bool folders,bool save,bool create,bool suggestNewFolder=false,string historyScope=null)
             :base(title,new Size(670,500))
         {
             this.folders=folders;this.save=save;this.create=create;
             extension=defaultExtension;
             string[] filters=(filter??"").Split('|');
             patterns=filters.Length>1?filters.Where((value,index)=>index%2==1).SelectMany(value=>value.Split(';')).ToArray():new[]{"*"};
-            directory=BundleFolders.PickerStart(start);
+            historyFile = HistoryFile((historyScope ?? "direct") + "|" + title, folders, save);
+            directory = suggestNewFolder ? BundleFolders.PickerStart(start) : BundleFolders.ExecutableDirectory;
+            string previousHistory = HistoryFile(title, folders, save);
+            FormClosed += delegate
+            {
+                if (DialogResult == DialogResult.OK && !String.IsNullOrEmpty(SelectedPath))
+                    RememberDirectory(historyFile, folders ? SelectedPath : Path.GetDirectoryName(SelectedPath));
+
+            };
             if (folders && suggestNewFolder && !String.IsNullOrWhiteSpace(start))
             {
                 string proposed = Path.GetFullPath(start);
@@ -132,10 +186,20 @@ namespace ServiceTool
             if(!create)make.Dispose();
             body.Controls.Add(footer,0,4);Root.Controls.Add(body,0,1);
             path.Text = suggestedFolder ?? directory;
-            path.TextChanged += delegate { UpdateAcceptButton(); };
-            Shown+=delegate
+            path.TextChanged += delegate { addressRevision++; UpdateAcceptButton(); };
+            Shown+=async delegate
             {
                 Application.AddMessageFilter(this);
+                if (!suggestNewFolder)
+                {
+                    int request = navigationRequest, edit = addressRevision;
+                    SetReading(true);
+                    string remembered = await System.Threading.Tasks.Task.Run(() =>
+                        RememberedDirectory(File.Exists(historyFile) ? historyFile : previousHistory) ?? BundleFolders.PickerStart(start));
+                    if (IsDisposed || !Visible || navigationRequest != request) return;
+                    if (edit == addressRevision && remembered != null) path.Text = directory = remembered;
+                    else if (edit != addressRevision) { SetReading(false); return; }
+                }
                 Navigate(directory, initialFile: file, shownPath: suggestedFolder);
             };
             SetTheme(Colors.Dark,false);
@@ -208,11 +272,14 @@ namespace ServiceTool
         {
             navigationRequest++;
             SetReading(false);
-            grid.Rows.Clear();
-            foreach(string root in Directory.GetLogicalDrives())grid.Rows[grid.Rows.Add(root)].Tag=root;
-            grid.ClearSelection();
-            folderPaths.Clear();
-            directory=null;path.Clear();lastTapPath=null;
+            using (grid.BatchUpdate())
+            {
+                grid.Rows.Clear();
+                foreach(string root in Directory.GetLogicalDrives())grid.Rows[grid.Rows.Add(root)].Tag=root;
+                grid.ClearSelection();
+                folderPaths.Clear();
+                directory=null;path.Clear();lastTapPath=null;
+            }
             if(remember)Remember(null);
             status.Text="Выбери диск.";
         }
@@ -225,6 +292,7 @@ namespace ServiceTool
                 status.Text = "Укажи полный путь к папке.";
                 return;
             }
+            int revision = addressRevision;
             string addressBeforeRead = path.Text;
             string nameBeforeRead = name.Text;
             string currentAddress = addressBeforeRead.Trim();
@@ -256,7 +324,7 @@ namespace ServiceTool
                             SetReading(false);
                             return;
                         }
-                        bool addressUnchanged = path.Text == addressBeforeRead;
+                        bool addressUnchanged = addressRevision == revision && path.Text == addressBeforeRead;
                         directory = next;
                         if (addressUnchanged) path.Text = shownPath ?? next;
                         if (historyTarget >= 0) historyIndex = historyTarget;
@@ -265,13 +333,16 @@ namespace ServiceTool
                         var rows = new List<DataGridViewRow>(dirs.Length + files.Length);
                         foreach (string item in dirs) rows.Add(PathRow(item, true));
                         foreach (string item in files) rows.Add(PathRow(item, false));
-                        grid.Rows.Clear();
-                        if (rows.Count > 0) grid.Rows.AddRange(rows.ToArray());
-                        grid.ClearSelection();
-                        folderSelectionExplicit = false;
-                        if (!folders && name.Text == nameBeforeRead && (!save || initialFile != null))
-                            name.Text = initialFile ?? "";
-                        lastTapPath = null;
+                        using (grid.BatchUpdate())
+                        {
+                            grid.Rows.Clear();
+                            if (rows.Count > 0) grid.Rows.AddRange(rows.ToArray());
+                            grid.ClearSelection();
+                            folderSelectionExplicit = false;
+                            if (!folders && name.Text == nameBeforeRead && (!save || initialFile != null))
+                                name.Text = initialFile ?? "";
+                            lastTapPath = null;
+                        }
                         if (status.Text == ReadingFolderStatus)
                             status.Text = shownPath != null && addressUnchanged ? "Папка будет создана при установке." : "";
                         SetReading(false);
@@ -430,7 +501,7 @@ namespace ServiceTool
             layout.Controls.Add(new PathFieldFrame(name), 0, 1);
             layout.Controls.Add(status, 0, 2);
             status.AccessibleDescription = status.Text;
-            var destinationTip = new ToolTip { ShowAlways = true };
+            var destinationTip = new DisabledHoverToolTip { ShowAlways = true };
             destinationTip.SetToolTip(status, status.Text);
             Disposed += delegate { destinationTip.Dispose(); };
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };

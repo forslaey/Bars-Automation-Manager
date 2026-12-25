@@ -22,7 +22,7 @@ namespace ServiceTool
 
     // Keep the native edit control for its reliable selection and copy behavior.
     // Only its scrolling chrome is replaced; scrolling never changes selection.
-    internal sealed class JournalTextBox : TextBox, IScrollBarViewport
+    internal sealed class JournalTextBox : ThemeTextBox, IScrollBarViewport
     {
         private const int EM_GETRECT = 0x00B2;
         private const int EM_GETLINECOUNT = 0x00BA;
@@ -33,7 +33,8 @@ namespace ServiceTool
         private int wheelRemainder;
         private double touchPixels;
         private readonly TouchScrollSupport touchScroll;
-        private bool notifying;
+        private bool notifying, tailPending;
+        internal bool FollowUpdates { get; set; }
         private int observedFirst = -1, observedVisible = -1, observedTotal = -1;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -181,10 +182,33 @@ namespace ServiceTool
             base.OnMouseWheel(e);
         }
 
-        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); NotifyViewportChanged(true); }
+        private void QueueTail()
+        {
+            if (!FollowUpdates || tailPending || !IsHandleCreated || IsDisposed || Disposing) return;
+            tailPending = true;
+            BeginInvoke((MethodInvoker)delegate
+            {
+                tailPending = false;
+                if (IsDisposed || Disposing || !IsHandleCreated) return;
+                int start = SelectionStart, length = SelectionLength;
+                Select(TextLength, 0);
+                ScrollToCaret();
+                Select(start, length);
+                NotifyViewportChanged(false);
+                Invalidate();
+            });
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            NotifyViewportChanged(true);
+            QueueTail();
+        }
         protected override void OnResize(EventArgs e) { base.OnResize(e); NotifyViewportChanged(true); }
         protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); NotifyViewportChanged(true); }
-        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); NotifyViewportChanged(true); }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); NotifyViewportChanged(true); QueueTail(); }
+        protected override void OnHandleDestroyed(EventArgs e) { tailPending = false; base.OnHandleDestroyed(e); }
 
         protected override void WndProc(ref Message message)
         {

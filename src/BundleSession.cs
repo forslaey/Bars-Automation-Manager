@@ -110,17 +110,32 @@ namespace ServiceTool
                 Directory.Delete(folder, true);
             }
         }
-        internal static void Log(string root,string text)
+        internal static HashSet<string> SelectedSoftwareFamilies(IEnumerable<string> saved)
         {
-            lock(gate)
+            var families = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string item in saved)
             {
-                try{string path=Path.Combine(StateFolder(root),"transfer.log");Directory.CreateDirectory(Path.GetDirectoryName(path));
-                    // Bound diagnostics; do not include temporary download URLs.
-                    if(File.Exists(path)&&new FileInfo(path).Length>2*1024*1024){string previous=Path.Combine(StateFolder(root),"transfer.previous.log");if(File.Exists(previous))File.Delete(previous);File.Move(path,previous);}
-                    File.AppendAllText(path,DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")+" "+text.Replace("\r"," ").Replace("\n"," ")+Environment.NewLine);
-                }catch(IOException){}catch(UnauthorizedAccessException){}
+                int end = item.LastIndexOf('|');
+                if (end < 1) continue;
+                var file = new BundleRemoteFile { Path = item.Substring(0, end) };
+                string family, version;
+                if (file.Group == "Программы" && BundleMaintenance.CloudVersion(file, out family, out version))
+                    families.Add(family);
             }
+            return families;
         }
+
+        internal static bool RestoreSelection(BundleRemoteFile file, bool selectedByScan, bool missing,
+            HashSet<string> saved, HashSet<string> softwareFamilies)
+        {
+            if (saved.Contains(file.Path + "|" + file.Sha256) || (missing && file.Group == "SQL")) return true;
+            if (!selectedByScan) return false;
+            if (LibraryCatalog.RuntimeForBundle(file.Path) != null) return true;
+            string family, version;
+            return file.Group == "Программы" && BundleMaintenance.CloudVersion(file, out family, out version)
+                && softwareFamilies.Contains(family);
+        }
+
         internal static void Save(string root,IEnumerable<BundleRemoteFile> files)
         {
             string path=PathIn(root,"queue.xml");Directory.CreateDirectory(Path.GetDirectoryName(path));string temp=PathIn(root,"queue-"+Guid.NewGuid().ToString("N")+".tmp");

@@ -21,7 +21,7 @@ namespace ServiceTool
             if (Uri.TryCreate(address, UriKind.Absolute, out uri) && uri.Scheme == "tcp")
                 return CheckTcp(uri, token, timeout);
             if (uri == null || (uri.Scheme != "http" && uri.Scheme != "https") ||
-                !uri.IsLoopback || !String.IsNullOrEmpty(uri.UserInfo))
+                !LocalServiceAddress.IsLocal(uri))
                 throw new ArgumentException("Укажи локальный адрес HTTP/HTTPS без имени пользователя и пароля.");
 
             var request = (HttpWebRequest)WebRequest.Create(uri);
@@ -79,7 +79,7 @@ namespace ServiceTool
 
         internal static ServiceProbeResult CheckTcp(Uri uri, CancellationToken token, int timeout)
         {
-            if (!uri.IsLoopback || !String.IsNullOrEmpty(uri.UserInfo) || uri.Port < 1 ||
+            if (!LocalServiceAddress.IsLocal(uri) || uri.Port < 1 ||
                 uri.AbsolutePath != "/" || !String.IsNullOrEmpty(uri.Query) || !String.IsNullOrEmpty(uri.Fragment))
                 throw new ArgumentException("TCP-проверка допускает только локальный адрес и порт.");
             using (var client = new TcpClient(uri.HostNameType == UriHostNameType.IPv6 ?
@@ -89,7 +89,7 @@ namespace ServiceTool
                 token.ThrowIfCancellationRequested();
                 try
                 {
-                    var task = client.ConnectAsync(uri.Host, uri.Port);
+                    var task = client.ConnectAsync(uri.DnsSafeHost, uri.Port);
                     while (!task.IsCompleted)
                     {
                         token.ThrowIfCancellationRequested();
@@ -116,8 +116,9 @@ namespace ServiceTool
         {
             string message;
             if (code >= 200 && code < 300) message = "API отвечает. Исправность оборудования и операций этим ответом не подтверждена.";
-            else if (code == 401 || code == 403) message = "API отвечает, но для проверки требуется доступ.";
-            else if (code == 404) message = "Сервер отвечает, но диагностический адрес не найден.";
+            else if (code == 401) message = "Служба отвечает. Для проверки требуется вход (HTTP 401).";
+            else if (code == 403) message = "Служба отвечает. Доступ к проверке запрещён (HTTP 403).";
+            else if (code == 404) message = "Сервер отвечает. Диагностический адрес не найден (HTTP 404).";
             else if (code == 405) message = "HTTP 405. Служба ответила, метод GET для этого адреса не разрешён.";
             else if (code >= 300 && code < 400) message = "Сервер перенаправляет запрос. Уточни диагностический адрес.";
             else message = "Сервер отвечает с ошибкой HTTP " + code + ". Проверь собственный журнал службы.";

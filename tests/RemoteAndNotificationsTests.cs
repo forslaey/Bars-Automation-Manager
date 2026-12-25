@@ -19,6 +19,11 @@ namespace ServiceTool
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 CheckReset(root);
+                var publisher = SoftwareCatalog.Find("anydesk").Publisher;
+                Check(SoftwareTrust.MatchesPublisher("philandro Software GmbH", publisher, true), "Legacy client allowed as upgrade target");
+                Check(!SoftwareTrust.MatchesPublisher("philandro Software GmbH", publisher, false), "New installer still requires current signer");
+                Check(!SoftwareTrust.MatchesPublisher("Other Software GmbH", publisher, true), "Unknown publishers rejected");
+                Check(SoftwareTrust.MatchesPublisher(publisher, publisher, true), "Current signer allowed as upgrade target");
                 CheckControls();
                 CheckSoundResources();
                 CheckTweaker(root, args.FirstOrDefault());
@@ -66,7 +71,8 @@ namespace ServiceTool
             {
                 var reset = FindControl(anyDesk);
                 Check(reset != null && reset.Enabled && reset.DialogResult == DialogResult.Retry, "Separate reset action independent of input");
-                Check(FindControl(installer) == null && FindControl(ruDesktop) == null, "Reset only appears in AnyDesk configuration");
+                Check(FindControl(installer) != null && !FindControl(installer).Enabled && FindControl(ruDesktop) == null,
+                    "Reset remains visible but disabled without installed AnyDesk and is absent for RuDesktop");
                 Check(AnyDeskProfileReset.Warning.Contains("ID клиента AnyDesk изменится") &&
                     AnyDeskProfileReset.Warning.Contains("сеанс прервётся"), "Confirmation mentions ID and session");
             }
@@ -154,3 +160,4 @@ namespace ServiceTool
         }
     }
 }
+

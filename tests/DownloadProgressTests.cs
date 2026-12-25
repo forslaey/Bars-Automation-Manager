@@ -317,7 +317,11 @@ namespace ServiceTool
                 float dpi = graphics.DpiX / 96F;
                 int line = Math.Max(view.Font.Height, (int)Math.Round(18 * dpi));
                 int gap = (int)Math.Round(10 * dpi);
-                return line + gap + (int)Math.Round(22 * dpi) + (view.InlineDetails ? 0 : gap + 2 * line);
+                var progress = view.Snapshot;
+                bool hasDetails = progress.Total > 0 || progress.Bytes > 0 ||
+                    !string.IsNullOrEmpty(progress.File) || !string.IsNullOrEmpty(progress.WorkText);
+                bool reserveDetails = !view.InlineDetails && (!view.CompactEmptyDetails || hasDetails);
+                return line + gap + (int)Math.Round(22 * dpi) + (reserveDetails ? gap + 2 * line : 0);
             }
         }
 

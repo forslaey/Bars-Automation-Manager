@@ -44,6 +44,71 @@ struct Component<'a> {
     files: Vec<&'a RawValue>,
 }
 
+// Preserve the original JSON tokens for validation by ScanPages, including explicit nulls.
+#[derive(Serialize, Deserialize)]
+struct BundlePage<'a> {
+    #[serde(borrow)]
+    _embedded: Listing<'a>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Listing<'a> {
+    #[serde(borrow)]
+    total: &'a RawValue,
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    offset: Option<&'a RawValue>,
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    limit: Option<&'a RawValue>,
+    #[serde(borrow)]
+    items: Vec<ListedFile<'a>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ListedFile<'a> {
+    #[serde(borrow)]
+    path: &'a RawValue,
+    #[serde(borrow)]
+    r#type: &'a RawValue,
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    size: Option<&'a RawValue>,
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    sha256: Option<&'a RawValue>,
+}
+
+fn project_page(data: &[u8], target: &mut [u8]) -> Option<i32> {
+    let page: BundlePage<'_> = serde_json::from_slice(data).ok()?;
+    if page._embedded.items.len() > 100 { return None; }
+    let mut writer = Cursor::new(target);
+    serde_json::to_writer(&mut writer, &page).ok()?;
+    Some(writer.position() as i32)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bars_bundle_page(
+    bytes: *const u8, length: u32, output: *mut u8, capacity: u32,
+) -> i32 {
+    if bytes.is_null() || output.is_null() || length > 32 * 1024 * 1024 { return -1; }
+    project_page(slice::from_raw_parts(bytes, length as usize),
+                 slice::from_raw_parts_mut(output, capacity as usize)).unwrap_or(-1)
+}
+
+#[test]
+fn listing_keeps_pagination_and_exact_sizes() {
+    let mut out = [0; 512];
+    let input = br#"{"_embedded":{"total":2,"offset":0,"limit":100,"items":[{"type":"dir","path":"a"},{"type":"file","path":"b","size":9007199254740993,"sha256":null,"unused":5}]}}"#;
+    let n = project_page(input, &mut out).unwrap() as usize;
+    let page: serde_json::Value = serde_json::from_slice(&out[..n]).unwrap();
+    let items = &page["_embedded"]["items"];
+    assert_eq!(page["_embedded"]["limit"], 100);
+    assert_eq!(items[0]["type"], "dir");
+    assert_eq!(items[1]["size"].as_u64(), Some(9007199254740993));
+    assert!(items[1].get("sha256").unwrap().is_null());
+    assert!(items[1].get("unused").is_none());
+    assert!(project_page(input, &mut out[..8]).is_none());
+    assert!(project_page(br#"{"_embedded":{"items":[]}}"#, &mut out).is_none());
+    assert!(project_page(br#"{"_embedded":{"total":1,"total":2,"items":[]}}"#, &mut out).is_none());
+}
+
 #[derive(Deserialize)]
 struct Candidate<'a> {
     rid: &'a str,

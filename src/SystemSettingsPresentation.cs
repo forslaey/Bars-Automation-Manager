@@ -132,9 +132,9 @@ namespace ServiceTool
                 if (adminRestartPending && match != SystemSettingMatch.Unknown)
                     return match == SystemSettingMatch.Applied ? "Записано. Нужна перезагрузка." :
                         uac == "включено" ? "UAC включён. Нужна перезагрузка." : "Часть настроек записана. Нужна перезагрузка.";
-                if (uac == "включено") return "Не применено. UAC включён.";
-                return match == SystemSettingMatch.Applied ? "Применено. UAC отключён" :
-                    match == SystemSettingMatch.NotApplied ? "Частично применено. UAC отключён" :
+                if (uac == "включено") return "Ты просто ЧЕРНЬ";
+                return match == SystemSettingMatch.Applied ? "Ты СУПЕРАДМИН" :
+                    match == SystemSettingMatch.NotApplied ? "Ты просто ЧЕРНЬ" :
                     "UAC отключён. Часть правил не проверена";
             }
             if(group=="kiosk")
@@ -253,7 +253,13 @@ namespace ServiceTool
                         yield return "Изменение предупреждения при открытии программ не подтверждено.";
                     break;
                 case "folders":
-                    if (!FolderAccessConfirmed(current))
+                    if(defaults)
+                    {
+                        int count;
+                        if(!Int32.TryParse(Get(applied,"Restored"),out count) || count<=0 || Get(current,"folders.Backup")!="0")
+                            yield return "Восстановление исходных разрешений не подтверждено.";
+                    }
+                    else if (!FolderAccessConfirmed(current) || Get(current,"folders.Backup")=="0")
                         yield return "Полный доступ подтверждён не для всех объектов. Проверь счётчики и пути в журнале.";
                     break;
                 case "kiosk":
@@ -278,7 +284,7 @@ namespace ServiceTool
         }
         internal static string JournalError(string group, string text)
         {
-            if ((group == "passwords" || group == "power") && !String.IsNullOrWhiteSpace(text))
+            if ((group == "passwords" || group == "power" || group == "admin") && !String.IsNullOrWhiteSpace(text))
                 return text.Trim();
             return Error(text);
         }

@@ -40,7 +40,7 @@ namespace ServiceTool
             MinimumSize = SizeFromClientSize(new Size(720, 460));
             ClientSize = new Size(840, 460);
             Root.RowStyles[0].Height = 78;
-            Root.AutoScroll = true;
+            Root.AutoScroll = false;
             var body = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6 };
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             body.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
@@ -152,8 +152,17 @@ namespace ServiceTool
             close.Click += delegate { Close(); };
             actions.Controls.Add(close, 3, 0);
             folder.Margin = Padding.Empty;
+            actions.Padding = new Padding(0, ModuleNavigation.ActionGap, 0, 0);
             ModuleNavigation.StandardFooter(actions, collect, cancel, back, close);
-            Root.Controls.Add(body, 0, 1);
+            body.MinimumSize = new Size(0, body.MinimumSize.Height - 48);
+            var workspace = (TableLayoutPanel)TableWorkspace.WithFooter(body, running, actions);
+            var footerRow = workspace.RowStyles[1];
+            actions.Layout += delegate {
+                if (!actions.IsHandleCreated || actions.Width <= 0) return;
+                int height = ModuleNavigation.PreferredFooterHeight(actions);
+                if (footerRow.Height != height) footerRow.Height = height;
+            };
+            Root.Controls.Add(workspace, 0, 1);
             AllowDrop = true;
             DragEnter += delegate(object sender, DragEventArgs e)
             {
@@ -223,11 +232,13 @@ namespace ServiceTool
                 discovery = current;
                 string root = searchRoot, previous = source == null ? null : source.Path;
                 var token = current.Token;
-                refresh.Enabled = collect.Enabled = running.Enabled = false;
-                running.Rows.Clear();
+                var waiting = new DelayedOperationFeedback(() =>
+                {
+                    if (IsDisposed || discovery != current || token.IsCancellationRequested) return;
+                    refresh.Enabled = collect.Enabled = false;
+                    status.Text = root == null ? "Ищем запущенные программы Барс…" : "Ищем программы во вложенных папках…";
+                });
                 path.Text = root ?? "";
-                status.Text = root == null ? "Ищем запущенные программы Барс…" : "Ищем программы во вложенных папках…";
-                running.Invalidate();
                 try
                 {
                     var result = await Task.Run(() =>
@@ -250,23 +261,27 @@ namespace ServiceTool
                         if (String.Equals(previous, candidate.Path, StringComparison.OrdinalIgnoreCase))
                             selected = row;
                     }
-                    if (rows.Length != 0) running.Rows.AddRange(rows);
+                    using (running.BatchUpdate())
+                    {
+                        running.Rows.Clear();
+                        if (rows.Length != 0) running.Rows.AddRange(rows);
 
-                    running.CurrentCell = null;
-                    running.ClearSelection();
-                    if (selected == null && root != null && running.Rows.Count == 1) selected = running.Rows[0];
-                    if (selected != null)
-                    {
-                        running.CurrentCell = selected.Cells[0];
-                        selected.Selected = true;
-                        Choose(selected.Tag as LogSource);
-                    }
-                    else
-                    {
-                        source = null;
-                        status.Text = running.Rows.Count > 0 ? "Выбери программу, для которой нужно собрать логи."
-                            : root == null ? "Выбери папку Барса или папку отдельной программы."
-                            : "В выбранной папке нет программ Барс или папки Logs.";
+                        running.CurrentCell = null;
+                        running.ClearSelection();
+                        if (selected == null && root != null && running.Rows.Count == 1) selected = running.Rows[0];
+                        if (selected != null)
+                        {
+                            running.CurrentCell = selected.Cells[0];
+                            selected.Selected = true;
+                            Choose(selected.Tag as LogSource);
+                        }
+                        else
+                        {
+                            source = null;
+                            status.Text = running.Rows.Count > 0 ? "Выбери программу, для которой нужно собрать логи."
+                                : root == null ? "Выбери папку Барса или папку отдельной программы."
+                                : "В выбранной папке нет программ Барс или папки Logs.";
+                        }
                     }
                     if (result.Item2 > 0)
                         status.Text += root == null ? " Часть процессов недоступна для проверки." : " Часть папок или файлов недоступна.";
@@ -277,17 +292,20 @@ namespace ServiceTool
                     if (!IsDisposed && !token.IsCancellationRequested)
                     {
                         source = null;
+                        using (running.BatchUpdate()) running.Rows.Clear();
                         status.Text = "Не удалось найти программы Барс. " + OperationMessage.FinishSentence(error.Message);
                     }
                 }
                 finally
                 {
+                    waiting.Dispose();
                     if (ReferenceEquals(discovery, current))
                     {
                         discovery = null;
                         if (!IsDisposed)
                         {
-                            refresh.Enabled = running.Enabled = true;
+                            refresh.Enabled = true;
+                            collect.Enabled = source != null && source.Available;
                             if (source == null)
                             {
                                 running.CurrentCell = null;
@@ -480,6 +498,7 @@ namespace ServiceTool
             if (archive != null || discovery != null || source == null) return;
             string input = source.Path;
             string name = source.Name;
+            ApplicationJournal.Event(Text, "archive.start", "Начат сбор логов программы «" + name + "».");
             archive = new CancellationTokenSource();
             CancellationToken token = archive.Token;
             collect.Enabled = false;
@@ -497,7 +516,7 @@ namespace ServiceTool
                 LogArchiveSelection selection;
                 using (var scope = new LogArchiveDialog(Colors, name, folders, DateTime.Today, true))
                 {
-                    if (await ModuleNavigation.ShowOwnedAsync(this, scope) != DialogResult.OK) { status.Text = "Сбор логов отменён."; return; }
+                    if (await ModuleNavigation.ShowOwnedAsync(this, scope) != DialogResult.OK) { status.Text = "Сбор логов отменён."; ApplicationJournal.Event(Text, "archive.cancel", status.Text); return; }
                     selection = scope.Selection;
                 }
                 using (var save = new SaveFileDialog
@@ -507,15 +526,16 @@ namespace ServiceTool
                     CheckPathExists = true, FileName = ServiceLogArchive.BuildSuggestedFileName(name, selection, DateTime.Now)
                 })
                 {
-                    if (ScopedDialogs.Show(this, save) != DialogResult.OK) { status.Text = "Сбор логов отменён."; return; }
+                    if (ScopedDialogs.Show(this, save) != DialogResult.OK) { status.Text = "Сбор логов отменён."; ApplicationJournal.Event(Text, "archive.cancel", status.Text); return; }
                     string destination = save.FileName;
                     status.Text = "Создаём ZIP…";
                     var result = await Task.Run(() => ServiceLogArchive.Create(input, name, destination, selection, token));
                     status.Text = "Архив сохранён. Файлов: " + result.FileCount + ".";
+                    ApplicationJournal.Event(Text, "archive.complete", status.Text, "destination=" + destination);
                 }
             }
-            catch (OperationCanceledException) { status.Text = "Сбор логов отменён."; }
-            catch (Exception ex) { status.Text = "Не удалось собрать логи. " + OperationMessage.FinishSentence(ex.Message); }
+            catch (OperationCanceledException) { status.Text = "Сбор логов отменён."; ApplicationJournal.Event(Text, "archive.cancel", status.Text); }
+            catch (Exception ex) { status.Text = "Не удалось собрать логи. " + OperationMessage.FinishSentence(ex.Message); ApplicationJournal.Failure(Text, "archive.failure", ex); }
             finally
             {
                 archive.Dispose();

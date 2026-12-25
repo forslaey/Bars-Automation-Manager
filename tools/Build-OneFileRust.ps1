@@ -8,15 +8,14 @@
     [switch]$EmbedWorkstationSettings,
     [string]$WorkstationTemplate,
     [string]$ReferenceAssemblies,
+    [string]$DotNetSdkRoot,
     [switch]$InitializeServiceToolsPassword,
     [string]$WorkstationTemplateCertificateThumbprint,
     [string]$CashDeskKeyFile,
+    [string]$CashDeskLauncherKeyFile = 'C:\ServiceManager3000\tools\Winac\CashDeskLauncherKey.enc',
     [switch]$PublicBuild
 )
 $ErrorActionPreference = 'Stop'
-if ($PublicBuild -and [IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\') -eq 'C:\ServiceManager3000\releases') {
-    throw 'Для публичной сборки выбери папку отдельно от внутренних выпусков.'
-}
 $project = Split-Path -Parent $PSScriptRoot
 $localTools = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Codex'
 $localRust = Join-Path $localTools 'bars-rust-toolchain'
@@ -47,6 +46,8 @@ try {
     }
     $options = @{OutputDirectory=$stage; Sign=$Sign; CertificateThumbprint=$CertificateThumbprint; TimestampServer=$TimestampServer; EmbedWorkstationSettings=$EmbedWorkstationSettings; WorkstationTemplate=$WorkstationTemplate; ReferenceAssemblies=$ReferenceAssemblies; InitializeServiceToolsPassword=$InitializeServiceToolsPassword; WorkstationTemplateCertificateThumbprint=$WorkstationTemplateCertificateThumbprint; PublicBuild=$PublicBuild; ZipCrcLibrary=$zipCrc}
     if ($CashDeskKeyFile) { $options.CashDeskKeyFile = $CashDeskKeyFile }
+    $options.CashDeskLauncherKeyFile = $CashDeskLauncherKeyFile
+    if ($DotNetSdkRoot) { $options.DotNetSdkRoot = $DotNetSdkRoot }
     & (Join-Path $project 'Build.ps1') @options
     $manager = Get-ChildItem -LiteralPath $stage -Filter 'Bars.Automation.Manager.*.exe' | Select-Object -First 1
     if (!$manager) { throw 'Не найден EXE встроенного менеджера.' }

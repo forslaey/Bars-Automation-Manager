@@ -1,5 +1,9 @@
 ﻿using System;
 using System.Drawing;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading;
 using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
@@ -48,7 +52,8 @@ namespace ServiceTool
                     VerifyRecreatedHandle(journal, bar);
                     host.Close();
                 }
-                Console.WriteLine("PASS: " + checks + " journal scrolling assertions. Isolated controls only; no service, storage, or clipboard operation.");
+                VerifyLiveJournal();
+                Console.WriteLine("PASS: " + checks + " journal scrolling assertions. Isolated controls and temporary journals only; no service, editor, or clipboard operation.");
                 return 0;
             }
             catch (Exception ex)
@@ -56,6 +61,81 @@ namespace ServiceTool
                 Console.Error.WriteLine(ex);
                 return 1;
             }
+        }
+
+        private static void VerifyLiveJournal()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "bars-journal-live-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (var journal = ApplicationJournal.Start("fixture", root))
+                foreach (bool dark in new[] { false, true })
+                using (var owner = new Form { Text = "Fixture journal " + dark, ShowInTaskbar = false, Opacity = 0 })
+                {
+                    string module = JournalUiEvents.Module(owner);
+                    string update = "Новая строка из фоновой записи " + dark;
+                    string technical = "fixture-technical-text-" + dark;
+                    for (int line = 0; line < 100; line++)
+                        ApplicationJournal.Event(module, "fixture", "Начальная строка " + line + " " + dark, technical);
+                    journal.Flush();
+                    owner.Show();
+                    var popup = new ModuleJournalPopup(owner, new TextBox(), () => ThemePalette.Create(dark));
+                    popup.Show();
+                    var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                    var viewer = (JournalTextBox)typeof(ModuleJournalPopup).GetField("viewer", flags).GetValue(popup);
+                    var details = (BrandButton)typeof(ModuleJournalPopup).GetField("details", flags).GetValue(popup);
+                    WaitFor(() => viewer.Text.Contains("Начальная строка 99 " + dark), "Initial action file appears");
+                    Assert(!viewer.Text.Contains("fixture-technical-text"), "Actions remain separate from technical details");
+                    viewer.Select(viewer.Text.IndexOf("строка 40", StringComparison.Ordinal), 6);
+                    string selection = viewer.SelectedText;
+                    viewer.ScrollToLine(25);
+                    ApplicationJournal.Event(module, "fixture", update, null);
+                    journal.Flush();
+                    WaitFor(() => viewer.Text.Contains(update), "New action line appears");
+                    int latest = viewer.Text.IndexOf(update, StringComparison.Ordinal);
+                    WaitFor(() =>
+                    {
+                        var point = viewer.GetPositionFromCharIndex(latest);
+                        return viewer.FirstVisibleLine != 25 && point.Y >= 0 && point.Y < viewer.ClientSize.Height;
+                    }, "Live journal follows the newest record");
+                    var latestPosition = viewer.GetPositionFromCharIndex(latest);
+                    Assert(viewer.FirstVisibleLine != 25 && viewer.SelectedText == selection &&
+                        latestPosition.Y >= 0 && latestPosition.Y + viewer.Font.Height <= viewer.ClientSize.Height,
+                        "Asynchronous update shows the actual new row and preserves the copied selection");
+                    details.PerformClick();
+                    details.PerformClick();
+                    details.PerformClick();
+                    WaitFor(() => viewer.Text.Contains(technical), "Latest technical view appears");
+                    details.PerformClick();
+                    WaitFor(() => viewer.Text.Contains(update), "New action line appears");
+                    Assert(!viewer.Text.Contains("fixture-technical-text"), "A stale technical read cannot replace the actions view");
+
+                    var disk = typeof(ApplicationJournal).GetField("disk", flags).GetValue(journal);
+                    System.Threading.Tasks.Task opening;
+                    lock (disk)
+                    {
+                        opening = ApplicationJournal.OpenLogAsync(owner, module, false, "Saved snapshot fixture");
+                        Assert(!opening.IsCompleted, "Open waits for disk outside the UI thread");
+                        bool pumped = false;
+                        owner.BeginInvoke((MethodInvoker)delegate { pumped = true; });
+                        WaitFor(() => pumped, "UI processes a queued message under the disk lock");
+                        owner.Close();
+                    }
+                    WaitFor(() => opening.IsCompleted, "Snapshot write finishes after releasing disk lock");
+                    opening.GetAwaiter().GetResult();
+                    string dayFolder = Path.GetDirectoryName(journal.FileFor(module, false, DateTime.Now));
+                    Assert(Directory.GetFiles(dayFolder, "*-сводка.txt").Any(path => File.ReadAllText(path) == "Saved snapshot fixture"),
+                        "Snapshot is written in order when the lock is released");
+                }
+            }
+            finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+        }
+
+        private static void WaitFor(Func<bool> ready, string condition)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!ready() && clock.ElapsedMilliseconds < 8000) { Application.DoEvents(); Thread.Sleep(10); }
+            Assert(ready(), condition);
         }
 
         private static void VerifyVisibility(JournalTextBox journal, JournalScrollBar bar)

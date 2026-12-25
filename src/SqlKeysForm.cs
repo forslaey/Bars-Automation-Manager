@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -26,7 +26,7 @@ namespace ServiceTool
             content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             content.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
             content.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-            content.Controls.Add(new Label { Text = bundle, Dock = DockStyle.Fill, AutoEllipsis = true,
+            content.Controls.Add(new HoverFreeLabel { Text = bundle, Dock = DockStyle.Fill, AutoEllipsis = true,
                 TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty }, 0, 0);
             var lines = new ServiceGrid
             {
@@ -65,7 +65,7 @@ namespace ServiceTool
             var copy = new BrandButton { Text = "Скопировать ключ", Palette = palette, Primary = true, Enabled = false };
             var close = new BrandButton { Text = "Закрыть", Palette = palette };
             Func<string> selectedKey = () => lines.SelectedRows.Count == 1 ? lines.SelectedRows[0].Tag as string : null;
-            var feedback = new Label { Dock = DockStyle.Fill, Margin = Padding.Empty,
+            var feedback = new HoverFreeLabel { Dock = DockStyle.Fill, Margin = Padding.Empty,
                 TextAlign = ContentAlignment.BottomLeft, ForeColor = palette.Text, AutoEllipsis = true };
             content.Controls.Add(feedback, 0, 2);
             Action<string> copyKey = key =>

@@ -25,6 +25,7 @@ namespace ServiceTool
             var audit = new Audit();
             var roots = fixtureRoots == null ? FindRoots(audit) : fixtureRoots.Select(path => new DirectoryInfo(path)).ToList();
             var text = new StringBuilder().AppendLine("Count=" + roots.Count);
+            text.AppendLine("Backup=" + (fixtureRoots==null && FolderPermissionBackup.Available() ? "1" : "0"));
             for (int i = 0; i < roots.Count; i++)
             {
                 text.AppendLine("Root." + i + "=" + roots[i].FullName);
@@ -34,6 +35,14 @@ namespace ServiceTool
             text.AppendLine("Checked=" + audit.Checked).AppendLine("Restricted=" + audit.Restricted)
                 .AppendLine("Errors=" + audit.Errors).AppendLine("Skipped=" + audit.Skipped);
             return new LibraryInstallResult { ExitCode = 0, Message = text.ToString(), State = LibraryState.Unknown };
+        }
+
+        internal static string[] BackupRoots()
+        {
+            var audit=new Audit();
+            var roots=FindRoots(audit);
+            if(audit.Errors!=0) throw new IOException("Не удалось проверить все локальные диски.");
+            return roots.Select(x=>x.FullName).ToArray();
         }
 
         private static List<DirectoryInfo> FindRoots(Audit audit)

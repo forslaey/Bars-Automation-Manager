@@ -65,6 +65,14 @@ namespace ServiceTool
             try
             {
                 TestRestartStages();
+                using (var probe = new ServiceProbeForm("Bars.Mobile.CashDesk.Service", true))
+                {
+                    typeof(ServiceProbeForm).GetMethod("ShowCheckFailure", BindingFlags.Instance | BindingFlags.NonPublic)
+                        .Invoke(probe, new object[] { new NssmAccessDeniedException("Тестовый отказ Windows") });
+                    string expected = ServiceProbeForm.IsAdministrator() ? "Проверить отклик" : "С правами администратора";
+                    Check(Walk(probe).OfType<BrandButton>().Any(button => button.Text == expected),
+                        "NSSM access denial offers explicit elevation only outside an administrator session");
+                }
                 foreach (bool dark in new[] { true, false })
                 using (var form = new ServiceProbeForm("Bars.PaymentProcessing.Service", true))
                 {
@@ -75,8 +83,8 @@ namespace ServiceTool
                     Check(!controls.OfType<ComboBox>().Any(), "Unexpected dropdown");
 
                     var buttons = controls.OfType<BrandButton>()
-                        .Where(b => new[] { "Проверить отклик", "Открыть Swagger", "Назад" }.Contains(b.Text)).ToArray();
-                    Check(buttons.Length == 3 && buttons.Max(b => b.Width) - buttons.Min(b => b.Width) <= 1
+                        .Where(b => new[] { "Проверить отклик", "Открыть Swagger", "Журнал", "Назад" }.Contains(b.Text)).ToArray();
+                    Check(buttons.Length == 4 && buttons.All(b => b.Parent == buttons[0].Parent) && buttons.Max(b => b.Width) - buttons.Min(b => b.Width) <= 1
                         && buttons.Select(b => b.Height).Distinct().Count() == 1, "Unequal actions");
 
                     Check(controls.OfType<TextBoxBase>().All(box => box is JournalTextBox && box.ReadOnly),
@@ -108,9 +116,9 @@ namespace ServiceTool
                     var checkButton = buttons.Single(b => b.Text == "Проверить отклик");
                     Check(checkButton.Enabled && !toggle.Enabled, "The address can be searched again without editing the field");
                     var ordered = buttons.OrderBy(b => b.Left).ToArray();
-                    Check(ordered[1].Left - ordered[0].Right == ordered[2].Left - ordered[1].Right &&
+                    Check(ordered.Skip(1).Zip(ordered, (current, previous) => current.Left - previous.Right).Distinct().Count() == 1 &&
                         ordered[0].PointToScreen(Point.Empty).X == cardBounds.Left &&
-                        ordered[2].PointToScreen(new Point(ordered[2].Width, 0)).X == cardBounds.Right,
+                        ordered[3].PointToScreen(new Point(ordered[3].Width, 0)).X == cardBounds.Right,
                         "Footer fills the available width with uniform gaps");
 
                     var flags = BindingFlags.Instance | BindingFlags.NonPublic;

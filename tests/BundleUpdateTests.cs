@@ -23,7 +23,7 @@ namespace ServiceTool
     var downgrade=Remote("old"+ext,"/elsewhere/renamed"+ext);Stage("old"+ext,downgrade);
     Reject(()=>new BundleTransfer((f,t)=>{throw new Exception("Network not expected");}).Download(downgrade,root,null,x=>{},CancellationToken.None),"Cross-directory downgrade denied "+ext);
     Check(!File.Exists(BundleFolders.PackageDestination(root,downgrade.Path)),"No downgrade destination "+ext);
-    string old=Copy("old"+ext,"/archive/old"+ext);var oldFile=Remote("old"+ext,"/archive/old"+ext);new BundleReceipts(root).Record(oldFile);
+    string old=Copy("old"+ext,"/_libraries/archive/old"+ext);var oldFile=Remote("old"+ext,"/_libraries/archive/old"+ext);new BundleReceipts(root).Record(oldFile);
     var candidates=BundleMaintenance.OldFiles(root,new[]{update},CancellationToken.None);Check(candidates.Any(c=>c.Path==oldFile.Path),"Cross-directory old managed file recognized "+ext);
     File.AppendAllText(old,"edited");Check(!BundleMaintenance.OldFiles(root,new[]{update},CancellationToken.None).Any(c=>c.Path==oldFile.Path),"Edited old file protected "+ext);
     foreach(string other in new[]{"otherarch",ext==".exe"?"otherbranch":"otherproduct"}){

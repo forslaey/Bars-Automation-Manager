@@ -199,6 +199,29 @@ namespace ServiceTool
                     Expect<OperationCanceledException>(() => batch.GetAwaiter().GetResult());
                     Require(started == workers && finished == workers, "Cancellation started queued ZIPs or returned before active checks stopped.");
                 }
+                var previousReaders = new HashSet<int>();
+                for (int round = 0; round < 2; round++)
+                {
+                    var current = new HashSet<int>();
+                    using (var waiting = new CountdownEvent(workers))
+                    using (var release = new ManualResetEventSlim())
+                    {
+                        var batch = Task.Run(() => ZipCheckBatch.Run(paths.Take(workers).ToArray(), ToolArchives.IsZip, (path, token) =>
+                        {
+                            lock (current) current.Add(Thread.CurrentThread.ManagedThreadId);
+                            waiting.Signal();
+                            if (!release.Wait(8000)) throw new TimeoutException("ZIP reader reuse fixture did not release its workers.");
+                            return Path.GetFileName(path);
+                        }, CancellationToken.None));
+                        bool arrived = waiting.Wait(5000);
+                        release.Set();
+                        Require(arrived, "The scheduler did not provide all available readers.");
+                        Require(batch.GetAwaiter().GetResult().SequenceEqual(paths.Take(workers).Select(Path.GetFileName)),
+                            "The shared readers changed item order.");
+                    }
+                    if (round == 1) Require(current.SetEquals(previousReaders), "A second module recreated the ZIP readers instead of reusing them.");
+                    previousReaders = current;
+                }
                 Require(ZipCheckBatch.Run(paths, ToolArchives.IsZip, scan, CancellationToken.None)[4].StartsWith("Ready|"),
                     "ZIP batch did not release its slots after cancellation.");
             }

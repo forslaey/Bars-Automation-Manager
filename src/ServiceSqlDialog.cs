@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Data.SqlClient;
 using System.Drawing;
 using System.IO;
@@ -40,9 +40,9 @@ namespace ServiceTool
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.None;
             bool pendingDatabase = configuration.Targets.Any(role => role.Missing != ServiceSqlConfiguration.MissingDatabase.Block);
-            int minimumResultHeight = pendingDatabase ? 32 : 18;
             int resultHeight = configuration.Targets.Length == 1 ? 42 : 68;
-            ClientSize = new Size(704, (pendingDatabase ? 624 : 569) + resultHeight - minimumResultHeight);
+            bool singleCard = configuration.Targets.Length == 1;
+            ClientSize = new Size(singleCard ? 528 : 760, singleCard ? (pendingDatabase ? 652 : 614) : (pendingDatabase ? 664 : 626));
             MinimumSize = new Size(430, 410);
             StartPosition = FormStartPosition.CenterParent;
             MinimizeBox = MaximizeBox = false;
@@ -65,7 +65,20 @@ namespace ServiceTool
             body.Controls.Add(viewport, 0, 1);
             Action reflow = () => LayoutCards(viewport);
             viewport.SizeChanged += delegate { reflow(); };
-            Shown += delegate { reflow(); };
+            Action revealFirstServer = delegate
+            {
+                if (!Visible || !IsHandleCreated) return;
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (IsDisposed) return;
+                    var server = editors[0].Server;
+                    if (server.RectangleToScreen(server.ClientRectangle).Bottom >
+                        viewport.RectangleToScreen(viewport.ClientRectangle).Bottom)
+                        viewport.RevealContent(server);
+                });
+            };
+            ClientSizeChanged += delegate { revealFirstServer(); };
+            Shown += delegate { reflow(); revealFirstServer(); };
             LayoutCards(viewport);
 
             result = Label("");
@@ -117,7 +130,7 @@ namespace ServiceTool
 
         private Label Label(string value)
         {
-            return new Label { Text = value, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
+            return new HoverFreeLabel { Text = value, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
                 Margin = Padding.Empty, ForeColor = colors.Text, BackColor = colors.Canvas };
         }
 
@@ -140,7 +153,7 @@ namespace ServiceTool
             bool pair = editors.Length == 2;
             int cardHeight = editors.Max(editor => editor.Page.MinimumSize.Height);
             bool sideBySide = pair && (viewport.Width <= 0 ||
-                viewport.Width >= editors.Sum(editor => editor.MinimumWidth));
+                viewport.Width >= editors.Sum(editor => editor.MinimumWidth) + Math.Round(12 * viewport.DeviceDpi / 96F));
             bool stacked = pair && !sideBySide;
             int gap = Math.Max(1, (int)Math.Round(12 * viewport.DeviceDpi / 96F));
             int columns = sideBySide ? 3 : 1;
@@ -197,6 +210,7 @@ namespace ServiceTool
             try { await action(); }
             catch (Exception error)
             {
+                ApplicationJournal.Failure(JournalUiEvents.Module(this), "service.sql.failure", error);
                 if (!IsDisposed && !lifetime.IsCancellationRequested) ShowResult(ErrorText(error), -1);
             }
             finally
@@ -352,7 +366,7 @@ namespace ServiceTool
             internal string Result;
             internal int Tone;
             private readonly ServiceSqlDialog owner;
-            internal int MinimumWidth { get { return Page.Padding.Left * 25; } }
+            internal int MinimumWidth { get { return Page.Padding.Left * 27; } }
 
             internal Editor(ServiceSqlDialog owner, ServiceSqlConfiguration.Target target, int index)
             {
@@ -360,14 +374,15 @@ namespace ServiceTool
                 var c = owner.colors;
                 bool pendingAllowed = target.Missing != ServiceSqlConfiguration.MissingDatabase.Block;
                 bool pendingRow = owner.configuration.Targets.Any(role => role.Missing != ServiceSqlConfiguration.MissingDatabase.Block);
-                int[] heights = { 30, 24, 46, 34, 46, 48, 24, 37, 34, 37, pendingRow ? 41 : 0, 58 };
+                int[] heights = { 30, 24, 42, 29, 42, 43, 24, 37, 29, 37, pendingRow ? 38 : 0, 58 };
                 var grid = new BufferedLayoutPanel
                 {
                     Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2,
                     RowCount = heights.Length + 1, BackColor = c.Surface
                 };
                 grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 166));
+                bool paired = owner.configuration.Targets.Length == 2;
+                grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, paired ? 110 : 166));
                 foreach (int height in heights) grid.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
                 grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
                 Page = new Card { Name = "ServiceSqlRole" + index, BackColor = c.Surface, BorderColor = c.Border,
@@ -384,8 +399,12 @@ namespace ServiceTool
 
                 Server = new SqlChoiceField(c, true) { Name = "ServiceSqlServer" + index, AccessibleName = "SQL Server" };
                 Database = new SqlChoiceField(c) { Name = "ServiceSqlDatabase" + index, AccessibleName = "База данных" };
-                var find = owner.Button("Найти серверы");
-                var list = owner.Button("Показать базы");
+                var find = owner.Button(paired ? "Найти" : "Найти серверы");
+                find.Name = "ServiceSqlFind" + index;
+                find.AccessibleName = "Найти серверы";
+                var list = owner.Button(paired ? "Базы" : "Показать базы");
+                list.Name = "ServiceSqlList" + index;
+                list.AccessibleName = "Показать базы";
                 var check = owner.Button("Проверить подключение");
                 check.Name = "ServiceSqlCheck" + index;
                 AddRow(grid, 1, "SQL Server", Server, find);
@@ -479,12 +498,12 @@ namespace ServiceTool
                 grid.Controls.Add(caption, 0, row);
                 grid.SetColumnSpan(caption, 2);
                 field.Dock = DockStyle.Fill;
-                field.Margin = new Padding(0, 2, 0, 4);
+                field.Margin = action == null ? new Padding(0, 2, 0, 4) : new Padding(0, 2, 0, 0);
                 grid.Controls.Add(field, 0, row + 1);
                 if (action == null) grid.SetColumnSpan(field, 2);
                 else
                 {
-                    action.Margin = new Padding(8, 2, 0, 4);
+                    action.Margin = new Padding(8, 2, 0, 0);
                     grid.Controls.Add(action, 1, row + 1);
                 }
             }
@@ -516,3 +535,4 @@ namespace ServiceTool
         }
     }
 }
+

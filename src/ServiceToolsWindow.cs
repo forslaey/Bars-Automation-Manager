@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -74,18 +74,28 @@ namespace ServiceTool
             installer.Show(owner);
         }
 
+        internal static string ComponentPath(string control, string root)
+        {
+            string defaultFile = Path.Combine(root, "_barsmanager", "winac.exe");
+            if (String.IsNullOrEmpty(control)) return defaultFile;
+            string beside = Path.Combine(Path.GetDirectoryName(control), "winac.exe");
+            return File.Exists(beside) ? beside : defaultFile;
+        }
+
         private static void OpenCashDeskLauncher()
         {
-            string directory = Path.Combine(BundleFolders.DefaultRoot, "_barsmanager");
-            string file = Path.Combine(directory, "winac.exe");
+            string file = ComponentPath(WorkstationMasterPassword.SavedControlPath(), BundleFolders.DefaultRoot);
             using (OpenVerifiedCashDeskLauncher(file))
             {
                 byte[] key = ReadCashDeskKey();
                 try
                 {
-                    if (SendCashDeskKey(file, key, true) != 0)
-                        throw new InvalidDataException("winac.exe не подтвердил ключ кассира.");
-                    SendCashDeskKey(file, key, false);
+                    int verification = SendCashDeskKey(file, key, true);
+                    ApplicationJournal.Event("Служебные программы", "component.check", "Проверка ключа запуска. " + ExitDescription(verification) + " (код " + verification + ").");
+                    if (verification != 0)
+                        throw new CashDeskLauncherKeyException("Проверка запуска. " + ExitDescription(verification) + " (код " + verification + ").");
+                    int code = SendCashDeskKey(file, key, false);
+                    if (code != 0) throw new CashDeskLauncherKeyException(ExitMessage(code));
                 }
                 finally { Array.Clear(key, 0, key.Length); }
             }
@@ -93,22 +103,13 @@ namespace ServiceTool
 
         private static byte[] ReadCashDeskKey()
         {
-            using (var resource = typeof(ServiceToolsShortcut).Assembly.GetManifestResourceStream("BARS_CASHDESK_KEY"))
+            string master = WorkstationMasterPassword.Read(verifyPassword: true);
+            if (master == null) throw new CashDeskLauncherKeyException("Подтверди мастер-пароль в настройках объекта.");
+            using (var stream = typeof(ServiceToolsShortcut).Assembly.GetManifestResourceStream("BARS.CashDeskLauncherKey"))
             {
-                if (resource == null) throw new InvalidDataException("В сборке отсутствует ключ кассира.");
-                var keyLine = new byte[resource.Length];
-                try
-                {
-                    int offset = 0;
-                    while (offset < keyLine.Length)
-                    {
-                        int count = resource.Read(keyLine, offset, keyLine.Length - offset);
-                        if (count == 0) throw new EndOfStreamException();
-                        offset += count;
-                    }
-                    return keyLine;
-                }
-                catch { Array.Clear(keyLine, 0, keyLine.Length); throw; }
+                if (stream == null) throw new CashDeskLauncherKeyException("В сборке отсутствует специальный ключ запуска Кассира.");
+                using (var reader = new BinaryReader(stream))
+                    return CashDeskLauncherKey.Open(reader.ReadBytes(checked((int)stream.Length)), master);
             }
         }
 
@@ -121,7 +122,9 @@ namespace ServiceTool
                 CreateNoWindow = checkOnly,
                 WorkingDirectory = Path.GetDirectoryName(file)
             };
-            using (var process = Process.Start(start))
+            var process = Process.Start(start);
+            bool watching = false;
+            try
             {
                 if (process == null) throw new InvalidOperationException("Не удалось запустить winac.exe.");
                 using (var input = process.StandardInput.BaseStream)
@@ -129,20 +132,72 @@ namespace ServiceTool
                     input.Write(key, 0, key.Length);
                     input.WriteByte(10);
                 }
-                if (!checkOnly) return 0;
+                if (!checkOnly)
+                {
+                    int pid = process.Id;
+                    ApplicationJournal.Event("Служебные программы", "component.start", "Windows создала процесс winac.exe.", "pid=" + pid);
+                    if (process.WaitForExit(1500))
+                    {
+                        RecordExit(process);
+                        return process.ExitCode;
+                    }
+                    var watcher = process;
+                    watcher.Exited += delegate
+                    {
+                        try { RecordExit(watcher); }
+                        catch (InvalidOperationException) { }
+                        finally { watcher.Dispose(); }
+                    };
+                    watcher.EnableRaisingEvents = true;
+                    watching = true;
+                    return 0;
+                }
                 if (!process.WaitForExit(10000))
                 {
                     try { process.Kill(); }
                     catch (InvalidOperationException) { }
-                    throw new InvalidDataException("winac.exe не ответил на проверку ключа.");
+                    throw new CashDeskLauncherKeyException("Не удалось дождаться подтверждения ключа запуска Кассира.");
                 }
                 return process.ExitCode;
             }
+            finally { if (!watching && process != null) process.Dispose(); }
+        }
+
+        internal static string ExitMessage(int code)
+        {
+            if (code == 1)
+                return "Секретный файл завершил работу с ошибкой. " + ExitDescription(code) + ".";
+            return "winac.exe завершился с кодом " + code + ". " + ExitDescription(code) + ".";
+        }
+
+        internal static string ExitDescription(int code)
+        {
+            switch (code)
+            {
+                case 0: return "Штатное завершение";
+                case 1: return "Возможно, антивирус заблокировал выполнение сценария. Проверь журнал антивируса";
+                case 64: return "Некорректные параметры";
+                case 100: return "Ключ не принят";
+                case 101: return "Ошибка чтения ввода";
+                case 102: return "Действие отменено";
+                case 103: return "Ошибка извлечения";
+                case 104: return "Ошибка запуска";
+                case 105: return "Ошибка удаления временного файла";
+                case 106: return "Ошибка формата";
+                default: return "Причина не указана";
+            }
+        }
+
+        private static void RecordExit(Process process)
+        {
+            int code = process.ExitCode;
+            ApplicationJournal.Event("Служебные программы", "component.exit",
+                code == 1 ? ExitMessage(code) : "Процесс winac.exe завершился. " + ExitDescription(code) + " (код " + code + ").", "pid=" + process.Id + " exit=0x" + code.ToString("X8"));
         }
 
         internal static FileStream OpenVerifiedCashDeskLauncher(string file)
         {
-            if (!File.Exists(file)) throw new FileNotFoundException("Файл winac.exe не найден в _barsmanager.", file);
+            if (!File.Exists(file)) throw new FileNotFoundException("Файл winac.exe не найден.", file);
             var input = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read);
             try
             {
@@ -162,6 +217,35 @@ namespace ServiceTool
             window = null;
             if (installer != null) installer.Dispose();
             installer = null;
+        }
+    }
+
+    internal sealed class CashDeskLauncherKeyException : Exception
+    {
+        internal CashDeskLauncherKeyException(string message) : base(message) { }
+    }
+
+    internal static class CashDeskLauncherKey
+    {
+        internal static byte[] Open(byte[] envelope, string master)
+        {
+            try
+            {
+                string value = SqlKeyEnvelope.Open(envelope, master);
+                if (value.StartsWith("\uFEFF", StringComparison.Ordinal)) value = value.Substring(1);
+                if (value.EndsWith("\r\n", StringComparison.Ordinal)) value = value.Substring(0, value.Length - 2);
+                else if (value.EndsWith("\n", StringComparison.Ordinal)) value = value.Substring(0, value.Length - 1);
+                if (value.Length == 0 || value.IndexOfAny(new[] { '\r', '\n', '\0', '\uFEFF' }) >= 0)
+                    throw new InvalidDataException();
+                byte[] key = System.Text.Encoding.UTF8.GetBytes(value);
+                if (key.Length <= 1024) return key;
+                Array.Clear(key, 0, key.Length);
+            }
+            catch (Exception error)
+            {
+                if (!(error is CryptographicException || error is InvalidDataException || error is ArgumentException)) throw;
+            }
+            throw new CashDeskLauncherKeyException("Не удалось открыть специальный ключ Кассира. Проверь мастер-пароль в настройках объекта.");
         }
     }
 
@@ -267,7 +351,7 @@ namespace ServiceTool
             password = new BrandTextBox { Name = "ServiceToolsPassword", Palette = colors, BackColor = colors.SurfaceAlt,
                 ForeColor = colors.Text, UseSystemPasswordChar = true, AccessibleName = "Пароль", MaxLength = 256 };
             var input = new PathFieldFrame(password) { Dock = DockStyle.Fill, Margin = new Padding(0, ControlGap, 0, 0) };
-            status = new Label { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 3),
+            status = new HoverFreeLabel { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 3),
                 AutoEllipsis = false, TextAlign = ContentAlignment.MiddleLeft };
             status.TextChanged += delegate { FitContent(); };
             buttons = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty, TabIndex = 2 };
@@ -406,22 +490,29 @@ namespace ServiceTool
         {
             if (!unlocked || launching || downloading) return;
             launching = true;
-            download.Visible = false;
-            status.ForeColor = colors.Muted;
-            status.Text = "Запускаю winac.exe…";
+            var waiting = new DelayedOperationFeedback(() =>
+            {
+                if (IsDisposed) return;
+                status.ForeColor = colors.Muted;
+                status.Text = "Запускаю winac.exe…";
+            });
             Task.Run(delegate
             {
                 string error = null;
                 bool recoverable = false;
                 try { openProgram(); }
+                catch (CashDeskLauncherKeyException keyError) { error = keyError.Message; }
                 catch (FileNotFoundException) { error = MissingFileMessage; recoverable = true; }
                 catch (InvalidDataException) { error = MissingFileMessage; recoverable = true; }
-                catch (Exception) { error = "Не удалось запустить winac.exe."; }
+                catch (System.ComponentModel.Win32Exception ex) { error = "Windows, код " + ex.NativeErrorCode + ". " + ex.Message; }
+                catch (Exception ex) { error = "Не удалось запустить winac.exe. Код 0x" + ex.HResult.ToString("X8") + "."; }
+                if (error != null) ApplicationJournal.Event("Служебные программы", "component.error", error);
                 PostResult(delegate
                 {
+                    waiting.Dispose();
                     launching = false;
-                    status.ForeColor = error == null ? colors.Good : colors.Danger;
-                    status.Text = error ?? "ЗРРЯЯЯЯ…";
+                    status.ForeColor = error == null ? colors.Muted : colors.Danger;
+                    status.Text = error ?? "Команда передана. Открытие окна не подтверждено.";
                     download.Visible = recoverable && downloadProgram != null;
                     FitContent();
                 });
@@ -477,12 +568,19 @@ namespace ServiceTool
         private void DownloadFile()
         {
             if (downloading || launching || downloadProgram == null) return;
-            downloading = true; download.Enabled = false; program.Enabled = false;
-            progress.Visible = true; status.ForeColor = colors.Muted; status.Text = "Скачиваю файл с Яндекс Диска…";
+            downloading = true;
+            var waiting = new DelayedOperationFeedback(() =>
+            {
+                if (IsDisposed) return;
+                download.Enabled = program.Enabled = false;
+                progress.Visible = true;
+                status.ForeColor = colors.Muted;
+                status.Text = "Скачиваю файл с Яндекс Диска…";
+                FitContent();
+            });
             var cancel = new CancellationTokenSource(); downloadCancel = cancel;
             var pause=new DownloadPause(progress,cancel.Token);
             progress.Report(new TransferProgress { Stage = "Яндекс Диск: подключение", Active = true });
-            FitContent();
             Task.Run(delegate
             {
                 string error = null; bool cancelled = false;
@@ -492,7 +590,9 @@ namespace ServiceTool
                 finally { pause.Dispose();cancel.Dispose(); }
                 PostResult(delegate
                 {
-                    downloading = false; downloadCancel = null; download.Enabled = true; program.Enabled = true;
+                    waiting.Dispose();
+                    downloading = false; downloadCancel = null;
+                    download.Enabled = program.Enabled = true;
                     progress.Visible = false;
                     status.ForeColor = error == null && !cancelled ? colors.Good : colors.Danger;
                     status.Text = cancelled ? "Скачивание отменено." : error ?? "Файл скачан и проверен. Можно запускать.";

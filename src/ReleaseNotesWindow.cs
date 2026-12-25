@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 
@@ -166,7 +166,7 @@ namespace ServiceTool
 
         private static Label MakeText(string value, Font font, Color ink)
         {
-            return new Label { Text = value, Font = font, ForeColor = ink, Margin = Padding.Empty, UseMnemonic = false, TextAlign = ContentAlignment.TopCenter };
+            return new HoverFreeLabel { Text = value, Font = font, ForeColor = ink, Margin = Padding.Empty, UseMnemonic = false, TextAlign = ContentAlignment.TopCenter };
         }
 
         private void LayoutCards()

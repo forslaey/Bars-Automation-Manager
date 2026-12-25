@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -15,6 +15,8 @@ namespace ServiceTool
 {
     internal static class Program
     {
+        private const string ElevatedStartup = "--manager-startup-elevated";
+        internal static bool StartupElevationDeclined { get; private set; }
         internal const string ManagerInstanceName = @"Local\BARS.AutomationManager.Interactive";
         [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
 
@@ -23,6 +25,33 @@ namespace ServiceTool
         {
             AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
             AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
+            string mode = args.Length == 0 ? "Менеджер" :
+                new[] { "--monitor-tray", "--monitor-service", "--monitor-admin", "--apply-manager-update", "--library-worker", "--cleanup-helpers", ElevatedStartup }
+                    .FirstOrDefault(argument => argument == args[0]) ?? "Менеджер";
+            using (var journal = ApplicationJournal.Start(mode))
+            using (var retention = args.Length == 0 || mode == ElevatedStartup || mode == "--monitor-service" || mode == "--monitor-tray"
+                ? JournalRetention.Schedule(journal.DirectoryPath) : null)
+            using (var uiEvents = new JournalUiEvents())
+            {
+                UnhandledExceptionEventHandler crash = (sender, error) =>
+                {
+                    ApplicationJournal.Failure("Программа", "app.unhandled", error.ExceptionObject as Exception);
+                    journal.Flush();
+                };
+                AppDomain.CurrentDomain.UnhandledException += crash;
+                try
+                {
+                    int code = RunEntry(args);
+                    ApplicationJournal.Result("Программа", "app.exit", code, "Завершение Менеджера Барс");
+                    return code;
+                }
+                catch (Exception error) { ApplicationJournal.Failure("Программа", "app.failure", error); throw; }
+                finally { AppDomain.CurrentDomain.UnhandledException -= crash; }
+            }
+        }
+
+        private static int RunEntry(string[] args)
+        {
             if (args.Length > 0 && args[0].StartsWith("--monitor-", StringComparison.Ordinal))
             {
                 if (args[0] == "--monitor-tray") { Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false); }
@@ -35,14 +64,76 @@ namespace ServiceTool
             using (PerformanceTrace.Start(ref args)) return Run(args);
         }
 
+        internal static bool TryStartElevated(string[] args, Action<string> launch)
+        {
+            string arguments = String.Join(" ", new[] { ElevatedStartup }.Concat(args.Select(argument =>
+                "x" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(argument)))));
+            try { launch(arguments); return true; }
+            catch (Win32Exception error)
+            {
+                ApplicationJournal.Failure("Программа", "startup.elevation", error);
+                System.Diagnostics.Trace.WriteLine("Барс: Windows elevation declined or unavailable (" + error.NativeErrorCode + ").");
+                return false;
+            }
+        }
+
+        internal static string[] DecodeStartupArguments(System.Collections.Generic.IEnumerable<string> args)
+        {
+            return args.Select(argument => System.Text.Encoding.UTF8.GetString(
+                Convert.FromBase64String(argument.Substring(1)))).ToArray();
+        }
+
+        private static bool ManagerIsRunning()
+        {
+            Mutex existing;
+            try
+            {
+                if (!Mutex.TryOpenExisting(ManagerInstanceName, System.Security.AccessControl.MutexRights.Synchronize, out existing))
+                    return false;
+                existing.Dispose();
+                return true;
+            }
+            catch (UnauthorizedAccessException) { return true; }
+        }
+
+        private static void StartElevatedManager(string arguments)
+        {
+            using (var process = Process.Start(new ProcessStartInfo(Application.ExecutablePath, arguments)
+                { UseShellExecute = true, Verb = "runas", WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory }))
+            {
+                if (process == null) throw new Win32Exception(31);
+                // This bootstrap owns no UI or instance mutex. Keep its native
+                // parent alive until the elevated child releases the extracted EXE.
+                process.WaitForExit();
+            }
+        }
+
         private static int Run(string[] args)
         {
+            bool elevationHandoff = args.Length > 0 && args[0] == ElevatedStartup;
+            if (elevationHandoff)
+            {
+                if (!ServiceProbeForm.IsAdministrator()) return 5;
+                args = DecodeStartupArguments(args.Skip(1));
+            }
             try { SetProcessDPIAware(); } catch (EntryPointNotFoundException) { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             PerformanceTrace.StartUi();
             try
             {
+                if (args.Length == 3 && args[0] == "--system-info-preview")
+                {
+                    int variant;
+                    if (!Int32.TryParse(args[1], out variant) || variant < 1 || variant > 10) return 87;
+                    using (var form = new SystemInformationForm(variant))
+                    {
+                        form.SetTheme(args[2] == "dark", false);
+                        WindowPlacement.Center(form, Screen.FromPoint(Cursor.Position).WorkingArea);
+                        Application.Run(form);
+                    }
+                    return 0;
+                }
                 if (args.Length >= 1 && args[0] == "--sql-backup-preview")
                 {
                     bool sample = !args.Contains("real");
@@ -50,6 +141,29 @@ namespace ServiceTool
                     {
                         WindowPlacement.Center(preview, Screen.FromPoint(Cursor.Position).WorkingArea);
                         Application.Run(preview);
+                    }
+                    return 0;
+                }
+                if (args.Length > 0 && args[0] == "--open-monitor-elevated")
+                {
+                    if (args.Length != 3 || !ServiceProbeForm.IsAdministrator()) return 5;
+                    using (var monitor = new MonitorWindow(args[1] == "dark", args[2] == "service"))
+                    {
+                        WindowPlacement.Center(monitor, Screen.FromPoint(Cursor.Position).WorkingArea);
+                        Application.Run(monitor);
+                    }
+                    return 0;
+                }
+                if (args.Length > 0 && args[0] == "--diagnose-service-elevated")
+                {
+                    if (args.Length != 3 || !ServiceProbeForm.IsAdministrator()) return 5;
+                    string service = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(args[1]));
+                    if (String.IsNullOrWhiteSpace(service)) return 87;
+                    using (var diagnostic = new ServiceProbeForm(service))
+                    {
+                        diagnostic.SetTheme(args[2] == "dark", false);
+                        WindowPlacement.Center(diagnostic, Screen.FromPoint(Cursor.Position).WorkingArea);
+                        Application.Run(diagnostic);
                     }
                     return 0;
                 }
@@ -85,6 +199,11 @@ namespace ServiceTool
                     }
                     return 0;
                 }
+                if (!elevationHandoff && !ServiceProbeForm.IsAdministrator() && !ManagerIsRunning())
+                {
+                    if (TryStartElevated(args, StartElevatedManager)) return 0;
+                    StartupElevationDeclined = true;
+                }
                 using (var activation = new EventWaitHandle(false, EventResetMode.AutoReset, ManagerInstanceName + ".Activate"))
                 using (var updateRequest = new EventWaitHandle(false, EventResetMode.AutoReset, ManagerUpdates.ManualRequestEvent))
                 using (var instance = new Mutex(false, ManagerInstanceName))
@@ -107,16 +226,22 @@ namespace ServiceTool
                         ManagerApplicationContext context;
                         using (var splash = new StartupSplash(workingArea, ThemePreference.LoadDark(), scanSettings: true))
                         {
-                            var scan = Task.Run(() => StartupSettingsSnapshot.Capture());
-                            EmbeddedHelpers.CleanupStale();
-                            ApplicationStorage.MigrateLegacy();
-                            UserProfileReset.EnsureAvailable();
-                            if (WorkstationMasterPassword.Read(verifyPassword: true) == null)
+                            bool resumeScanSplash = false;
+                            // Stale helpers have their own lease. Serialize cleanup with new sessions.
+                            Task.Run(() =>
+                            {
+                                try { using (PerformanceTrace.Begin("startup.cleanup")) EmbeddedHelpers.CleanupBeforeUse(); }
+                                catch (Exception ex) { ApplicationJournal.Failure("Программа", "startup.cleanup", ex); }
+                            });
+                            using (PerformanceTrace.Begin("startup.migration")) ApplicationStorage.MigrateLegacy();
+                            using (PerformanceTrace.Begin("startup.reset-template")) UserProfileReset.EnsureAvailable();
+                            if (PerformanceTrace.Measure("startup.access", () => WorkstationMasterPassword.Read(verifyPassword: true)) == null)
                             {
                                 var control = WorkstationAuthorization.Find(WorkstationMasterPassword.SavedControlPath());
                                 if (!WorkstationMasterPassword.Migrate(control))
                                 {
                                     splash.Dispose();
+                                    resumeScanSplash = true;
                                     using (new WindowActionKeyFilter())
                                     using (var setup = new WorkstationPasswordDialog(ThemePalette.Create(ThemePreference.LoadDark()),
                                         requireAccess: true, control: control))
@@ -127,23 +252,28 @@ namespace ServiceTool
                                     }
                                 }
                             }
-                            var adminGuide = new AdminSetupGuide();
-                            var startupSettings = scan;
-                            Func<ManagerHub> createHub = () => new ManagerHub(() => Interlocked.Exchange(ref scan, null), adminGuide, startupSettings);
-                            context = new ManagerApplicationContext(() =>
+                            using (var resumedSplash = resumeScanSplash
+                                ? new StartupSplash(workingArea, ThemePreference.LoadDark(), scanSettings: true) : null)
                             {
-                                Form window = args.Length == 1 && (args[0] == "--services" || File.Exists(args[0]))
-                                    ? (Form)new MainForm(args[0] == "--services" ? null : args[0], false)
-                                    : createHub();
-                                WindowPlacement.Center(window, workingArea);
-                                return window;
-                            }, createHub, beforeShow: splash.Dispose);
-                            PerformanceTrace.Mark("app.initial-window-shown");
+                                var activeSplash = resumedSplash ?? splash;
+                                var startupSettings = PerformanceTrace.Measure("startup.settings-dispatch", () => StartupSettingsSnapshot.Start());
+                                var adminGuide = new AdminSetupGuide();
+                                Func<ManagerHub> createHub = () => new ManagerHub(null, adminGuide, startupSettings);
+                                context = new ManagerApplicationContext(() =>
+                                {
+                                    Form window = args.Length == 1 && (args[0] == "--services" || File.Exists(args[0]))
+                                        ? (Form)new MainForm(args[0] == "--services" ? null : args[0], false)
+                                        : createHub();
+                                    WindowPlacement.Center(window, workingArea);
+                                    return window;
+                                }, createHub, beforeShow: activeSplash.DismissForWindow);
+                                PerformanceTrace.Mark("app.initial-window-shown");
+                            }
                         }
                         using (context)
                         using (var actionKeys = new WindowActionKeyFilter())
-                        using (var serviceTools = new ServiceToolsShortcut(ServiceToolsPassword.ReadEmbeddedVerifier(),
-                            ServiceToolsPassword.ReadInstallerVerifier()))
+                using (var serviceTools = new ServiceToolsShortcut(ServiceToolsPassword.ReadEmbeddedVerifier(),
+                    ServiceToolsPassword.ReadInstallerVerifier()))
                         using (var activationTimer = new System.Windows.Forms.Timer { Interval = 150 })
                         using (var updateTimer = new System.Windows.Forms.Timer { Interval = 5000 })
                         {
@@ -334,7 +464,7 @@ namespace ServiceTool
         private readonly Button refreshButton;
         private readonly Button themeToggleButton;
         private readonly Button installProfileButton;
-        private readonly ToolTip toolTips = new ToolTip();
+        private readonly ToolTip toolTips = new DisabledHoverToolTip();
         private readonly Button startButton;
         private readonly Button stopButton;
         private readonly Button collectLogsButton;
@@ -345,10 +475,10 @@ namespace ServiceTool
         private ThemePalette palette = ThemePalette.Create(false);
         private string statusTone = "neutral";
         private bool bindingServices;
-        private readonly DataGridView servicesGrid = new ServiceGrid();
+        private readonly ServiceGrid servicesGrid = new ServiceGrid();
         private readonly Dictionary<Tuple<string, Font, int>, string> wrappedText = new Dictionary<Tuple<string, Font, int>, string>();
         private Dictionary<string, List<ServiceEntry>> indexedServices = new Dictionary<string, List<ServiceEntry>>(StringComparer.OrdinalIgnoreCase);
-        private readonly TextBox log = new JournalTextBox();
+        private readonly TextBox log = new JournalTextBox { FollowUpdates = true };
         private readonly Timer timer = new Timer();
         private readonly bool preview;
         private readonly Func<ServiceSnapshot> readCatalog;
@@ -367,7 +497,7 @@ namespace ServiceTool
         private ServiceFileKind selectedFileKind;
         private int revision;
         private bool refreshing;
-        private bool operationRunning, closeAfterServiceAction;
+        private bool operationRunning, closeAfterServiceAction, changingStartupMode;
         string IModuleOperation.ActiveOperation { get { return !operationRunning ? null : logArchiveRunning ? "Службы и агенты: сбор логов" : "Службы и агенты: действие со службой"; } }
         private CancellationTokenSource procedureWaitCancellation;
         private CancellationTokenSource serviceCommandCancellation;
@@ -657,7 +787,11 @@ namespace ServiceTool
                         path = picker.FileName;
                     }
                 }
-                using (var dialog = new ServiceProbeForm(path)) await ModuleNavigation.ShowOwnedAsync(this, dialog);
+                using (var dialog = new ServiceProbeForm(path))
+                {
+                    dialog.DiagnosticMessage += AppendLog;
+                    await ModuleNavigation.ShowOwnedAsync(this, dialog);
+                }
             };
             actionButtons.Controls.Add(diagnostics, 4, 0);
             var monitorServices = MakeButton("Мониторинг служб", false);
@@ -1266,8 +1400,12 @@ namespace ServiceTool
                 if (entry == null || String.IsNullOrEmpty(entry.Name)) continue;
                 string executable;
                 bool mapped = executableByName.TryGetValue(entry.Name, out executable);
-                bool prefix = entry.Name.StartsWith("DK.", StringComparison.OrdinalIgnoreCase) || entry.Name.StartsWith("Bars.", StringComparison.OrdinalIgnoreCase);
-                if (!(prefix || mapped && paths.Contains(executable)) || !currentServiceNames.Add(entry.Name)) continue;
+                bool recognized =
+                    mapped && Path.GetFileName(executable).Equals("HttpService.exe", StringComparison.OrdinalIgnoreCase) ||
+                    entry.Name.Equals("HttpService", StringComparison.OrdinalIgnoreCase) ||
+                    entry.DisplayName != null && entry.DisplayName.Equals("HttpService", StringComparison.OrdinalIgnoreCase) ||
+                    entry.Name.StartsWith("DK.", StringComparison.OrdinalIgnoreCase) || entry.Name.StartsWith("Bars.", StringComparison.OrdinalIgnoreCase);
+                if (!(recognized || mapped && paths.Contains(executable)) || !currentServiceNames.Add(entry.Name)) continue;
                 rows.Add(entry);
                 if (mapped) mappings[entry.Name] = executable;
             }
@@ -1324,12 +1462,12 @@ namespace ServiceTool
         private void UpdateServiceControls()
         {
             ServiceEntry entry = SelectedService();
-            bool available = entry != null && catalogCurrent && currentServiceNames.Contains(entry.Name) && !operationRunning && !refreshing;
+            bool available = entry != null && catalogCurrent && currentServiceNames.Contains(entry.Name) && (!operationRunning || changingStartupMode);
             bool pending = entry != null && (entry.State ?? String.Empty).EndsWith("Pending", StringComparison.Ordinal);
             startButton.Enabled = available && !pending && entry.State == "Stopped" && entry.StartMode != "Disabled";
             stopButton.Enabled = available && !pending && (entry.State == "Running" || entry.State == "Paused") && entry.CanStop;
-            startupCombo.Enabled = available && entry.StartupKnown;
-            startupCombo.SelectedIndex = entry == null ? -1 : StartupIndex(entry);
+            startupCombo.Enabled = available && entry.StartupKnown && !changingStartupMode;
+            if (!changingStartupMode) startupCombo.SelectedIndex = entry == null ? -1 : StartupIndex(entry);
             collectLogsButton.Text = logArchiveRunning ? "Отменить сбор" : "Собрать логи";
             collectLogsButton.Enabled = logArchiveRunning
                 ? logArchiveCancellation != null && !logArchiveCancellation.IsCancellationRequested
@@ -1480,60 +1618,68 @@ namespace ServiceTool
                         break;
                     }
                 }
-            bool rebuild = !GridRowIdentitiesUnchanged();
+            bool unchanged;
+            bool rebuild = !GridRowIdentitiesUnchanged(out unchanged);
+            if (unchanged && !focusSelectedExecutable)
+            {
+                UpdateServiceControls();
+                return;
+            }
             int scrollRow = servicesGrid.FirstDisplayedScrollingRowIndex;
             bindingServices = true;
-            servicesGrid.SuspendLayout();
             try
             {
-                if (rebuild)
+                using (servicesGrid.BatchUpdate())
                 {
-                    servicesGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
-                    servicesGrid.Rows.Clear();
-                    foreach (ServiceEntry entry in managedRows)
+                    if (rebuild)
                     {
-                        int index = servicesGrid.Rows.Add(entry.DisplayName, entry.Name,
-                            currentServiceNames.Contains(entry.Name) ? StateText(entry.State) : "Не проверено", RenderedStartupMode(entry));
-                        DataGridViewRow row = servicesGrid.Rows[index];
+                        servicesGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
+                        servicesGrid.Rows.Clear();
+                        foreach (ServiceEntry entry in managedRows)
+                        {
+                            int index = servicesGrid.Rows.Add(entry.DisplayName, entry.Name,
+                                currentServiceNames.Contains(entry.Name) ? StateText(entry.State) : "Не проверено", RenderedStartupMode(entry));
+                            DataGridViewRow row = servicesGrid.Rows[index];
+                            row.Tag = entry;
+                            row.Cells[0].ToolTipText = entry.DisplayName + Environment.NewLine + entry.BinaryPath;
+                            foreach (DataGridViewCell cell in row.Cells)
+                                if (cell.ColumnIndex != 0) cell.ToolTipText = Convert.ToString(cell.Value);
+                            StyleServiceRow(row);
+                        }
+                    }
+                    else for (int i = 0; i < managedRows.Count; i++)
+                    {
+                        ServiceEntry entry = managedRows[i];
+                        DataGridViewRow row = servicesGrid.Rows[i];
                         row.Tag = entry;
-                        row.Cells[0].ToolTipText = entry.DisplayName + Environment.NewLine + entry.BinaryPath;
-                        foreach (DataGridViewCell cell in row.Cells)
-                            if (cell.ColumnIndex != 0) cell.ToolTipText = Convert.ToString(cell.Value);
-                        StyleServiceRow(row);
+                        string state = currentServiceNames.Contains(entry.Name) ? StateText(entry.State) : "Не проверено";
+                        bool stateChanged = !String.Equals(row.Cells[2].Value as string, state, StringComparison.Ordinal);
+                        string[] values = { entry.DisplayName, entry.Name, state, RenderedStartupMode(entry) };
+                        for (int column = 0; column < values.Length; column++)
+                        {
+                            DataGridViewCell cell = row.Cells[column];
+                            if (Convert.ToString(cell.Value) != values[column]) cell.Value = values[column];
+                            string tip = column == 0 ? entry.DisplayName + Environment.NewLine + entry.BinaryPath : values[column];
+                            if (cell.ToolTipText != tip) cell.ToolTipText = tip;
+                        }
+                        if (stateChanged) StyleServiceRow(row);
                     }
-                }
-                else for (int i = 0; i < managedRows.Count; i++)
-                {
-                    ServiceEntry entry = managedRows[i];
-                    DataGridViewRow row = servicesGrid.Rows[i];
-                    row.Tag = entry;
-                    string state = currentServiceNames.Contains(entry.Name) ? StateText(entry.State) : "Не проверено";
-                    bool stateChanged = !String.Equals(row.Cells[2].Value as string, state, StringComparison.Ordinal);
-                    string[] values = { entry.DisplayName, entry.Name, state, RenderedStartupMode(entry) };
-                    for (int column = 0; column < values.Length; column++)
+                    if (rebuild || focusSelectedExecutable)
                     {
-                        DataGridViewCell cell = row.Cells[column];
-                        if (Convert.ToString(cell.Value) != values[column]) cell.Value = values[column];
-                        string tip = column == 0 ? entry.DisplayName + Environment.NewLine + entry.BinaryPath : values[column];
-                        if (cell.ToolTipText != tip) cell.ToolTipText = tip;
+                        servicesGrid.ClearSelection();
+                        servicesGrid.CurrentCell = null;
+                        if (desiredName != null)
+                            foreach (DataGridViewRow row in servicesGrid.Rows)
+                                if (String.Equals(((ServiceEntry)row.Tag).Name, desiredName, StringComparison.OrdinalIgnoreCase))
+                                { servicesGrid.CurrentCell = row.Cells[0]; row.Selected = true; break; }
                     }
-                    if (stateChanged) StyleServiceRow(row);
-                }
-                if (rebuild || focusSelectedExecutable)
-                {
-                    servicesGrid.ClearSelection();
-                    servicesGrid.CurrentCell = null;
-                    if (desiredName != null)
-                        foreach (DataGridViewRow row in servicesGrid.Rows)
-                            if (String.Equals(((ServiceEntry)row.Tag).Name, desiredName, StringComparison.OrdinalIgnoreCase))
-                            { servicesGrid.CurrentCell = row.Cells[0]; row.Selected = true; break; }
+                    if (rebuild) servicesGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
+                    if (rebuild && scrollRow >= 0 && scrollRow < servicesGrid.Rows.Count)
+                        servicesGrid.FirstDisplayedScrollingRowIndex = scrollRow;
                 }
             }
             finally
             {
-                if (rebuild) servicesGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
-                servicesGrid.ResumeLayout(true);
-                if (rebuild && scrollRow >= 0 && scrollRow < servicesGrid.Rows.Count) servicesGrid.FirstDisplayedScrollingRowIndex = scrollRow;
                 bindingServices = false;
                 focusSelectedExecutable = false;
             }
@@ -1546,14 +1692,27 @@ namespace ServiceTool
                 entry.StartMode == "Auto" && entry.DelayedAutoStart ? "Автоматически (отложенный запуск)" : ModeText(entry.StartMode);
         }
 
-        private bool GridRowIdentitiesUnchanged()
+        private bool GridRowIdentitiesUnchanged(out bool unchanged)
         {
+            unchanged = false;
             if (servicesGrid.Rows.Count != managedRows.Count) return false;
+            unchanged = true;
             for (int i = 0; i < managedRows.Count; i++)
             {
                 ServiceEntry entry = managedRows[i];
                 DataGridViewRow row = servicesGrid.Rows[i];
-                if (Convert.ToString(row.Cells[1].Value) != entry.Name) return false;
+                if (Convert.ToString(row.Cells[1].Value) != entry.Name) { unchanged = false; return false; }
+                if (!unchanged) continue;
+                var cells = row.Cells;
+                string state = currentServiceNames.Contains(entry.Name) ? StateText(entry.State) : "Не проверено";
+                unchanged = cells[0].Value as string == entry.DisplayName &&
+                    cells[2].Value as string == state && cells[3].Value as string == RenderedStartupMode(entry) &&
+                    cells[0].ToolTipText == entry.DisplayName + Environment.NewLine + entry.BinaryPath;
+            }
+            // PID and permissions may have changed without changing the displayed columns.
+            if (unchanged)
+            {
+                for (int i = 0; i < managedRows.Count; i++) servicesGrid.Rows[i].Tag = managedRows[i];
             }
             return true;
         }
@@ -1786,8 +1945,19 @@ namespace ServiceTool
                     if (!snapshot.Complete)
                         throw new InvalidOperationException("Не удалось проверить все регистрации Windows. Обнови статус и повтори установку.");
                 }
-                if (!install && !installProfile.UsesServiceControlManager &&
-                    !await PrepareServiceRemovalAsync(executable, waitCancellation)) return;
+                var removal = new RemovalProcesses();
+                if(!NssmServiceProcess.IsWrapper(executable)) removal.Paths.Add(executable);
+                if (!install)
+                {
+                    if (installProfile.UsesServiceControlManager)
+                    {
+                        var before = await Task.Run(readCatalog);
+                        if (closing) return;
+                        AcceptSnapshot(before);
+                        await CaptureRemovalAsync(removal,before);
+                    }
+                    else if (!await PrepareTrackedRemovalAsync(executable,waitCancellation,removal)) return;
+                }
                 waitCancellation.ThrowIfCancellationRequested();
                 string[] removalNames=install?new string[0]:matches.ConvertAll(entry=>entry.Name).ToArray();
                 var selectedRemoval=install?null:SelectedService();
@@ -1796,6 +1966,7 @@ namespace ServiceTool
                 int exitCode;
                 bool processStillRunning = false;
                 int procedureProcessId = 0;
+                var detachedExit = new TaskCompletionSource<int>();
                 ProcedureWaitReason waitReason = ProcedureWaitReason.Exited;
                 string executionDetail = String.Empty;
                 if (fileKind == ServiceFileKind.WindowsWidget)
@@ -1853,8 +2024,13 @@ namespace ServiceTool
                                 delegate(int seconds) { PostLog("Ждём завершения процедуры (" + seconds + " с)…"); });
                             if (!result.Exited)
                             {
+                                RemovalProcesses.Procedure(process,executable,install,PostLog);
                                 Process pending = process;
-                                detachedProcedure = Task.Run(() => { using (pending) pending.WaitForExit(); });
+                                detachedProcedure = Task.Run(() => { using (pending) {
+                                    pending.WaitForExit();
+                                    detachedExit.TrySetResult(pending.ExitCode);
+                                    PostLog("Процедура PID " + pending.Id + " завершена. Код выхода: " + pending.ExitCode);
+                                } });
                                 process = null;
                             }
                             return result;
@@ -1952,7 +2128,21 @@ namespace ServiceTool
                 bool expected = verified && (install ? matches.Count > 0 :
                     recoveredRemovalName==null?matches.Count==0:!currentServiceNames.Contains(recoveredRemovalName));
                 if(!install&&exitCode==1060&&expected)exitCode=0;
-                if (processStillRunning)
+                bool clean = true;
+                if (!install && expected)
+                {
+                    clean = await VerifyRemovalProcessesAsync(removal,waitCancellation);
+                    if (closing) return;
+                    if (processStillRunning && detachedProcedure != null && detachedProcedure.Status == TaskStatus.RanToCompletion)
+                    {
+                        AppendLog("Процедура завершилась во время проверки процессов. См. код выхода в журнале.");
+                        processStillRunning=false;
+                        exitCode=await detachedExit.Task;
+                    }
+                }
+                if (!clean)
+                    SetStatus("Удаление подтверждено частично", "Проверь процессы в журнале.", Color.DarkOrange);
+                else if (processStillRunning)
                 {
                     string reason = waitReason == ProcedureWaitReason.RegistrationObserved ? "Регистрация изменилась" :
                         waitReason == ProcedureWaitReason.TimedOut ? "Истекли 2 минуты ожидания" : "Ожидание остановлено";
@@ -1985,7 +2175,8 @@ namespace ServiceTool
                 else
                     SetStatus(install ? "Установка не подтверждена. Проверь конфигурацию службы." : "Результат не подтверждён",
                         install ? "Команда установки завершилась с кодом 0, но Windows не показывает службу с выбранным путём. Проверь конфигурацию службы, её журнал за время установки и список служб Windows." : "Процедура вернула 0, но связанные службы ещё присутствуют. Возможно, удаление ожидает остановки службы или закрытия оснастки.", Color.DarkOrange);
-                AppendLog(expected ? "Ожидаемое состояние регистрации подтверждено." : "Ожидаемое состояние не подтверждено. Обнови статус и проверь журнал службы BARS.");
+                AppendLog(!install && expected && (!clean || processStillRunning) ? "Регистрация снята. Полное завершение процессов не подтверждено." :
+                    expected ? "Ожидаемое состояние регистрации подтверждено." : "Ожидаемое состояние не подтверждено. Обнови статус и проверь журнал службы BARS.");
                 if (lastError != null) AppendLog("Ошибка проверки: " + lastError.Message);
                 ShowCatalogWarning();
                 activity.Text = "Проверка после процедуры завершена в " + DateTime.Now.ToString("HH:mm:ss") + ".";
@@ -2021,6 +2212,56 @@ namespace ServiceTool
 
         private async Task<bool> PrepareServiceRemovalAsync(string executable, CancellationToken cancellation)
         {
+            return await PrepareTrackedRemovalAsync(executable,cancellation,new RemovalProcesses());
+        }
+
+        private async Task CaptureRemovalAsync(RemovalProcesses removal,ServiceSnapshot snapshot)
+        {
+            var targets = matches.ToArray();
+            await Task.Run(() => removal.Capture(snapshot,targets));
+            if (!closing) foreach(var note in removal.Notes) AppendLog(note);
+        }
+
+        private async Task<bool> VerifyRemovalProcessesAsync(RemovalProcesses removal,CancellationToken token)
+        {
+            bool clean = !removal.Uncertain;
+            try
+            {
+                AppendLog("Регистрация снята. Проверяем выход связанных процессов, ожидание до 5 секунд.");
+                var live = await Task.Run(() => removal.Remaining(token));
+                if (closing) return false;
+                foreach(var note in removal.Other) AppendLog(note);
+                if(removal.Other.Count>0) clean=false;
+                foreach(var id in removal.Items.Except(live)) AppendLog("Завершён: " + id);
+                foreach(var id in live)
+                {
+                    token.ThrowIfCancellationRequested();
+                    AppendLog("Остался процесс: " + id);
+                    if (BrandMessageBox.Show(this,"После удаления остался процесс.\r\n" + id +
+                        "\r\n\r\nЗавершить принудительно? Незавершённые операции могут быть потеряны.",
+                        "Остаточный процесс",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)
+                    {
+                        AppendLog("Пользователь оставил процесс PID " + id.Pid + "."); clean=false; continue;
+                    }
+                    AppendLog("Подтверждено завершение PID " + id.Pid + ". Повторно проверяем принадлежность.");
+                    token.ThrowIfCancellationRequested();
+                    bool alive=await Task.Run(()=>id.Alive(true));
+                    if (closing) return false;
+                    AppendLog("PID " + id.Pid + (alive ? " ещё работает." : " больше не активен."));
+                    if (alive) clean=false;
+                }
+            }
+            catch(OperationCanceledException) { throw; }
+            catch(Exception e)
+            {
+                if(!closing) AppendLog("Проверка процессов не завершена: " + e.Message + " (0x" + e.HResult.ToString("X8") + ")");
+                return false;
+            }
+            return clean;
+        }
+
+        private async Task<bool> PrepareTrackedRemovalAsync(string executable, CancellationToken cancellation,RemovalProcesses removal)
+        {
             cancellation.ThrowIfCancellationRequested();
             ServiceSnapshot snapshot = await Task.Factory.StartNew<ServiceSnapshot>(readCatalog);
             cancellation.ThrowIfCancellationRequested();
@@ -2029,6 +2270,9 @@ namespace ServiceTool
             if (!snapshot.Complete)
                 throw new InvalidOperationException("Не удалось полностью проверить список служб. Обнови статус и повтори удаление.");
 
+            await CaptureRemovalAsync(removal,snapshot);
+            cancellation.ThrowIfCancellationRequested();
+            if(closing) return false;
             List<ServiceEntry> active = matches.FindAll(entry => entry.State != "Stopped");
             if (active.Count > 0)
             {
@@ -2067,6 +2311,11 @@ namespace ServiceTool
             }
 
             if (matches.Count > 0) return true;
+            if(!await VerifyRemovalProcessesAsync(removal,cancellation))
+            {
+                if(!closing) SetStatus("Удаление подтверждено частично","Проверь процессы в журнале.",Color.DarkOrange);
+                return false;
+            }
             SetStatus("Регистрация службы удалена.", "Служба больше не числится в Windows.", Color.FromArgb(21, 128, 85));
             AppendLog("Служба больше не числится в Windows. Повторное удаление не требуется.");
             activity.Text = "Проверка регистрации завершена.";
@@ -2082,15 +2331,16 @@ namespace ServiceTool
 
         private void UpdateActions()
         {
-            bool ready = !operationRunning && !refreshing && verified && !String.IsNullOrEmpty(selectedPath);
-            chooseButton.Enabled = !operationRunning;
-            serviceSqlButton.Enabled = !operationRunning && !serviceSqlOpening && ServiceSqlConfiguration.Supports(selectedPath);
-            installProfileButton.Enabled = !operationRunning && !String.IsNullOrEmpty(selectedPath);
+            bool locked = operationRunning && !changingStartupMode;
+            bool ready = !locked && verified && !String.IsNullOrEmpty(selectedPath);
+            chooseButton.Enabled = !locked;
+            serviceSqlButton.Enabled = !locked && !serviceSqlOpening && ServiceSqlConfiguration.Supports(selectedPath);
+            installProfileButton.Enabled = !locked && !String.IsNullOrEmpty(selectedPath);
             installButton.Enabled = ready && matches.Count == 0 && selectedFileKind != ServiceFileKind.OrdinaryProgram;
             removeButton.Enabled = ready && matches.Count > 0;
             refreshButton.Text = procedureWaitCancellation == null ? "Обновить статус" : "Прекратить ожидание";
-            refreshButton.Enabled = !refreshing && (!operationRunning || procedureWaitCancellation != null);
-            servicesGrid.Enabled = !operationRunning;
+            refreshButton.Enabled = !locked || procedureWaitCancellation != null;
+            servicesGrid.Enabled = !locked;
             UpdateServiceControls();
         }
 
@@ -2157,7 +2407,7 @@ namespace ServiceTool
             var commandCancellation = new CancellationTokenSource();
             serviceCommandCancellation = commandCancellation;
             CancellationToken cancellation = commandCancellation.Token;
-            cancelServiceWait.Enabled = cancelServiceWait.Visible = true;
+            changingStartupMode = action == "startup";
             operationRunning = true;
             timer.Stop();
             UpdateActions();
@@ -2170,64 +2420,72 @@ namespace ServiceTool
             bool cancelled = false;
             Task<int> command = null;
             IDisposable lease = null;
-            try
+            using (new DelayedOperationFeedback(() =>
             {
-                if (action != "stop") lease = await WindowsOperationQueue.EnterAsync(
-                    () =>
-                    {
-                        string waiting = WindowsOperationQueue.WaitingFor(WindowsOperationQueue.Resource.Services);
-                        SetStatus("Команда ожидает в очереди", waiting, blue);
-                        activity.Text = waiting;
-                    },
-                    () => cancellation.IsCancellationRequested, WindowsOperationQueue.Resource.Services, serviceName);
-                cancellation.ThrowIfCancellationRequested();
-                SetStatus(description, entry.DisplayName + ", имя службы: " + serviceName, blue);
-                activity.Text = "Выполняется действие для выбранной службы…";
-                if(action=="start")
+                if (!closing && serviceCommandCancellation == commandCancellation && !cancellation.IsCancellationRequested)
+                    cancelServiceWait.Enabled = cancelServiceWait.Visible = true;
+            }))
+            {
+                try
                 {
-                    string registeredExecutable;
-                    if(ExecutablePaths.TryGetExecutable(entry.BinaryPath,out registeredExecutable))
+                    if (action != "stop") lease = await WindowsOperationQueue.EnterAsync(
+                        () =>
+                        {
+                            string waiting = WindowsOperationQueue.WaitingFor(WindowsOperationQueue.Resource.Services);
+                            SetStatus("Команда ожидает в очереди", waiting, blue);
+                            activity.Text = waiting;
+                        },
+                        () => cancellation.IsCancellationRequested, WindowsOperationQueue.Resource.Services, serviceName);
+                    cancellation.ThrowIfCancellationRequested();
+                    SetStatus(description, entry.DisplayName + ", имя службы: " + serviceName, blue);
+                    activity.Text = "Выполняется действие для выбранной службы…";
+                    if(action=="start")
                     {
-                        try
+                        string registeredExecutable;
+                        if(ExecutablePaths.TryGetExecutable(entry.BinaryPath,out registeredExecutable))
                         {
-                            if (await UntilServiceWaitCancelled(Task.Run(() =>
-                                HttpServiceConfiguration.Prepare(registeredExecutable, validateOnly: true)), cancellation))
-                                AppendLog("Перед запуском будет сохранён полный путь к расширению HttpService и резервная копия конфига.");
+                            try
+                            {
+                                if (await UntilServiceWaitCancelled(Task.Run(() =>
+                                    HttpServiceConfiguration.Prepare(registeredExecutable, validateOnly: true)), cancellation))
+                                    AppendLog("Перед запуском будет сохранён полный путь к расширению HttpService и резервная копия конфига.");
+                            }
+                            catch(UnauthorizedAccessException){AppendLog("Конфиг будет проверен помощником с правами администратора.");}
+                            catch(System.Security.SecurityException){AppendLog("Конфиг будет проверен помощником с правами администратора.");}
+                            List<string> portMessages;
+                            try { portMessages = await UntilServiceWaitCancelled(
+                                Task.Run(() => ServiceStartupPorts.Check(registeredExecutable, entry.ProcessId)), cancellation); }
+                            catch (Exception error)
+                            {
+                                if (!(error is IOException || error is ArgumentException || error is UnauthorizedAccessException ||
+                                    error is Win32Exception || error is System.Security.SecurityException || error is NotSupportedException)) throw;
+                                portMessages = new List<string> { "Не удалось выполнить проверку портов службы." };
+                            }
+                            cancellation.ThrowIfCancellationRequested();
+                            foreach (string message in portMessages) AppendLog(entry.Name + ". " + message);
                         }
-                        catch(UnauthorizedAccessException){AppendLog("Конфиг будет проверен помощником с правами администратора.");}
-                        catch(System.Security.SecurityException){AppendLog("Конфиг будет проверен помощником с правами администратора.");}
-                        List<string> portMessages;
-                        try { portMessages = await UntilServiceWaitCancelled(
-                            Task.Run(() => ServiceStartupPorts.Check(registeredExecutable, entry.ProcessId)), cancellation); }
-                        catch (Exception error)
-                        {
-                            if (!(error is IOException || error is ArgumentException || error is UnauthorizedAccessException ||
-                                error is Win32Exception || error is System.Security.SecurityException || error is NotSupportedException)) throw;
-                            portMessages = new List<string> { "Не удалось выполнить проверку портов службы." };
-                        }
-                        cancellation.ThrowIfCancellationRequested();
-                        foreach (string message in portMessages) AppendLog(entry.Name + ". " + message);
+                        else AppendLog(entry.Name + ". Проверка портов недоступна: путь к файлу службы не определён.");
                     }
-                    else AppendLog(entry.Name + ". Проверка портов недоступна: путь к файлу службы не определён.");
+                    cancellation.ThrowIfCancellationRequested();
+                    command = runServiceHelper(serviceName, action, mode);
+                    result = await UntilServiceWaitCancelled(command, cancellation);
                 }
-                cancellation.ThrowIfCancellationRequested();
-                command = runServiceHelper(serviceName, action, mode);
-                result = await UntilServiceWaitCancelled(command, cancellation);
-            }
-            catch (OperationCanceledException) { cancelled = true; }
-            catch (Win32Exception ex) { cancelled = ex.NativeErrorCode == 1223; if (!cancelled) failure = ex; }
-            catch (Exception ex) { failure = ex; }
-            finally
-            {
-                if (lease != null) WindowsOperationQueue.ReleaseAfter(lease, command);
-                serviceCommandCancellation = null;
-                commandCancellation.Dispose();
-                operationRunning = false;
-                if (!closing)
+                catch (OperationCanceledException) { cancelled = true; }
+                catch (Win32Exception ex) { cancelled = ex.NativeErrorCode == 1223; if (!cancelled) failure = ex; }
+                catch (Exception ex) { failure = ex; }
+                finally
                 {
-                    cancelServiceWait.Visible = false;
-                    UpdateRefreshTimer();
-                    UpdateActions();
+                    if (lease != null) WindowsOperationQueue.ReleaseAfter(lease, command);
+                    serviceCommandCancellation = null;
+                    commandCancellation.Dispose();
+                    operationRunning = false;
+                    if (!closing)
+                    {
+                        cancelServiceWait.Visible = false;
+                        UpdateRefreshTimer();
+                        if (cancellation.IsCancellationRequested) changingStartupMode = false;
+                        if (!changingStartupMode) UpdateActions();
+                    }
                 }
             }
             if (closing) return;
@@ -2240,7 +2498,8 @@ namespace ServiceTool
                 AppendLog(serviceName + ". " + message);
                 return;
             }
-            await RefreshStatusAsync(false);
+            try { await RefreshStatusAsync(false); }
+            finally { changingStartupMode = false; if (!closing) UpdateActions(); }
             if (closing) return;
             if (cancelled)
             {
@@ -2351,6 +2610,7 @@ namespace ServiceTool
         private void AppendLog(string message)
         {
             if (log.TextLength > 60000) log.Text = log.Text.Substring(log.TextLength - 40000);
+            ApplicationJournal.Event("Менеджер служб", "services.log", message);
             log.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + EndMessage(message) + Environment.NewLine);
             log.SelectionStart=log.TextLength;log.SelectionLength=0;
             ((JournalTextBox)log).ScrollToLine(Int32.MaxValue);

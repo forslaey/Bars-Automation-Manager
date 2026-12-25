@@ -19,11 +19,33 @@ namespace ServiceTool
         }
         internal static string Hash(Stream input, Func<bool> requested, byte[] buffer)
         {
+            return Hash(input, null, requested, buffer);
+        }
+
+        internal static string CopyAndHash(Stream input, Stream output, Func<bool> requested)
+        {
+            return Hash(input, output, requested, new byte[65536]);
+        }
+
+        private static string Hash(Stream input, Stream output, Func<bool> requested, byte[] buffer)
+        {
             using (var sha = SHA256.Create())
             {
-                int count;
-                while (true) { Check(requested); count = input.Read(buffer, 0, buffer.Length); if (count == 0) break; sha.TransformBlock(buffer, 0, count, buffer, 0); }
-                Check(requested); sha.TransformFinalBlock(buffer, 0, 0); return BitConverter.ToString(sha.Hash).Replace("-", "");
+                while (true)
+                {
+                    Check(requested);
+                    int count = input.Read(buffer, 0, buffer.Length);
+                    if (count == 0) break;
+                    sha.TransformBlock(buffer, 0, count, buffer, 0);
+                    if (output != null)
+                    {
+                        Check(requested);
+                        output.Write(buffer, 0, count);
+                    }
+                }
+                Check(requested);
+                sha.TransformFinalBlock(buffer, 0, 0);
+                return BitConverter.ToString(sha.Hash).Replace("-", "");
             }
         }
         internal static void Copy(Stream input, Stream output)

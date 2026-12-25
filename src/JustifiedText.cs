@@ -1,11 +1,11 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
 
 namespace ServiceTool
 {
-    internal sealed class JustifiedText : Label
+    internal sealed class JustifiedText : HoverFreeLabel
     {
         internal float MaximumSpaceMultiplier = Single.PositiveInfinity;
 

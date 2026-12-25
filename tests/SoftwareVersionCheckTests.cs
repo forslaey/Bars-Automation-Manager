@@ -37,7 +37,13 @@ namespace ServiceTool
                 Check(SoftwareSources.ParseAnyDesk("01.01.2026 - 9.8.9 (Windows)\n02.01.2026 - 9.8.10 (Windows)\n").Version=="9.8.10","Numeric comparison independent of entry order");
                 Reject("");Reject("15.10.2026 - 99.0.0 (Linux)");Reject("15.10.2026 - 9.8.2-preview (Windows)");Reject("<html>Access denied</html>");
                 foreach(var app in SoftwareCatalog.Apps){var found=SoftwareDetection.Check(app.Id,true);Check(!(found.State==LibraryState.Unknown&&found.Detail.Contains("доступ")),"Host inventory must not trigger elevation");}
-                var installed=SoftwareDetection.Check("anydesk",true);Check(installed.State==LibraryState.Installed,"This read-only regression smoke requires an installed AnyDesk");
+                var installed=SoftwareDetection.Check("anydesk",true);if(installed.State!=LibraryState.Installed)
+                {
+                    Check(installed.State!=LibraryState.Unknown,"Unexpected AnyDesk inventory error");
+                    Console.WriteLine("No installed AnyDesk. Using a version comparison fixture only.");
+                    installed=new SoftwareCheck{Id="anydesk",State=LibraryState.Installed,Version="7.1.13"};
+                }
+                else Console.WriteLine("Using locally installed AnyDesk for read-only comparison.");
                 Check(WebRequest.RegisterPrefix("https://",new NoHttp()),"Network interceptor installed");
                 foreach(bool dark in new[]{false,true})
                 {

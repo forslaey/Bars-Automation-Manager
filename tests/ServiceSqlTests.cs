@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Data.SqlClient;
 using System.Diagnostics;
@@ -19,6 +19,8 @@ namespace ServiceTool
     {
         [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr window, IntPtr deviceContext, uint flags);
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr window);
         private const string Integrated = "Server=PLACEHOLDER;Database=master;Integrated Security=true;TrustServerCertificate=true";
         private static void Assert(bool condition, string message)
         {
@@ -35,6 +37,7 @@ namespace ServiceTool
                 if (args.Contains("--sql-only")) { Live(); return 0; }
                 Application.EnableVisualStyles();
                 if (args.Contains("--preview-only")) { PreviewPair(root); return 0; }
+                if (args.Length == 2 && args[0] == "--native-ui") { NativeUi(root, UInt32.Parse(args[1])); return 0; }
                 ChoiceLists();
                 DataTests(root);
                 SupplementalTests(root);
@@ -50,6 +53,104 @@ namespace ServiceTool
             }
             catch (Exception error) { Console.WriteLine(error); return 1; }
             finally { Directory.Delete(root, true); }
+        }
+
+        private static void NativeUi(string root, uint dpi)
+        {
+            string tag = Environment.GetEnvironmentVariable("BARS_DPI_LABEL") ?? "dpi-" + dpi;
+            var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+            string singleRoot = Path.Combine(root, "single");
+            Write(singleRoot, "appsettings.json", json.Serialize(new Dictionary<string, object>
+            {
+                { "BarsDbConnectionString", @"Server=PAVEL\SQLSERVER;Database=BarsMain;User ID=fixture;Password=fixture" }
+            }));
+            string single = Path.Combine(singleRoot, "Bars.PaymentProcessing.Service.exe");
+            string pair = Path.Combine(root, "Bars.Access.Service.exe");
+            Write(root, @"configs\appsettings.Production.json", json.Serialize(new Dictionary<string, object>
+            {
+                { "BarsDbConnectionString", @"Server=PAVEL\SQLSERVER;Database=BarsMain;User ID=fixture;Password=fixture" },
+                { "ConnectionString", @"Server=FIXTURE\SQLSERVER;Database=BS2;User ID=fixture;Password=fixture" },
+                { "EnableAutoCreateDb", true }
+            }));
+            foreach (bool dark in new[] { false, true })
+            {
+                var palette = ThemePalette.Create(dark);
+                string theme = dark ? "dark" : "light";
+                var profile = ServiceInstallProfile.Default(single);
+                profile.Mode = ServiceInstallMode.ManagedDotNet;
+                profile.Account = InstallAccountKind.User;
+                profile.UserName = Environment.MachineName + Path.DirectorySeparatorChar + Environment.UserName;
+                using (var dialog = new ServiceAccountDialog(palette, profile, false))
+                {
+                    ShowAtNativeDpi(dialog, dpi);
+                    var notes = Descendants(dialog).OfType<FlushLabel>().Where(label => label.Text.Contains("мастер-пароль") ||
+                        label.Text.Contains("под которой будет работать") || label.Text.StartsWith("Сохраняются настройки")).ToArray();
+                    Assert(notes.Length == 3, "Missing service account notes");
+                    var viewport = Descendants(dialog).OfType<FillContentPanel>().Single();
+                    var formRows = viewport.Controls.OfType<TableLayoutPanel>().Single();
+                    Assert(Math.Abs(formRows.Padding.Left - 24 * dpi / 96.0) <= 1,
+                        "Account dialog padding must scale once at DPI " + dpi + ", actual " + formRows.Padding.Left);
+                    var client = dialog.RectangleToScreen(dialog.ClientRectangle);
+                    foreach (var button in Descendants(dialog).OfType<BrandButton>().Where(action => action.Text == "Сохранить" || action.Text == "Отмена"))
+                        Assert(client.Contains(button.RectangleToScreen(button.ClientRectangle)) && button.Height >= 39 * dpi / 96.0,
+                            "Account footer clips or shrinks at DPI " + dpi);
+                    Capture(dialog, Path.Combine(Environment.CurrentDirectory, tag + "-account-" + theme + ".png"));
+                    foreach (var note in notes)
+                    {
+                        viewport.RevealContent(note);
+                        Application.DoEvents();
+                        using (var graphics = note.CreateGraphics())
+                        {
+                            int height = TextRenderer.MeasureText(graphics, note.Text, note.Font, new Size(note.Width, Int32.MaxValue),
+                                TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
+                            var visible = viewport.RectangleToScreen(viewport.ClientRectangle);
+                            var text = note.RectangleToScreen(new Rectangle(0, 0, Math.Max(1, note.Width - 2), height));
+                            Assert(height <= note.Height && visible.Contains(text),
+                                "Service-account note at DPI " + dpi + ", " + note.Text + ", ink=" + text +
+                                ", labelHeight=" + note.Height + ", viewport=" + visible);
+                        }
+                    }
+                    dialog.Close();
+                }
+                foreach (string exe in new[] { single, pair })
+                using (var dialog = new ServiceSqlDialog(palette, BrandAssets.LoadIcon(), exe, ServiceSqlConfiguration.Open(exe)))
+                {
+                    ShowAtNativeDpi(dialog, dpi);
+                    var viewport = Descendants(dialog).OfType<FillContentPanel>().Single();
+                    Point initialScroll = viewport.AutoScrollPosition;
+                    var firstField = Control<SqlChoiceField>(dialog, "ServiceSqlServer0");
+                    var firstInput = firstField.Controls.OfType<TextBox>().Single();
+                    Assert(viewport.RectangleToScreen(viewport.ClientRectangle).Contains(firstInput.RectangleToScreen(firstInput.ClientRectangle)),
+                        "The first SQL input must be fully visible before scrolling at DPI " + dpi);
+                    foreach (var field in Descendants(dialog).OfType<SqlChoiceField>())
+                    {
+                        viewport.ScrollControlIntoView(field);
+                        Application.DoEvents();
+                        var input = field.Controls.OfType<TextBox>().Single();
+                        using (var graphics = input.CreateGraphics())
+                            Assert(TextRenderer.MeasureText(graphics, input.Text, input.Font, Size.Empty,
+                                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width <= input.Width,
+                                "An SQL name is clipped at native DPI " + dpi + ", " + field.Name + ", input " + input.Width);
+                    }
+                    foreach (var action in Descendants(dialog).OfType<BrandButton>().Where(button => button.Name.StartsWith("ServiceSqlFind") || button.Name.StartsWith("ServiceSqlList")))
+                        using (var graphics = action.CreateGraphics())
+                            Assert(action.MeasureCaptionHeight(graphics) <= action.Height, "Search control caption is clipped");
+                    viewport.AutoScrollPosition = new Point(-initialScroll.X, -initialScroll.Y);
+                    Capture(dialog, Path.Combine(Environment.CurrentDirectory, tag + (exe == single ? "-sql-single-" : "-sql-pair-") + theme + ".png"));
+                    dialog.Close();
+                }
+            }
+            Console.WriteLine("PASS 6 native UI cases. DPI=" + dpi + ", screen=" + Screen.PrimaryScreen.Bounds.Size);
+        }
+
+        private static void ShowAtNativeDpi(Form dialog, uint expected)
+        {
+            dialog.Show();
+            Application.DoEvents();
+            WindowPlacement.Constrain(dialog);
+            for (int i = 0; i < 10; i++) Application.DoEvents();
+            uint actual = GetDpiForWindow(dialog.Handle);
+            Assert(actual == expected, "Unexpected HWND DPI " + actual + " (expected " + expected + ") for " + dialog.Text);
         }
 
         private static void ChoiceLists()
@@ -253,7 +354,7 @@ namespace ServiceTool
                     var toggle = type.GetMethod("Toggle", flags);
                     for (int attempts = 0; attempts < 5 && !grid.Rows.Cast<DataGridViewRow>().Any(row => Equals(row.Cells[1].Value, name)); attempts++)
                     {
-                        var group = grid.Rows.Cast<DataGridViewRow>().Last(row => row.Visible);
+                        var group = grid.Rows.Cast<DataGridViewRow>().Single(row => Equals(row.Cells[1].Value, attempts == 0 ? "Службы" : "Services"));
                         toggle.Invoke(form, new object[] { group.Index, 1 });
                     }
                     var package = grid.Rows.Cast<DataGridViewRow>().Single(row => Equals(row.Cells[1].Value, name));
@@ -463,7 +564,8 @@ namespace ServiceTool
                     Assert(left.Top == right.Top && left.Right < right.Left, "SQL cards are not aligned side by side");
                 using (var graphics = dialog.CreateGraphics())
                     foreach (var button in Descendants(dialog).OfType<BrandButton>()
-                        .Where(item => item.Text == "Найти серверы" || item.Text == "Показать базы"))
+                        .Where(item => item.Name.StartsWith("ServiceSqlFind", StringComparison.Ordinal) ||
+                            item.Name.StartsWith("ServiceSqlList", StringComparison.Ordinal)))
                         Assert(button.MeasureCaptionHeight(graphics) <= button.Height, "Truncated SQL caption: " + button.Text + " at " + scale +
                             " size " + button.Size + " required height " + button.MeasureCaptionHeight(graphics));
                 foreach (int i in new[] { 0, 1 })
@@ -489,6 +591,15 @@ namespace ServiceTool
                     var caption = pair.Item2.Parent.Controls.OfType<InputCaptionLabel>().Single(label => label.Text == pair.Item1);
                     Assert(caption.PointToScreen(Point.Empty).X == pair.Item2.PointToScreen(Point.Empty).X,
                         "SQL caption does not start at the edge of its field: " + pair.Item1);
+                }
+                if (scale == 1F)
+                {
+                    server.Text = @"FIXTURE\SQLSERVER";
+                    TextBox input = server.Controls.OfType<TextBox>().Single();
+                    using (var graphics = input.CreateGraphics())
+                        Assert(input.ClientSize.Width >= TextRenderer.MeasureText(graphics, input.Text, input.Font,
+                            Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width,
+                            "The full SQL instance name fits in the paired editor: " + input.ClientSize.Width);
                 }
                 viewport.ScrollControlIntoView(field);
                 Application.DoEvents();
@@ -608,3 +719,4 @@ namespace ServiceTool
         }
     }
 }
+

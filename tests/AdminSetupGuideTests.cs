@@ -55,7 +55,7 @@ namespace ServiceTool
             guide.Observe(AdminSetupGuide.AdminValues(null));
             Check(!guide.HasCue && !guide.TakeReward() && File.Exists(path), "An unavailable read must preserve pending restart.");
             guide.Observe(Sample(true, NextBoot));
-            Check(guide.TakeReward() && !guide.TakeReward() && !File.Exists(path), "Successful restart must consume the reward exactly once.");
+            Check(!guide.TakeReward() && !File.Exists(path), "Startup after reboot must never celebrate a previous session write.");
             guide = new AdminSetupGuide(path);
             guide.Observe(Sample(true, NextBoot));
             Check(!guide.TakeReward(), "Application restart must not repeat success.");
@@ -241,6 +241,12 @@ namespace ServiceTool
             SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            // This harness pumps messages manually; its dispatcher must outlive each fixture form.
+            WindowsFormsSynchronizationContext.AutoInstall = false;
+            using (var dispatcher = new Control())
+            {
+            var dispatcherHandle = dispatcher.Handle;
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             string dir = Path.Combine(Path.GetTempPath(), "bars-admin-guide-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(dir);
             try
@@ -252,6 +258,7 @@ namespace ServiceTool
                 Console.WriteLine("PASS: admin guide states, cancellation and repeated launcher entry, card and row pixels, reboot verification and splash in both themes.");
             }
             finally { Directory.Delete(dir, true); }
+            }
         }
     }
 }

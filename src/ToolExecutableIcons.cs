@@ -18,6 +18,7 @@ namespace ServiceTool
         internal static Dictionary<string, byte[]> Read(string package, string[] paths, CancellationToken token)
         {
             var images = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            byte[] icon = null;
             foreach (string relative in paths)
             {
                 token.ThrowIfCancellationRequested();
@@ -36,11 +37,17 @@ namespace ServiceTool
                                 executableBytes = ToolArchives.ReadSmallZipIconExecutable(package, relative, 24 * 1024 * 1024, token);
                                 if (executableBytes != null)
                                 {
-                                    byte[] icon = new byte[1024 * 1024];
+                                    if (icon == null) icon = new byte[1024 * 1024];
                                     int size = RustArchiveProjection.ReadIcon(executableBytes, executableBytes.Length, icon);
                                     token.ThrowIfCancellationRequested();
                                     if (size > 0 && size <= icon.Length)
                                     {
+                                        byte[] inMemory = Rasterize(icon, size);
+                                        if (inMemory != null)
+                                        {
+                                            images.Add(relative, inMemory);
+                                            continue;
+                                        }
                                         temporary = Path.Combine(Path.GetTempPath(), "bars-icon-" + Guid.NewGuid().ToString("N") + ".ico");
                                         using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                                             stream.Write(icon, 0, size);
@@ -110,6 +117,27 @@ namespace ServiceTool
             if (png == null) return null;
             using (var stream = new MemoryStream(png, false))
             using (var bitmap = new Bitmap(stream)) return new Bitmap(bitmap);
+        }
+
+        private static byte[] Rasterize(byte[] data, int length)
+        {
+            try
+            {
+                using (var buffer = new MemoryStream(data, 0, length, false))
+                using (var icon = new Icon(buffer, 48, 48))
+                {
+                    if (icon.Width != 48 || icon.Height != 48) return null;
+                    using (var bitmap = icon.ToBitmap())
+                    using (var stream = new MemoryStream())
+                    {
+                        bitmap.Save(stream, ImageFormat.Png);
+                        return stream.ToArray();
+                    }
+                }
+            }
+            catch (ArgumentException) { return null; }
+            catch (ExternalException) { return null; }
+            catch (IOException) { return null; }
         }
 
         private static byte[] Extract(string path)

@@ -24,28 +24,33 @@ namespace ServiceTool
         private readonly BrandComboBox server = Choice("Экземпляр SQL Server"), database = Choice("База данных"),
             scenario = Choice("Сценарий копирования"), account = Choice("Права задачи Windows"),
             hour = Choice("Часы"), minute = Choice("Минуты");
-        private readonly Label scenarioHint = Description(), accountHint = Description(), feedback = Description();
+        private readonly Label scenarioHint = Description(), accountHint = Description();
+        private readonly FlushLabel feedback = new FlushLabel { Dock = DockStyle.Fill, Margin = Padding.Empty,
+            WrapLines = true, WrapLongWords = true, TextAlign = ContentAlignment.MiddleLeft };
         private readonly BrandButton review = ActionButton("Проверить настройки");
         private CancellationTokenSource pendingRead;
+        private bool databaseReadVisible;
         private readonly Font headingFont = new Font("Segoe UI", 16F, FontStyle.Bold);
         private readonly Font sectionFont = new Font("Segoe UI", 10F, FontStyle.Bold);
         private readonly Font statusFont = new Font("Segoe UI", 9F, FontStyle.Bold);
 
         internal SqlBackupEditor(bool dark, bool sampleDatabases, SqlBackupLayout layout = SqlBackupLayout.StackedCards, bool allowScheduling = false)
         {
+            SuspendLayout();
             this.sampleDatabases = sampleDatabases;
             this.allowScheduling = allowScheduling && !sampleDatabases;
             Text = "Резервное копирование базы данных Барса";
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleDimensions = new SizeF(96, 96);
-            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             Icon = BrandAssets.LoadIcon();
             Font = new Font("Segoe UI", 10F);
-            const int headerHeight = 42;
+            const int headerHeight = 33;
+            const int statusHeight = 27;
             const int headerGap = 12;
-            const int footerHeight = 48;
-            var shell = Rows(headerHeight, headerGap, 0, ModuleNavigation.ActionGap, footerHeight);
+            const int footerHeight = ModuleNavigation.FooterButtonHeight;
+            var shell = Rows(headerHeight, headerGap, 0, statusHeight, ModuleNavigation.ActionGap, footerHeight);
             shell.Padding = new Padding(22, 16, 22, 18);
             Controls.Add(shell);
 
@@ -59,12 +64,21 @@ namespace ServiceTool
             header.Controls.Add(theme, 1, 0);
             shell.Controls.Add(header, 0, 0);
 
-            var workspace = BuildWorkspace(layout);
+            var workArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+            float displayScale;
+            using (var graphics = Graphics.FromHwnd(IntPtr.Zero)) displayScale = graphics.DpiX / 96f;
+            bool useColumns = layout == SqlBackupLayout.StackedCards &&
+                workArea.Height < 710 * displayScale && workArea.Width >= 660 * displayScale;
+            var workspace = BuildWorkspace(layout, useColumns);
             feedback.Font = statusFont;
-            shell.Controls.Add(new FillContentPanel(workspace) { Margin = Padding.Empty }, 0, 2);
-            int width = layout == SqlBackupLayout.StackedCards || layout == SqlBackupLayout.SingleCard ? 776 : 900;
+            var viewport = new FillContentPanel(workspace) { Margin = Padding.Empty };
+            shell.Controls.Add(viewport, 0, 2);
+            shell.Controls.Add(feedback, 0, 3);
+            WrappedStatusLayout.Bind(shell, 3, feedback, statusHeight);
+            int width = useColumns ? 920 :
+                layout == SqlBackupLayout.StackedCards || layout == SqlBackupLayout.SingleCard ? 776 : 900;
             ClientSize = new Size(width, workspace.MinimumSize.Height + shell.Padding.Vertical + headerHeight + headerGap
-                + ModuleNavigation.ActionGap + footerHeight);
+                + statusHeight + ModuleNavigation.ActionGap + footerHeight);
 
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
             var close = ActionButton("Закрыть");
@@ -73,10 +87,21 @@ namespace ServiceTool
             CancelButton = close;
             ModuleNavigation.FooterWithHeight(footer, false, footerHeight, this.allowScheduling
                 ? new[] { create, review, close } : new[] { review, close });
-            shell.Controls.Add(footer, 0, 4);
+            shell.Controls.Add(footer, 0, 5);
+            footer.Layout += delegate
+            {
+                if (!IsHandleCreated) return;
+                int height = ModuleNavigation.PreferredFooterHeight(footer);
+                if (shell.RowStyles[5].Height != height) shell.RowStyles[5].Height = height;
+            };
+            viewport.Layout += delegate {
+                int inset = Math.Max(0, viewport.Width - viewport.ClientSize.Width);
+                if (footer.Padding.Right != inset) footer.Padding = new Padding(0, 0, inset, 0);
+            };
 
             scenario.Items.AddRange(new object[] { "Ежедневно", "По календарным датам" });
-            account.Items.AddRange(new object[] { "Без повышения прав", "С повышенными правами" });
+            account.Items.AddRange(useColumns ? new object[] { "Без повышения", "С повышением" } :
+                new object[] { "Без повышения прав", "С повышенными правами" });
             AddTimeValues(hour, 24, 23);
             AddTimeValues(minute, 60, 0);
             scenario.SelectedIndexChanged += delegate { UpdateDescriptions(); };
@@ -119,6 +144,10 @@ namespace ServiceTool
                 }
             };
             UpdateReview();
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96, 96);
+            PerformAutoScale();
+            ResumeLayout(true);
         }
 
         private static BufferedLayoutPanel Rows(params int[] heights)
@@ -148,10 +177,10 @@ namespace ServiceTool
             return table;
         }
 
-        private Control BuildWorkspace(SqlBackupLayout variant)
+        private Control BuildWorkspace(SqlBackupLayout variant, bool useColumns)
         {
             bool selected = variant == SqlBackupLayout.StackedCards;
-            int captionHeight = selected ? 32 : 24;
+            int captionHeight = selected ? 29 : 24;
             Func<string, Label> caption = text =>
             {
                 var label = Label(text);
@@ -163,7 +192,7 @@ namespace ServiceTool
             bool pairedDatabase = stacked || variant == SqlBackupLayout.SplitSchedule;
             bool separateDestination = variant == SqlBackupLayout.ScheduleSidebar;
 
-            var input = pairedDatabase ? Rows(30, captionHeight, 46, 10, captionHeight, 46) : Rows(30, 24, 92, 10, 24, 46, 10, 24, 46);
+            var input = pairedDatabase ? Rows(selected ? 22 : 30, captionHeight, 46, selected ? 4 : 10, captionHeight, 46) : Rows(30, 24, 92, 10, 24, 46, 10, 24, 46);
             input.Controls.Add(SectionTitle("База данных на объекте"), 0, 0);
             input.Controls.Add(caption("Папка с файлами базы данных:"), 0, 1);
             input.Controls.Add(PathRow(source, "Выбери папку с файлами базы данных", inlineFolders), 0, 2);
@@ -180,15 +209,22 @@ namespace ServiceTool
                 input.Controls.Add(database, 0, 8);
             }
 
-            var title = Rows(30);
+            var title = Rows(selected ? 22 : 30);
             title.Controls.Add(SectionTitle("Расписание резервного копирования"), 0, 0);
             bool inlineDestination = stacked || separateDestination;
             var target = Rows(captionHeight, inlineDestination ? 46 : 92);
             target.Controls.Add(caption("Папка для резервных копий:"), 0, 0);
             target.Controls.Add(PathRow(destination, "Выбери папку для резервных копий", inlineDestination), 0, 1);
-            var schedule = stacked ? Rows(captionHeight, 46, 42) : Rows(24, 46, 72, 24, 46);
+            var schedule = useColumns ? Rows(46, 38, 46) :
+                stacked ? Rows(captionHeight, 46, selected ? 27 : 42) : Rows(24, 46, 72, 24, 46);
             var time = TimeFields(selected ? ClockFieldWidth : 70);
-            if (stacked)
+            if (useColumns)
+            {
+                schedule.Controls.Add(Two(caption("Сценарий:"), scenario), 0, 0);
+                schedule.Controls.Add(scenarioHint, 0, 1);
+                schedule.Controls.Add(Two(caption("Время ежедневно:"), time, 2 * ClockFieldWidth + ClockSeparatorWidth), 0, 2);
+            }
+            else if (stacked)
             {
                 int clockWidth = selected ? 2 * ClockFieldWidth + ClockSeparatorWidth : 0;
                 schedule.Controls.Add(Two(caption("Сценарий копирования:"), caption("Время ежедневно:"), clockWidth), 0, 0);
@@ -204,13 +240,24 @@ namespace ServiceTool
                 schedule.Controls.Add(time, 0, 4);
             }
 
-            var runMode = Rows(variant == SqlBackupLayout.SplitSchedule ? new[] { 30, 24, 46, 48 } : new[] { captionHeight, 46, 48 });
-            if (selected) accountHint.Margin = new Padding(0, 8, 0, 0);
-            int offset = runMode.RowCount - 3;
-            if (offset > 0) runMode.Controls.Add(SectionTitle("Права запуска"), 0, 0);
-            runMode.Controls.Add(caption("Запуск задачи Windows:"), 0, offset);
-            runMode.Controls.Add(account, 0, offset + 1);
-            runMode.Controls.Add(accountHint, 0, offset + 2);
+            var runMode = useColumns ? Rows(46, 38) :
+                Rows(variant == SqlBackupLayout.SplitSchedule ? new[] { 30, 24, 46, 48 } : new[] { captionHeight, 46, selected ? 27 : 48 });
+            if (useColumns)
+            {
+                runMode.Controls.Add(Two(caption("Права задачи:"), account), 0, 0);
+                runMode.Controls.Add(accountHint, 0, 1);
+            }
+            else
+            {
+                int offset = runMode.RowCount - 3;
+                if (offset > 0) runMode.Controls.Add(SectionTitle("Права запуска"), 0, 0);
+                runMode.Controls.Add(caption("Запуск задачи Windows:"), 0, offset);
+                runMode.Controls.Add(account, 0, offset + 1);
+                runMode.Controls.Add(accountHint, 0, offset + 2);
+            }
+
+            if (useColumns)
+                return Beside(CardAround(Stack(input, target)), CardAround(Stack(title, schedule, runMode)));
 
             Control content;
             switch (variant)
@@ -219,7 +266,7 @@ namespace ServiceTool
                     content = Beside(CardAround(input), CardAround(Stack(title, target, schedule, runMode)));
                     break;
                 case SqlBackupLayout.StackedCards:
-                    content = Stack(CardAround(input), CardAround(Stack(title, target, schedule, runMode)));
+                    content = Stack(CardAround(input), CardAround(StackWithGap(2, title, target, schedule, runMode)));
                     break;
                 case SqlBackupLayout.SingleCard:
                     content = CardAround(Stack(input, title, target, schedule, runMode));
@@ -231,19 +278,16 @@ namespace ServiceTool
                     content = Beside(CardAround(Stack(input, target)), CardAround(Stack(title, schedule, runMode)), 57);
                     break;
             }
-            var status = Rows(30);
-            status.Controls.Add(feedback, 0, 0);
-            return Stack(content, status);
+            return content;
         }
 
         private Control TimeFields(int fieldWidth)
         {
-            var time = Pair(fieldWidth, fieldWidth);
+            var time = Pair(fieldWidth, 0);
             time.ColumnStyles.Insert(1, new ColumnStyle(SizeType.Absolute, ClockSeparatorWidth));
-            time.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            time.ColumnCount = 4;
+            time.ColumnCount = 3;
             time.Controls.Add(hour, 0, 0);
-            var separator = new Label { Text = ":", TextAlign = ContentAlignment.MiddleCenter,
+            var separator = new HoverFreeLabel { Text = ":", TextAlign = ContentAlignment.MiddleCenter,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, Margin = Padding.Empty, Height = hour.Height };
             hour.SizeChanged += delegate { separator.Height = hour.Height; };
             time.Controls.Add(separator, 1, 0);
@@ -259,9 +303,14 @@ namespace ServiceTool
 
         private static Control Stack(params Control[] groups)
         {
-            var heights = groups.SelectMany(control => new[] { ContentHeight(control), ModuleNavigation.ActionGap }).ToArray();
+            return StackWithGap(ModuleNavigation.ActionGap, groups);
+        }
+
+        private static Control StackWithGap(int gap, params Control[] groups)
+        {
+            var heights = groups.SelectMany(control => new[] { ContentHeight(control), gap }).ToArray();
             var stack = Rows(heights.Take(heights.Length - 1).ToArray());
-            stack.MinimumSize = new Size(0, heights.Sum() - ModuleNavigation.ActionGap);
+            stack.MinimumSize = new Size(0, heights.Sum() - gap);
             for (int i = 0; i < groups.Length; i++) stack.Controls.Add(groups[i], 0, 2 * i);
             return stack;
         }
@@ -365,12 +414,13 @@ namespace ServiceTool
 
         private void UpdateReview()
         {
-            review.Enabled = !saving && pendingRead == null && database.SelectedIndex >= 0 && destination.Text.Length != 0;
+            review.Enabled = !saving && !databaseReadVisible && database.SelectedIndex >= 0 && destination.Text.Length != 0;
             create.Enabled = review.Enabled && allowScheduling;
         }
 
         private void SetFeedback(string text, bool? success = null)
         {
+            if (feedback.Text != text) ApplicationJournal.Event("Бэкап базы данных", "backup.status", text, success.HasValue ? "success=" + success : null);
             feedback.Text = text;
             feedback.ForeColor = success.HasValue ? (success.Value ? colors.Good : colors.Danger) : colors.Muted;
         }
@@ -380,7 +430,9 @@ namespace ServiceTool
             if (pendingRead != null) pendingRead.Cancel();
             if (server.SelectedIndex < 0 || source.Text.Length == 0)
             {
-                database.Items.Clear();
+                pendingRead = null;
+                databaseReadVisible = false;
+                database.ReplaceChoices(Array.Empty<string>(), null);
                 database.Enabled = false;
                 SetFeedback("Выбери папку с файлами базы данных и экземпляр SQL Server.");
                 UpdateReview();
@@ -388,39 +440,52 @@ namespace ServiceTool
             }
             var request = new CancellationTokenSource();
             pendingRead = request;
-            database.Items.Clear();
-            database.Enabled = false;
-            UpdateReview();
-            SetFeedback("Читаем список баз…");
             string instance = server.Text, directory = source.Text;
-            try
+            using (new DelayedOperationFeedback(() =>
             {
-                var names = sampleDatabases
-                    ? new[] { "Bars_Демонстрация", "Bars_Учебная" }
-                    : await DatabaseNames(instance, directory, request.Token);
-                if (IsDisposed || request.IsCancellationRequested) return;
-                database.Items.AddRange(names);
-                database.Enabled = names.Length != 0;
-                if (names.Length > 0) database.SelectedIndex = 0;
-                SetFeedback(sampleDatabases ? "Тестовый режим. Базы из примера. Задача и файлы не создаются."
-                    : names.Length == 0 ? "В выбранной папке нет доступных баз этого экземпляра."
-                    : allowScheduling ? "Выбери базу данных и параметры расписания."
-                    : "Тестовый режим. Список прочитан из SQL Server.");
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception error)
+                if (IsDisposed || pendingRead != request || request.IsCancellationRequested) return;
+                databaseReadVisible = true;
+                database.Enabled = false;
+                UpdateReview();
+                SetFeedback("Читаем список баз…");
+            }))
             {
-                if (!IsDisposed && !request.IsCancellationRequested)
-                    SetFeedback("Не удалось получить список баз: " + error.GetBaseException().Message, false);
-            }
-            finally
-            {
-                if (pendingRead == request)
+                try
                 {
-                    pendingRead = null;
-                    if (!IsDisposed) UpdateReview();
+                    var names = sampleDatabases
+                        ? new[] { "Bars_Демонстрация", "Bars_Учебная" }
+                        : await DatabaseNames(instance, directory, request.Token);
+                    if (IsDisposed || request.IsCancellationRequested) return;
+                    string selected = names.Contains(database.Text) ? database.Text : names.FirstOrDefault();
+                    database.ReplaceChoices(names, selected);
+                    SetFeedback(sampleDatabases ? "Тестовый режим. Базы из примера. Задача и файлы не создаются."
+                        : names.Length == 0 ? "В выбранной папке нет доступных баз этого экземпляра."
+                        : allowScheduling ? "Выбери базу данных и параметры расписания."
+                        : "Тестовый режим. Список прочитан из SQL Server.");
                 }
-                request.Dispose();
+                catch (OperationCanceledException) { }
+                catch (Exception error)
+                {
+                    if (!IsDisposed && !request.IsCancellationRequested)
+                    {
+                        database.ReplaceChoices(Array.Empty<string>(), null);
+                        SetFeedback("Не удалось получить список баз: " + error.GetBaseException().Message, false);
+                    }
+                }
+                finally
+                {
+                    if (pendingRead == request)
+                    {
+                        pendingRead = null;
+                        databaseReadVisible = false;
+                        if (!IsDisposed)
+                        {
+                            database.Enabled = database.Items.Count != 0;
+                            UpdateReview();
+                        }
+                    }
+                    request.Dispose();
+                }
             }
         }
 
@@ -461,18 +526,20 @@ namespace ServiceTool
 
         private async Task Review()
         {
+            if (pendingRead != null || !review.Enabled) return;
             string summary = Summary();
             if (sampleDatabases)
             {
                 BrandMessageBox.Show(this, summary + "\r\n\r\nТестовый режим. Задача и файлы не создаются.", "Параметры резервного копирования");
                 return;
             }
-            string instance = server.Text, selected = database.Text;
+            string instance = server.Text, selected = database.Text, directory = source.Text;
             review.Enabled = false;
             try
             {
                 string details = await DescribeSource(instance, selected);
-                if (IsDisposed || saving || instance != server.Text || selected != database.Text) return;
+                if (IsDisposed || saving || pendingRead != null || instance != server.Text ||
+                    selected != database.Text || directory != source.Text) return;
                 summary += "\r\n\r\n" + details;
                 if (!allowScheduling) summary += "\r\n\r\nТестовый режим. Задача и файлы не создаются.";
                 BrandMessageBox.Show(this, summary, "Параметры резервного копирования");
@@ -512,7 +579,7 @@ namespace ServiceTool
 
         private async Task SaveSchedule()
         {
-            if (!create.Enabled) return;
+            if (pendingRead != null || !create.Enabled) return;
             var plan = new SqlBackupSchedule
             {
                 Server = server.Text, Database = database.Text, Source = source.Text, Destination = destination.Text,

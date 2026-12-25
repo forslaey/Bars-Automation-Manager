@@ -20,7 +20,24 @@ namespace ServiceTool
             return !String.IsNullOrWhiteSpace(value);
         }
 
+        internal static bool Verify(string value, string path = null, RSA verifier = null)
+        {
+            if (!IsValid(value)) return false;
+            string saved = Read(path, verifier, verifyPassword: true);
+            return saved != null && String.Equals(saved, value, StringComparison.Ordinal);
+        }
+
         internal static string Read(string path = null, RSA verifier = null, bool verifyPassword = false)
+        {
+            return ReadProtected(path, verifier, verifyPassword, false);
+        }
+
+        internal static string ReadCatalogPassword(string path = null, RSA verifier = null)
+        {
+            return ReadProtected(path, verifier, false, true);
+        }
+
+        private static string ReadProtected(string path, RSA verifier, bool verifyPassword, bool catalog)
         {
             byte[] plain = ReadBlob(path, Purpose);
             if (plain == null) return null;
@@ -31,7 +48,9 @@ namespace ServiceTool
                     string controlPath = reader.ReadString(), fingerprint = reader.ReadString(), value = reader.ReadString();
                     if (!System.IO.Path.IsPathRooted(controlPath) || !IsValid(value)) return null;
                     var control = WorkstationAuthorization.Load(controlPath, verifier);
-                    return control.Fingerprint == fingerprint && (!verifyPassword || control.Accepts(value)) ? value : null;
+                    if (control.Fingerprint != fingerprint) return null;
+                    if (catalog) return control.CatalogSecret(value);
+                    return !verifyPassword || control.Accepts(value) ? value : null;
                 }
             }
             catch (IOException) { return null; }

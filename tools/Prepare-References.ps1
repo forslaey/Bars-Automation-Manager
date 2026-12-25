@@ -3,8 +3,10 @@ param()
 $ErrorActionPreference = 'Stop'
 $taskProgramFiles = [Environment]::GetFolderPath('ProgramFilesX86')
 if ($taskProgramFiles) {
-    $taskInstalled = Join-Path $taskProgramFiles 'Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8'
-    if (Test-Path -LiteralPath (Join-Path $taskInstalled 'mscorlib.dll')) { Write-Output $taskInstalled; return }
+    foreach ($taskVersion in @('v4.8.1','v4.8')) {
+        $taskInstalled = Join-Path $taskProgramFiles ("Reference Assemblies\Microsoft\Framework\.NETFramework\" + $taskVersion)
+        if (Test-Path -LiteralPath (Join-Path $taskInstalled 'mscorlib.dll')) { Write-Output $taskInstalled; return }
+    }
 }
 $taskCache = Join-Path $env:LOCALAPPDATA 'BARS\BuildReferences\net48-1.0.3'
 $taskRef = Join-Path $taskCache 'build\.NETFramework\v4.8'

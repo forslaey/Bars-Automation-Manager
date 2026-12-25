@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.IO;
 using System.Security;
@@ -10,11 +10,21 @@ namespace ServiceTool
 {
     internal sealed class WorkstationPasswordDialog : BrandWindow
     {
+        internal static BrandMessageDialog ControlChoice(ThemePalette palette)
+        {
+            var dialog = new BrandMessageDialog("Найдены два файла service.dtk. Выбери папку с нужным файлом. Менеджер проверит его подпись перед входом.",
+                "Выбор service.dtk", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3, palette);
+            dialog.SetButtonText(DialogResult.Yes, "Выбранная папка");
+            dialog.SetButtonText(DialogResult.No, "_barsmanager");
+            using (var g = dialog.CreateGraphics())
+                dialog.ClientSize = new Size(dialog.ClientSize.Width, Math.Max(dialog.ClientSize.Height, (int)Math.Ceiling(225 * g.DpiY / 96f)));
+            return dialog;
+        }
         internal WorkstationPasswordDialog(ThemePalette palette, bool requireAccess = false, string storage = null,
             WorkstationAuthorization control = null, RSA verifier = null)
         {
             Text = "Первичная настройка объекта";
-            ClientSize = new Size(552, 254);
+            ClientSize = new Size(580, 254);
             Padding = new Padding(8);
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -52,7 +62,7 @@ namespace ServiceTool
             var status = Label("", palette.Muted);
             layout.Controls.Add(status, 0, 3);
             var choose = Button("Выбрать папку", palette);
-            var save = Button("Сохранить", palette, primary: true);
+            var save = Button("Получить доступ", palette, primary: true);
             var close = Button("Закрыть", palette);
             close.DialogResult = DialogResult.Cancel;
             var actions = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
@@ -66,13 +76,12 @@ namespace ServiceTool
             Action showControlStatus = delegate
             {
                 status.ForeColor = control == null ? palette.Danger : palette.Muted;
-                status.Text = control == null ? "Выбери папку комплекта с подписанным _barsmanager\\service.dtk." :
+                status.Text = control == null ? "Выбери папку с подписанным service.dtk или корень комплекта." :
                     saved ? "Пароль сохранён для этой учётной записи." : "Подпись контрольного файла подтверждена.";
             };
             showControlStatus();
             Action update = delegate
             {
-                save.Text = requireAccess && saved ? "Открыть менеджер" : "Сохранить";
                 save.Enabled = !busy && control != null && (requireAccess && saved || WorkstationMasterPassword.IsValid(password.Text));
                 password.Enabled = !busy && control != null && !(requireAccess && saved);
                 close.Enabled = choose.Enabled = !busy;
@@ -80,14 +89,22 @@ namespace ServiceTool
             password.TextChanged += delegate { update(); };
             choose.Click += delegate
             {
-                using (var picker = new BrandPathDialog("Выбери папку комплекта", BundleFolders.DefaultRoot, null, null, null,
+                using (var picker = new BrandPathDialog("Выбери папку комплекта", control == null ? BundleFolders.PickerStart() : Path.GetDirectoryName(control.Path), null, null, null,
                     true, false, false))
                 {
                     picker.SetTheme(palette.Dark, false);
-                    if (picker.ShowDialog(this) != DialogResult.OK) return;
+                    if (ScopedDialogs.Show(this, picker) != DialogResult.OK) return;
                     try
                     {
-                        control = WorkstationAuthorization.Load(WorkstationAuthorization.FileIn(picker.SelectedPath), verifier);
+                        string selected = picker.SelectedPath;
+                        if (WorkstationAuthorization.HasConflict(selected))
+                        {
+                            DialogResult choice;
+                            using (var dialog = ControlChoice(palette)) choice = ScopedDialogs.Show(this, dialog);
+                            if (choice != DialogResult.Yes && choice != DialogResult.No) return;
+                            if (choice == DialogResult.No) selected = Path.Combine(selected, "_barsmanager");
+                        }
+                        control = WorkstationAuthorization.Load(WorkstationAuthorization.FileIn(selected), verifier);
                         saved = false;
                         password.Clear();
                         showControlStatus();
@@ -100,7 +117,7 @@ namespace ServiceTool
                         saved = false;
                         status.ForeColor = palette.Danger;
                         status.Text = error is FileNotFoundException || error is DirectoryNotFoundException
-                            ? "В выбранной папке нет _barsmanager\\service.dtk."
+                            ? "Файл service.dtk не найден в папке или в её подпапке _barsmanager."
                             : "Не удалось подтвердить подпись контрольного файла.";
                     }
                 }
@@ -117,6 +134,7 @@ namespace ServiceTool
                     return;
                 }
                 string entered = password.Text;
+                bool granted = false;
                 busy = true;
                 status.ForeColor = palette.Muted;
                 status.Text = "Проверяем пароль…";
@@ -131,8 +149,7 @@ namespace ServiceTool
                     }
                     saved = true;
                     password.Clear();
-                    status.ForeColor = palette.Good;
-                    status.Text = "Пароль сохранён.";
+                    granted = true;
                 }
                 catch (Exception error)
                 {
@@ -142,6 +159,7 @@ namespace ServiceTool
                     status.Text = "Не удалось сохранить пароль в Windows.";
                 }
                 finally { busy = false; update(); if (password.Enabled) password.Focus(); }
+                if (granted) { DialogResult = DialogResult.OK; Close(); }
             };
             FormClosing += (sender, args) => { if (busy) args.Cancel = true; };
             AcceptButton = save;

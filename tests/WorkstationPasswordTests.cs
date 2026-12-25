@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Data.SqlClient;
 using System.Drawing;
 using System.IO;
@@ -50,7 +50,23 @@ namespace ServiceTool
             verifier.ImportParameters(signer.ExportParameters(false));
             byte[] controlFile = WorkstationAuthorization.Issue(TestPassword, signer);
             File.WriteAllBytes(controlPath, controlFile);
+            Check(WorkstationAuthorization.FileIn(Path.GetDirectoryName(controlPath)) == controlPath, "Direct selection of _barsmanager");
+            var flat = Path.Combine(root, "flat");
+            Directory.CreateDirectory(flat);
+            string direct = Path.Combine(flat, "service.dtk");
+            File.Copy(controlPath, direct);
+            Check(WorkstationAuthorization.Load(WorkstationAuthorization.FileIn(flat), verifier).Path == direct, "Signed control in arbitrary folder");
+            string history = Path.Combine(root, "history.txt");
+            BrandPathDialog.RememberDirectory(history, flat);
+            Check(BrandPathDialog.RememberedDirectory(history) == flat, "Picker remembers confirmed directory");
+            File.Delete(direct);
+            Directory.Delete(flat);
+            Check(BrandPathDialog.RememberedDirectory(history) == null, "Removed folder does not block picker");
             var control = WorkstationAuthorization.Load(controlPath, verifier);
+            Check(WorkstationMasterPassword.Save(TestPassword, control, profile, verifier), "Save unified module credential");
+            Check(WorkstationMasterPassword.Verify(TestPassword, profile, verifier), "Unified credential accepts master password");
+            Check(!WorkstationMasterPassword.Verify(NextPassword, profile, verifier), "Unified credential rejects a different module password");
+            File.Delete(profile);
             Reject(() => WorkstationAuthorization.Load(controlPath));
             Check(WorkstationMasterPassword.Read(profile, verifier) == null &&
                 !WorkstationMasterPassword.Save(TestPassword, null, profile), "A fresh profile with no trusted control file cannot save a credential.");
@@ -71,7 +87,7 @@ namespace ServiceTool
                     var layout = frame.Controls.OfType<TableLayoutPanel>().Single();
                     var actions = layout.GetControlFromPosition(0, 4).Controls[0];
                     var input = layout.GetControlFromPosition(0, 2).Controls.OfType<TextBox>().Single();
-                    var save = actions.Controls.OfType<Button>().Single(button => button.Text == "Сохранить");
+                    var save = actions.Controls.OfType<Button>().Single(button => button.Text == "Получить доступ");
                     var choose = actions.Controls.OfType<Button>().Single(button => button.Text == "Выбрать папку");
                     var dismiss = actions.Controls.OfType<Button>().Single(button => button.Text == "Закрыть");
                     Check(input.UseSystemPasswordChar && !save.Enabled && choose.Enabled, "Password starts masked and the folder picker is available.");
@@ -82,20 +98,12 @@ namespace ServiceTool
                         dismiss.Right == actions.ClientSize.Width,
                         "All three buttons have the same size and share one aligned row.");
                     var status = (Label)layout.GetControlFromPosition(0, 3);
-                    if (!dark)
-                    {
                         input.Text = NextPassword;
                         save.PerformClick();
                         WaitFor(() => status.Text.Contains("не подходит") && input.Enabled);
-                        Check(credential() == null && dialog.DialogResult == DialogResult.None,
+                        Check(credential() == null && dialog.Visible && dialog.DialogResult == DialogResult.None,
                             "Wrong password never reaches the protected store or module default.");
                         ConfigureSql(root, credential, false);
-                    }
-                    input.Text = TestPassword;
-                    save.PerformClick();
-                    WaitFor(() => status.Text == "Пароль сохранён." && choose.Enabled);
-                    Check(dialog.Visible && input.TextLength == 0 && dismiss.Text == "Закрыть",
-                        "Saving clears the password field and leaves the next action available.");
                     for (int step = 0; step < 20; step++) { Application.DoEvents(); Thread.Sleep(10); }
                     CheckMatchesPalette((BrandButton)save, Color.FromArgb(21, 92, 85), Color.FromArgb(255, 195, 134));
                     CheckMatchesPalette((BrandButton)choose, Color.FromArgb(21, 92, 85), Color.FromArgb(255, 195, 134));
@@ -111,9 +119,12 @@ namespace ServiceTool
                         dialog.DrawToBitmap(image, new Rectangle(Point.Empty, image.Size));
                         image.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, dark ? "object-settings-dark.png" : "object-settings-light.png"));
                     }
-                    Check(save.Text == "Открыть менеджер", "The startup action is offered after verified saving.");
+                    Check(save.Text == "Получить доступ", "One stable access action, no second open-manager step.");
+                    input.Text = TestPassword;
                     save.PerformClick();
-                    Check(dialog.DialogResult == DialogResult.OK, "Only verified credentials may open the manager.");
+                    Check(!save.Enabled && !choose.Enabled, "Repeated submit and folder changes are blocked during verification.");
+                    WaitFor(() => dialog.DialogResult == DialogResult.OK && !dialog.Visible);
+                    Check(input.TextLength == 0, "Successful access clears the input and immediately closes the dialog.");
                 }
                 Check(WorkstationMasterPassword.Read(profile, verifier, verifyPassword: true) == TestPassword,
                     "Offline startup validates the saved password against the signed control.");
@@ -140,7 +151,7 @@ namespace ServiceTool
             Color? end;
             button.ResolveColors(out fill, out text, out edge, out end);
             Check(fill == expectedFill && text.ToArgb() == expectedText.ToArgb() && end.HasValue,
-                "The button uses the same role palette in both themes.");
+                "Role palette: " + button.Text + "; enabled=" + button.Enabled + "; fill=" + fill + "; text=" + text);
         }
 
         private static void ConfigureSql(string root, Func<string> credential, bool valid)
@@ -248,6 +259,7 @@ namespace ServiceTool
         [STAThread]
         private static int Main()
         {
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
             Application.EnableVisualStyles();
             string root = Path.Combine(Path.GetTempPath(), "bars-password-test-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);

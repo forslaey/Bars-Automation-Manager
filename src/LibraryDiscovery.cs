@@ -50,39 +50,110 @@ namespace ServiceTool
             string root = LibrarySource.NormalizeRoot(selected);
             var result = new List<LibraryPackage>();
             var next = new Dictionary<string, DiscoveryEntry>(StringComparer.OrdinalIgnoreCase);
-            byte[] hashBuffer = null;
+            var files = Files(root, warning, cancelled).ToArray();
+            var entries = new DiscoveryEntry[files.Length];
+            var notices = new List<string>[files.Length];
+            var work = new List<int>();
             Dictionary<string, DiscoveryEntry> previous;
             lock (cacheGate) previous = metadata;
-            foreach (string file in Files(root, warning, cancelled))
+            for (int i = 0; i < files.Length; i++)
             {
                 LibraryCancellation.Check(cancelled);
+                string file = files[i];
+                string relative = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
                 try
                 {
-                    string relative = file.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length + 1);
                     var info = new FileInfo(file);
-                    DiscoveryEntry entry;
-                    if (!previous.TryGetValue(file, out entry) || !entry.Matches(info, relative))
+                    DiscoveryEntry cached;
+                    if (previous.TryGetValue(file, out cached) && cached.Matches(info, relative))
+                        entries[i] = cached;
+                    else
                     {
-                        var packages = new List<LibraryPackage>();
-                        var candidate = new DiscoveryEntry(info, relative);
-                        ReadPackages(file, relative, packages, progress, cancelled, warning, ref hashBuffer);
-                        if (packages.Count == 0) continue;
-                        info.Refresh();
-                        if (!candidate.Matches(info, relative)) throw new IOException("Файл изменился во время чтения.");
-                        candidate.Packages = packages.ToArray();
-                        entry = candidate;
+                        entries[i] = new DiscoveryEntry(info, relative);
+                        work.Add(i);
                     }
-                    next[file] = entry;
-                    result.AddRange(entry.Packages.Select(package => package.Copy()));
                 }
                 catch (IOException error) { warning("Не удалось прочитать пакет " + file + ". " + error.Message); }
                 catch (UnauthorizedAccessException error) { warning("Нет доступа к пакету " + file + ". " + error.Message); }
             }
+
+            // Only independent reads. The install queue and the published catalog remain ordered.
+            var inherited = LibraryCancellation.Current;
+            object messages = new object();
+            Action<string> notify = message => { lock (messages) progress(message); };
+            var pending = work.OrderByDescending(i => entries[i].Size).ToArray();
+            int lanes = ReadLanes(root, 4);
+            var waiting = PerformanceTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+            Action<int> read = i =>
+            {
+                var old = LibraryCancellation.Current;
+                LibraryCancellation.Current = inherited;
+                try
+                {
+                    LibraryCancellation.Check(cancelled);
+                    if (waiting != null) PerformanceTrace.Duration("libraries.discovery.queue", waiting.ElapsedMilliseconds);
+                    string file = files[i];
+                    var candidate = entries[i];
+                    var packages = new List<LibraryPackage>();
+                    var warnings = notices[i] = new List<string>();
+                    byte[] buffer = null;
+                    try
+                    {
+                        ReadPackages(file, candidate.Relative, packages, notify, cancelled, warnings.Add, ref buffer);
+                        if (!candidate.Matches(new FileInfo(file), candidate.Relative))
+                            throw new IOException("Файл изменился во время чтения.");
+                        if (packages.Count != 0) candidate.Packages = packages.ToArray();
+                    }
+                    catch (IOException error) { warnings.Add("Не удалось прочитать пакет " + file + ". " + error.Message); }
+                    catch (UnauthorizedAccessException error) { warnings.Add("Нет доступа к пакету " + file + ". " + error.Message); }
+                }
+                finally { LibraryCancellation.Current = old; }
+            };
+            if (lanes == 1 || pending.Length < 2)
+            {
+                foreach (int i in pending) read(i);
+            }
+            else
+            {
+                try
+                {
+                    System.Threading.Tasks.Parallel.ForEach(pending,
+                        new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = lanes }, read);
+                }
+                catch (AggregateException failure)
+                {
+                    LibraryCancellation.Check(cancelled);
+                    var errors = failure.Flatten().InnerExceptions;
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(
+                        errors.FirstOrDefault(e => !(e is OperationCanceledException)) ?? errors[0]).Throw();
+                    throw;
+                }
+            }
+            for (int i = 0; i < entries.Length; i++)
+            {
+                if (notices[i] != null) foreach (string message in notices[i]) warning(message);
+                var entry = entries[i];
+                if (entry == null || entry.Packages == null) continue;
+                next[files[i]] = entry;
+                result.AddRange(entry.Packages.Select(package => package.Copy()));
+            }
             LibraryCancellation.Check(cancelled);
             lock (cacheGate) metadata = next;
             // Keep multiple major/minor families; prefer newest patch for the same runtime family/architecture.
-            return result.GroupBy(p => p.Id).Select(g => g.OrderByDescending(p => LibraryDevExpress.ArchivePriority(p))
+            return result.Where(LibraryCatalog.Supports).GroupBy(p => p.Id).Select(g => g.OrderByDescending(p => LibraryDevExpress.ArchivePriority(p))
                 .ThenByDescending(p => Numeric(p.Version)).First()).OrderBy(p => p.Order).ToList();
+        }
+        internal static int ReadLanes(string folder, int limit)
+        {
+            if (Environment.ProcessorCount < 2 || folder.StartsWith(@"\\", StringComparison.Ordinal)) return 1;
+            try
+            {
+                if (new DriveInfo(Path.GetPathRoot(folder)).DriveType != DriveType.Fixed) return 1;
+            }
+            catch (IOException) { return 1; }
+            catch (UnauthorizedAccessException) { return 1; }
+            catch (ArgumentException) { return 1; }
+            return Math.Min(limit, Environment.ProcessorCount);
         }
         private static readonly object cacheGate = new object();
         private static Dictionary<string, DiscoveryEntry> metadata = new Dictionary<string, DiscoveryEntry>(StringComparer.OrdinalIgnoreCase);
@@ -91,6 +162,8 @@ namespace ServiceTool
             private readonly long length;
             private readonly DateTime written, created;
             private readonly string relative;
+            internal long Size { get { return length; } }
+            internal string Relative { get { return relative; } }
             internal LibraryPackage[] Packages;
             internal DiscoveryEntry(FileInfo info, string relative)
             {
@@ -111,7 +184,11 @@ namespace ServiceTool
             if (buffer == null) buffer = new byte[65536];
             using (PerformanceTrace.Begin("libraries.discovery.sha256"))
             using (var input = File.OpenRead(file))
-                return LibraryCancellation.Hash(input, cancelled, buffer);
+            {
+                string digest = LibraryCancellation.Hash(input, cancelled, buffer);
+                if (PerformanceTrace.Enabled) PerformanceTrace.Mark("libraries.discovery.bytes=" + input.Position);
+                return digest;
+            }
         }
 
         private static void ReadPackages(string file, string relative, List<LibraryPackage> result, Action<string> progress,

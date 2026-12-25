@@ -57,10 +57,12 @@ namespace ServiceTool
             return result.GroupBy(package=>package.Id).Select(group =>
             {
                 var app = SoftwareCatalog.Find(group.Key);
-                return group.FirstOrDefault(package => String.Equals(package.File, app.ArchiveName, StringComparison.OrdinalIgnoreCase)) ??
-                    group.Where(package => app.IsVersionedArchive(package.File))
-                        .OrderByDescending(package => app.ArchiveVersion(package.File)).FirstOrDefault() ??
-                    SoftwareSources.Best(group,group.Key);
+                return group.OrderByDescending(package => {
+                    var namedVersion=app.ArchiveVersion(package.File);
+                    return LibraryVersions.Number(package.Version!="0.0" || namedVersion==null ? package.Version : namedVersion.ToString());
+                })
+                    .ThenByDescending(package => String.Equals(package.File,app.ArchiveName,StringComparison.OrdinalIgnoreCase))
+                    .ThenByDescending(package => Path.GetExtension(package.File).Equals(".7z",StringComparison.OrdinalIgnoreCase)).First();
             }).ToArray();
         }
 
@@ -79,6 +81,7 @@ namespace ServiceTool
             {
                 var existing = SoftwareCatalog.Describe(app.Id, destination, "Локальный _Soft");
                 SoftwareTrust.Verify(existing, false);
+                InstallerRetention.CleanupServiceSoftware(existing,folder,log);
                 return existing;
             }
             Directory.CreateDirectory(folder);
@@ -96,8 +99,19 @@ namespace ServiceTool
                     if (!String.Equals(package.Sha256, remote.Sha256, StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException("Скачанный архив отличается от записи на Яндекс Диске.");
                     lock (BundlePublication.Gate)
+                    {
+                        foreach(string local in Directory.EnumerateFiles(folder))
+                        {
+                            if(SoftwareCatalog.FindServicePackage(Path.GetFileName(local))!=app) continue;
+                            ToolsDeployment.SafePath(local);
+                            var old=SoftwareCatalog.Describe(app.Id,local,"Локальный комплект");
+                            if(old.Architecture==package.Architecture && SoftwareCatalog.Compare(old.Version,package.Version)>0)
+                                throw new IOException("В комплекте уже есть более новая версия "+app.Name+".");
+                        }
                         BundlePublication.Publish(staged, destination, previous, token, null);
-                    package.File = destination;
+                        package.File = destination;
+                        InstallerRetention.CleanupServiceSoftware(package,folder,log);
+                    }
                     log("Установщик сохранён: " + destination);
                     return package;
                 }

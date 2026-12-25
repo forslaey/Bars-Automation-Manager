@@ -217,12 +217,17 @@ namespace ServiceTool
                         throw new IOException("Папка "+installed+" уже занята другим набором. Выбери другой путь распаковки.");
                     CollectSettings(incoming,installed,Path.Combine(stage,tool.Directory),excluded,settings,cancelled);
                 }
-                long[] work = {0,1+(Directory.Exists(target)?CountWork(target,replaced):0)+
-                    tools.Sum(tool=>CountWork(Path.Combine(source,tool.Directory),excluded))+settings.Count};
-                if (Directory.Exists(target)) CopyTree(target, stage, progress, cancelled,work,replaced);
-                foreach (var tool in tools)
+                progress("Подготавливаем список файлов…");
+                var existing = Directory.Exists(target) ? new CopyPlan(target, stage, replaced, cancelled) : null;
+                var incomingPlans = tools.Select(tool => new CopyPlan(Path.Combine(source, tool.Directory),
+                    Path.Combine(stage, tool.Directory), excluded, cancelled)).ToArray();
+                long[] work = { 0, 1 + (existing == null ? 0 : existing.Count) + incomingPlans.Sum(plan => plan.Count) + settings.Count };
+                var buffer = new byte[1024 * 1024];
+                if (existing != null) existing.Copy(progress, cancelled, work, buffer);
+                for (int i = 0; i < tools.Count; i++)
                 {
-                    CopyTree(Path.Combine(source, tool.Directory), Path.Combine(stage, tool.Directory), progress, cancelled,work,excluded);
+                    BarsTool tool = tools[i];
+                    incomingPlans[i].Copy(progress, cancelled, work, buffer);
                     string stagedTool=Path.Combine(stage,tool.Directory);
                     string marker=Path.Combine(stagedTool,".bars-utility");
                     if(File.Exists(marker))File.SetAttributes(marker,FileAttributes.Normal);
@@ -239,8 +244,11 @@ namespace ServiceTool
                     File.SetAttributes(stagedTool, File.GetAttributes(stagedTool) | FileAttributes.ReadOnly);
                 }
                 foreach (var setting in settings)
-                    CopyFile(setting[0],setting[1],progress,cancelled,work);
+                    CopyFile(setting[0], setting[1], progress, cancelled, work, buffer);
                 LibraryCancellation.Check(cancelled);
+                if (existing != null) existing.CheckDirectories(cancelled);
+                else if (Directory.Exists(target)) throw new IOException("Целевая папка появилась во время копирования. Повтори операцию.");
+                SafePath(target);
                 if (Directory.Exists(target)) { Directory.Move(target, backup); moved = true; }
                 try { Directory.Move(stage, target); published = true; }
                 catch { if (moved && !Directory.Exists(target)) Directory.Move(backup, target); throw; }
@@ -287,30 +295,76 @@ namespace ServiceTool
                 CollectSettings(child,Path.Combine(old,name),Path.Combine(stage,name),excluded,settings,cancelled);
             }
         }
-        private static long CountWork(string source,ISet<string> excluded=null){if(excluded!=null&&excluded.Contains(source))return 0;SafePath(source);long count=Directory.GetFiles(source).Count(file=>excluded==null||!excluded.Contains(file));foreach(string child in Directory.GetDirectories(source))count+=CountWork(child,excluded);return count;}
-        private static void FileProcessed(long[] work,string file,Action<string> progress){if(work!=null)progress("BARS_FRACTION|"+(++work[0])+"|"+work[1]+"|Обработан файл: "+Path.GetFileName(file));}
-        private static void CopyTree(string source, string target, Action<string> progress, Func<bool> cancelled,long[] work,ISet<string> excluded)
+        private sealed class CopyPlan
         {
-            LibraryCancellation.Check(cancelled); if(excluded.Contains(source))return;SafePath(source); Directory.CreateDirectory(target);
-            foreach (string file in Directory.GetFiles(source))
-                if(!excluded.Contains(file))CopyFile(file,Path.Combine(target,Path.GetFileName(file)),progress,cancelled,work);
-            foreach (string directory in Directory.GetDirectories(source)) CopyTree(directory, Path.Combine(target, Path.GetFileName(directory)),progress,cancelled,work,excluded);
+            private readonly string origin, destination;
+            private readonly List<KeyValuePair<string, DateTime>> directories = new List<KeyValuePair<string, DateTime>>();
+            private readonly List<string> files = new List<string>();
+            internal long Count { get { return files.Count; } }
+
+            internal CopyPlan(string source, string destination, ISet<string> excluded, Func<bool> cancelled)
+            {
+                origin = Path.GetFullPath(source).TrimEnd(Path.DirectorySeparatorChar);
+                this.destination = destination;
+                Collect(origin, excluded, cancelled);
+            }
+
+            private void Collect(string directory, ISet<string> excluded, Func<bool> cancelled)
+            {
+                LibraryCancellation.Check(cancelled);
+                if (excluded.Contains(directory)) return;
+                SafePath(directory);
+                directories.Add(new KeyValuePair<string, DateTime>(directory, Directory.GetLastWriteTimeUtc(directory)));
+                foreach (string file in Directory.EnumerateFiles(directory))
+                {
+                    LibraryCancellation.Check(cancelled);
+                    if (!excluded.Contains(file)) files.Add(file);
+                }
+                foreach (string child in Directory.EnumerateDirectories(directory)) Collect(child, excluded, cancelled);
+            }
+
+            internal void CheckDirectories(Func<bool> cancelled)
+            {
+                foreach (var directory in directories)
+                {
+                    LibraryCancellation.Check(cancelled);
+                    SafePath(directory.Key);
+                    if (!Directory.Exists(directory.Key) || Directory.GetLastWriteTimeUtc(directory.Key) != directory.Value)
+                        throw new IOException("Содержимое папки изменилось при копировании. Повтори операцию: " + directory.Key);
+                }
+            }
+
+            internal void Copy(Action<string> progress, Func<bool> cancelled, long[] work, byte[] buffer)
+            {
+                foreach (var directory in directories)
+                {
+                    LibraryCancellation.Check(cancelled);
+                    SafePath(directory.Key);
+                    Directory.CreateDirectory(destination + directory.Key.Substring(origin.Length));
+                }
+                foreach (string file in files)
+                    CopyFile(file, destination + file.Substring(origin.Length), progress, cancelled, work, buffer);
+            }
         }
-        private static void CopyFile(string file,string destination,Action<string> progress,Func<bool> cancelled,long[] work)
+
+        private static void CopyFile(string file, string destination, Action<string> progress, Func<bool> cancelled, long[] work, byte[] buffer)
         {
             LibraryCancellation.Check(cancelled);
             SafePath(file);
             progress("Копируем: " + Path.GetFileName(file));
-            if(File.Exists(destination))File.SetAttributes(destination,FileAttributes.Normal);
-            using(var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read))
-            using(var output=new FileStream(destination,FileMode.Create,FileAccess.Write,FileShare.None))
+            if (File.Exists(destination)) File.SetAttributes(destination, FileAttributes.Normal);
+            using (var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                byte[] buffer=new byte[1024*1024];
                 int count;
-                while((count=input.Read(buffer,0,buffer.Length))>0){LibraryCancellation.Check(cancelled);output.Write(buffer,0,count);}
+                while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    LibraryCancellation.Check(cancelled);
+                    output.Write(buffer, 0, count);
+                }
                 output.Flush(true);
             }
-            FileProcessed(work,file,progress);
+            progress("BARS_FRACTION|" + (++work[0]) + "|" + work[1] + "|Обработан файл: " + Path.GetFileName(file));
         }
         private static void DeleteStage(string directory)
         {

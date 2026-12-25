@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,6 +19,55 @@ namespace ServiceTool
         private static void WritePid(string path) { File.WriteAllText(path+".tmp",Process.GetCurrentProcess().Id.ToString());File.Move(path+".tmp",path); }
         private static bool Alive(int pid) { try { using(var p=Process.GetProcessById(pid)) return !p.HasExited; } catch(ArgumentException){return false;} }
         private static void Clean(string marker) { if(File.Exists(marker)) { int pid; if(Int32.TryParse(File.ReadAllText(marker),out pid) && Alive(pid)) using(var p=Process.GetProcessById(pid)){p.Kill();p.WaitForExit(3000);} } }
+        private sealed class OnePassStream : MemoryStream
+        {
+            internal int BytesRead;
+            internal OnePassStream(byte[] data) : base(data) { }
+            public override bool CanSeek { get { return false; } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int read = base.Read(buffer, offset, count);
+                BytesRead += read;
+                return read;
+            }
+        }
+
+        private static void Staging()
+        {
+            var bytes = new byte[200000];
+            new Random(17).NextBytes(bytes);
+            var package = new LibraryPackage { RelativePath = "inert.exe" };
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                package.Sha256 = BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
+            using (var source = new OnePassStream(bytes))
+            using (var stage = new MemoryStream())
+            {
+                LibrarySource.CopyVerified(source, stage, package);
+                Check(source.BytesRead == bytes.Length && stage.ToArray().SequenceEqual(bytes), "Staging hashes the bytes copied and reads the source only once");
+                stage.Position = 0;
+                LibrarySource.VerifyStream(stage, package);
+            }
+            using (var source = new OnePassStream(bytes))
+            using (var stage = new MemoryStream())
+            {
+                bool cancelled = false;
+                try { LibrarySource.CopyVerified(source, stage, package, () => stage.Length > 0); }
+                catch (OperationCanceledException) { cancelled = true; }
+                Check(cancelled && source.BytesRead == stage.Length && stage.Length < bytes.Length, "Cancellation interrupts staging before reading the rest of the installer");
+            }
+            bytes[0] ^= 0x80;
+            using (var source = new OnePassStream(bytes))
+            using (var stage = new MemoryStream())
+            {
+                bool rejected = false;
+                try { LibrarySource.CopyVerified(source, stage, package); }
+                catch (InvalidDataException) { rejected = true; }
+                Check(rejected, "Altered source cannot pass staging verification");
+            }
+        }
+
         [STAThread] public static int Main(string[] args)
         {
             if(args.Length==2 && args[0]=="--child") { WritePid(args[1]);Thread.Sleep(60000);return 0; }
@@ -37,6 +87,7 @@ namespace ServiceTool
                     bool hashCancelled=false;try{LibraryCancellation.Hash(memory,()=>memory.Position>0);}catch(OperationCanceledException){hashCancelled=true;}
                     Check(hashCancelled && memory.Position<memory.Length,"Source verification cancels between blocks before reading entire file");
                 }
+                Staging();
                 string name="BARS.Library."+Guid.NewGuid().ToString("N");
                 using(var signal=LibraryCancellation.Create(name))
                 using(var reader=EventWaitHandle.OpenExisting(LibraryCancellation.EventName(name),EventWaitHandleRights.Synchronize))

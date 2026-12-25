@@ -50,49 +50,76 @@ namespace ServiceTool
             return files;
         }
 
-        internal static string Preview(Form owner, ThemePalette colors, string[] files, Func<string, Task<string>> applyProfiles)
+        internal static string Preview(Form owner, ThemePalette colors, string[] files)
         {
             var area = Screen.FromControl(owner).WorkingArea;
-            FormWindowState originalState = owner.WindowState;
             Type shellType = Type.GetTypeFromProgID("Shell.Application", true);
             object shell = Activator.CreateInstance(shellType);
-            bool minimized = false;
             try
             {
                 using (var desktop = new DesktopWallpaperSession())
-                using (var dialog = new WallpaperPreviewForm(colors, area, files, desktop.Show, desktop.Commit, applyProfiles))
+                using (var dialog = new WallpaperPreviewForm(colors, area, files, desktop.Show, desktop.Commit))
                 {
-                    shellType.InvokeMember("MinimizeAll", BindingFlags.InvokeMethod, null, shell, null);
-                    minimized = true;
-                    owner.WindowState = FormWindowState.Minimized;
-                    try { dialog.ShowDialog(); }
-                    finally
-                    {
-                        if (!dialog.Saved)
+                    ShowDesktopPreview(owner, dialog,
+                        () => shellType.InvokeMember("MinimizeAll", BindingFlags.InvokeMethod, null, shell, null),
+                        () => shellType.InvokeMember("UndoMinimizeALL", BindingFlags.InvokeMethod, null, shell, null),
+                        () =>
                         {
+                            if (dialog.Saved) return;
                             try { desktop.Restore(); }
                             catch { dialog.KeepPreviewFiles(); throw; }
-                        }
-                    }
-                    return dialog.Warning;
+                        });
+                    return dialog.SavedPath;
                 }
+            }
+            finally { Marshal.FinalReleaseComObject(shell); }
+        }
+
+        internal static void ShowDesktopPreview(Form owner, Form dialog, Action minimize, Action restoreWindows, Action restoreWallpaper)
+        {
+            // Hide the manager's windows before asking Explorer to minimize other apps.
+            // That keeps our windows out of Explorer's minimize/restore sequence.
+            var hidden = Application.OpenForms.Cast<Form>()
+                .Where(form => form != owner && form != dialog && form.Visible && !form.IsDisposed &&
+                    form.WindowState != FormWindowState.Minimized).ToArray();
+            bool ownerWasVisible = owner.Visible;
+            bool shellMinimized = false, restored = false;
+            Exception restoreError = null;
+            Action restore = delegate
+            {
+                if (restored) return;
+                restored = true;
+                try { restoreWallpaper(); }
+                catch (Exception error) { restoreError = error; }
+                try { if (shellMinimized) restoreWindows(); }
+                catch (Exception error) { if (restoreError == null) restoreError = error; }
+                finally
+                {
+                    foreach (var form in hidden)
+                        if (!form.IsDisposed && !form.Disposing && !form.Visible) form.Show();
+                    if (ownerWasVisible && !owner.IsDisposed && !owner.Disposing && !owner.Visible) owner.Show();
+                }
+            };
+            FormClosingEventHandler closing = (sender, args) =>
+            {
+                if (!args.Cancel) restore();
+            };
+            dialog.FormClosing += closing;
+            try
+            {
+                foreach (var form in hidden) form.Hide();
+                if (ownerWasVisible) owner.Hide();
+                minimize();
+                shellMinimized = true;
+                dialog.ShowDialog(owner);
             }
             finally
             {
-                try
-                {
-                    if (minimized) shellType.InvokeMember("UndoMinimizeALL", BindingFlags.InvokeMethod, null, shell, null);
-                }
-                finally
-                {
-                    Marshal.FinalReleaseComObject(shell);
-                    if (!owner.IsDisposed)
-                    {
-                        owner.WindowState = originalState;
-                        if (owner.Visible) owner.Activate();
-                    }
-                }
+                dialog.FormClosing -= closing;
+                restore();
             }
+            if (restoreError != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(restoreError).Throw();
         }
 
         internal static void ConfigureWindow(Form form, ThemePalette colors)
@@ -133,23 +160,27 @@ namespace ServiceTool
         private readonly string[] images;
         private readonly Action<string> show;
         private readonly Action<string> commit;
-        private readonly Func<string, Task<string>> applyProfiles;
         private readonly Func<string, string> saveImage;
         private readonly string stage;
-        private readonly BrandButton more, confirm;
+        private readonly BrandButton previous, more, confirm;
+        private readonly TableLayoutPanel actions;
+        private readonly System.Collections.Generic.List<int> history = new System.Collections.Generic.List<int>();
+        private readonly System.Collections.Generic.LinkedList<Tuple<int, string>> preparedImages =
+            new System.Collections.Generic.LinkedList<Tuple<int, string>>();
+        private const int CachedPreviewCount = 3;
+        private int historyIndex = -1;
         private int nextIndex;
         private string current;
         private bool busy, keepFiles;
-        internal bool Saved { get; private set; }
-        internal string Warning { get; private set; }
+        internal bool Saved { get { return SavedPath != null; } }
+        internal string SavedPath { get; private set; }
 
         internal WallpaperPreviewForm(ThemePalette colors, Rectangle area, string[] images, Action<string> show, Action<string> commit,
-            Func<string, Task<string>> applyProfiles, Func<string, string> saveImage = null, string stagingRoot = null)
+            Func<string, string> saveImage = null, string stagingRoot = null)
         {
             if (images.Length == 0) throw new ArgumentException("Список обоев пуст.");
             this.images = images; this.show = show; this.commit = commit;
             this.saveImage = saveImage ?? WallpaperProfiles.SaveImage;
-            this.applyProfiles = applyProfiles;
             stage = Path.Combine(stagingRoot ?? ApplicationStorage.DirectoryPath, "WallpaperPreview-" + Guid.NewGuid().ToString("N"));
 
             WallpaperForm.ConfigureWindow(this, colors);
@@ -157,34 +188,60 @@ namespace ServiceTool
             StartPosition = FormStartPosition.Manual;
             Location = new Point(area.Right - Width - 18, area.Bottom - Height - 18);
             TopMost = true;
-            var layout = WallpaperForm.ButtonsLayout();
-            more = WallpaperForm.WallpaperButton(colors, "ЕЩЁ", false);
-            confirm = WallpaperForm.WallpaperButton(colors, "КРУТО", true);
-            more.Enabled = confirm.Enabled = false;
-            more.Click += async delegate { await Next(); };
+            actions = WallpaperForm.ButtonsLayout();
+            previous = WallpaperForm.WallpaperButton(colors, "НАЗАД", false);
+            more = WallpaperForm.WallpaperButton(colors, "ДАЛЬШЕ", false);
+            confirm = WallpaperForm.WallpaperButton(colors, "ОСТАВЛЯЙ", true);
+            previous.Enabled = more.Enabled = confirm.Enabled = false;
+            previous.Click += async delegate { await Navigate(-1); };
+            more.Click += async delegate { await Navigate(1); };
             confirm.Click += async delegate { await Confirm(); };
-            layout.Controls.Add(more, 0, 0);
-            layout.Controls.Add(confirm, 2, 0);
-            Controls.Add(layout);
+            actions.Controls.Add(more, 0, 0);
+            actions.Controls.Add(confirm, 2, 0);
+            AddPreviousButton();
+            Controls.Add(actions);
             Load += delegate
             {
                 Bounds = WindowPlacement.Fit(new Rectangle(area.Right - Width - 18, area.Bottom - Height - 18, Width, Height), area);
             };
-            Shown += async delegate { await Next(); };
+            Shown += async delegate { await Navigate(1); };
             FormClosing += (sender, args) => { if (busy) args.Cancel = true; };
         }
 
-        private async Task Next()
+        private async Task Navigate(int direction)
         {
-            if (busy) return;
+            if (busy || (direction < 0 && historyIndex <= 0)) return;
             SetBusy(true);
-            string previous = current;
+            int target = historyIndex + direction;
             try
             {
-                string prepared = await Task.Run(() => PrepareNext());
-                show(prepared);
-                current = prepared;
-                if (previous != null) DeletePreview(previous);
+                bool newImage = target == history.Count;
+                int index = newImage ? nextIndex : history[target];
+                var prepared = preparedImages.FirstOrDefault(image => image.Item1 == index);
+                if (prepared == null)
+                    using (PerformanceTrace.Begin("wallpaper.preview.prepare"))
+                        prepared = await Task.Run(() => PreparePreview(index, newImage));
+                bool cached = preparedImages.Contains(prepared);
+                try
+                {
+                    using (PerformanceTrace.Begin("wallpaper.preview.apply"))
+                        show(prepared.Item2);
+                }
+                catch { if (!cached) DeletePreview(prepared.Item2); throw; }
+                current = prepared.Item2;
+                if (cached) preparedImages.Remove(prepared);
+                preparedImages.AddFirst(prepared);
+                if (preparedImages.Count > CachedPreviewCount)
+                {
+                    DeletePreview(preparedImages.Last.Value.Item2);
+                    preparedImages.RemoveLast();
+                }
+                if (newImage)
+                {
+                    history.Add(prepared.Item1);
+                    nextIndex = (prepared.Item1 + 1) % images.Length;
+                }
+                historyIndex = target;
             }
             catch (Exception error)
             {
@@ -194,16 +251,33 @@ namespace ServiceTool
             if (current == null) Close();
         }
 
-        private string PrepareNext()
+        private void AddPreviousButton()
+        {
+            actions.SuspendLayout();
+            actions.ColumnCount = 5;
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, actions.ColumnStyles[1].Width));
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            actions.SetColumn(confirm, 4);
+            actions.SetColumn(more, 2);
+            actions.Controls.Add(previous, 0, 0);
+            previous.TabIndex = 0;
+            more.TabIndex = 1;
+            confirm.TabIndex = 2;
+            actions.ResumeLayout();
+        }
+
+        private Tuple<int, string> PreparePreview(int index, bool skipInvalid)
         {
             ToolsDeployment.SafePath(stage);
             Directory.CreateDirectory(stage);
             ToolsDeployment.SafePath(stage);
             Exception lastError = null;
-            for (int attempt = 0; attempt < images.Length; attempt++)
+            for (int attempt = 0; attempt < (skipInvalid ? images.Length : 1); attempt++)
             {
-                string file = images[nextIndex];
-                nextIndex = (nextIndex + 1) % images.Length;
+                int candidate = (index + attempt) % images.Length;
+                var cached = preparedImages.FirstOrDefault(image => image.Item1 == candidate);
+                if (cached != null) return cached;
+                string file = images[candidate];
                 try
                 {
                     ToolsDeployment.SafePath(file);
@@ -211,7 +285,7 @@ namespace ServiceTool
                     {
                         string path = Path.Combine(stage, Guid.NewGuid().ToString("N") + ".bmp");
                         image.Save(path, ImageFormat.Bmp);
-                        return path;
+                        return Tuple.Create(candidate, path);
                     }
                 }
                 catch (Exception error)
@@ -241,12 +315,7 @@ namespace ServiceTool
             {
                 string saved = await Task.Run(() => saveImage(current));
                 commit(saved);
-                Saved = true;
-                try
-                {
-                    Warning = await applyProfiles(saved);
-                }
-                catch (Exception error) { Warning = "Не удалось применить обои для других пользователей Windows. " + error.Message; }
+                SavedPath = saved;
             }
             catch (Exception error)
             {
@@ -259,6 +328,7 @@ namespace ServiceTool
         private void SetBusy(bool value)
         {
             busy = value;
+            previous.Enabled = !value && historyIndex > 0;
             more.Enabled = !value && images.Length > 1;
             confirm.Enabled = !value && current != null;
         }

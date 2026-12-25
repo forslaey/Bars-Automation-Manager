@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -46,6 +46,8 @@ namespace ServiceTool
             Application.SetCompatibleTextRenderingDefault(false);
             try
             {
+                string messageOne = ServiceToolsShortcut.ExitMessage(1);
+                Check(!messageOne.Contains("код 1") && messageOne.Contains("Возможно, антивирус") && !ServiceToolsShortcut.ExitMessage(37).Contains("антивирус"), "Antivirus hint is conditional and specific to code 1");
                 Check(ServiceToolsShortcut.IsShortcut(Keys.Control | Keys.Shift | Keys.V), "Expected shortcut");
                 Check(!ServiceToolsShortcut.IsShortcut(Keys.Control | Keys.V), "Ordinary paste");
                 Check(!ServiceToolsShortcut.IsShortcut(Keys.Control | Keys.Shift | Keys.Alt | Keys.V), "Extra modifier");
@@ -238,13 +240,14 @@ namespace ServiceTool
                         Check(program.Focused && !close.Focused, "Starting the launcher does not move focus to Close");
                     }
                     finally { release.Set(); }
-                    WaitFor(() => panel.GetControlFromPosition(0, 2).Text == "ЗРРЯЯЯЯ…");
+                    WaitFor(() => panel.GetControlFromPosition(0, 2).Text == "Команда передана. Открытие окна не подтверждено.");
                     Check(!close.Focused, "Completing the launch does not focus Close");
                     Check(owner.Enabled && window.Visible, "Launching keeps both windows usable");
                     Check(window.ClientRectangle.Contains(window.Controls[0].Bounds), "Panel stays in window");
                 }
                 foreach (bool dark in new[] { false, true }) CheckRecoveryWindow(dark);
                 foreach (bool dark in new[] { false, true }) CheckRecoveryRetry(dark);
+                foreach (bool dark in new[] { false, true }) CheckKeyFailureWindow(dark);
                 foreach (bool dark in new[] { false, true }) CheckRecoveryCancellation(dark);
                 foreach (float scale in new[] { 1F, 1.25F, 1.5F, 2F, 2.5F })
                 foreach (Rectangle area in new[] { new Rectangle(0, 0, 800, 560), new Rectangle(-1024, 0, 1024, 728),
@@ -265,6 +268,14 @@ namespace ServiceTool
 
         private static void CheckCashDeskInput()
         {
+            byte[] encrypted = SqlKeyEnvelope.Seal(System.Text.Encoding.UTF8.GetBytes("  launcher-fixture  \r\n"), "master-fixture");
+            byte[] opened = CashDeskLauncherKey.Open(encrypted, "master-fixture");
+            try { Check(System.Text.Encoding.UTF8.GetString(opened) == "  launcher-fixture  ", "Dedicated launcher key is preserved and differs from master"); }
+            finally { Array.Clear(opened, 0, opened.Length); }
+            bool rejected = false;
+            try { CashDeskLauncherKey.Open(encrypted, "wrong-master-fixture"); }
+            catch (CashDeskLauncherKeyException) { rejected = true; }
+            Check(rejected, "Wrong envelope password has a key-specific error");
             string executable = Assembly.GetExecutingAssembly().Location;
             string started = executable + ".started";
             byte[] key = System.Text.Encoding.UTF8.GetBytes("  Тест ключа  ");
@@ -308,7 +319,9 @@ namespace ServiceTool
                 Check(window.ClientSize.Width == initialSize.Width, "Missing file reveals download without changing the window width");
                 CheckServiceButtonColors(window, dark);
                 SavePreview(window, dark, "recovery");
-                download.PerformClick(); WaitFor(() => started.IsSet);
+                download.PerformClick();
+                Check(download.Enabled && FindButton(window, "НИ НААААДА").Enabled, "Starting a download does not flash the action buttons");
+                WaitFor(() => started.IsSet && !download.Enabled);
                 Check(window.ClientSize.Width == initialSize.Width, "Download progress does not change window width");
                 Check(!download.Enabled && !FindButton(window, "НИ НААААДА").Enabled && close.Enabled, "Download disables repeated operations but keeps Close");
                 var progress = (DownloadProgressView)panel.GetControlFromPosition(0, 3);
@@ -323,6 +336,22 @@ namespace ServiceTool
                 CheckServiceButtonColors(window, dark);
                 SavePreview(window, dark, "recovered");
                 window.Close();
+            }
+        }
+
+        private static void CheckKeyFailureWindow(bool dark)
+        {
+            using (var owner = new Form())
+            using (var window = new ServiceToolsWindow(ThemePalette.Create(dark), p => p == "fixture-only",
+                () => { throw new CashDeskLauncherKeyException("Тестовая ошибка специального ключа."); },
+                (report, token) => { throw new Exception("Recovery should not be offered for a key error"); }))
+            {
+                owner.Show(); window.Show(owner); Unlock(window);
+                FindButton(window, "НИ НААААДА").PerformClick();
+                var message = (Label)ContentLayout(window).GetControlFromPosition(0, 2);
+                WaitFor(() => message.Text == "Тестовая ошибка специального ключа.");
+                Check(!FindButton(window, "Скачать").Visible, "A key error does not report a corrupt file or offer download");
+                CheckMessageFits(message); window.Close();
             }
         }
 
@@ -487,6 +516,8 @@ namespace ServiceTool
             signIn.PerformClick();
             WaitFor(() => FindButton(window, "НИ НААААДА") != null);
             Check(entry.IsDisposed && FindButton(window, "Закрыть") != null, "Password screen replaced after successful login");
+            Check(FindButton(window, "Установка программ") == null,
+                "CashDesk access cannot bypass the separate installer password");
         }
 
         private static Button FindButton(Control control, string text)

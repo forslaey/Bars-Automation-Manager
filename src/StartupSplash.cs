@@ -6,7 +6,6 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Threading;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 using Timer = System.Windows.Forms.Timer;
 
@@ -20,7 +19,7 @@ namespace ServiceTool
         internal const int LapMilliseconds = 1050;
         private const int FadeMilliseconds = 130;
         internal const int LogicalWidth = 560, LogicalHeight = 182;
-        private readonly TaskCompletionSource<bool> ready = new TaskCompletionSource<bool>();
+        private int closing; // 0: running, 1: finish the intro, 2: main window is ready
         private readonly Thread thread;
 
         internal StartupSplash(Rectangle workingArea, bool dark, bool scanSettings = false)
@@ -30,16 +29,23 @@ namespace ServiceTool
             thread.Start();
         }
 
+        internal void DismissForWindow()
+        {
+            // The main window is ready to show. The splash owns a separate UI thread.
+            Interlocked.Exchange(ref closing, 2);
+        }
+
         public void Dispose()
         {
-            ready.TrySetResult(true);
-            thread.Join();
+            if (Interlocked.CompareExchange(ref closing, 1, 0) != 2)
+                thread.Join(3000);
         }
 
         private void Run(Rectangle workingArea, bool dark, bool scanSettings)
         {
             try
             {
+                if (Volatile.Read(ref closing) == 2) return;
                 using (var desktop = Graphics.FromHwnd(IntPtr.Zero))
                 using (var artwork = RenderBase(ArtworkSize(desktop.DpiX, workingArea), dark, scanSettings))
                 using (var surface = new LayeredSurface(artwork.Size))
@@ -49,6 +55,7 @@ namespace ServiceTool
                 using (var window = new SplashWindow())
                 using (var timer = new Timer { Interval = 16 })
                 {
+                    if (Volatile.Read(ref closing) == 2) return;
                     Rectangle bounds = WindowPlacement.CenterBounds(new Rectangle(Point.Empty, artwork.Size), workingArea);
                     window.Bounds = bounds;
                     PaintFrame(graphics, artwork, frame, track, dark, 0);
@@ -60,7 +67,8 @@ namespace ServiceTool
                     timer.Tick += delegate
                     {
                         double elapsed = visible.Elapsed.TotalMilliseconds;
-                        if (ready.Task.IsCompleted && elapsed >= MinimumDisplayMilliseconds)
+                        int mode = Volatile.Read(ref closing);
+                        if (mode == 2 || mode == 1 && elapsed >= MinimumDisplayMilliseconds)
                         {
                             timer.Stop();
                             window.Close();
@@ -374,3 +382,4 @@ namespace ServiceTool
         }
     }
 }
+

@@ -62,6 +62,8 @@ namespace ServiceTool
         {
             if (check.ProtectedComponent) return "Пропустить: предоставлен Windows; отдельное удаление не требуется";
             if (check.State == LibraryState.NotApplicable) return "Пропустить: не подходит для этой Windows";
+            if (LibraryDevExpress.IsOptionalLegacy(check.Package) && check.State == LibraryState.Missing)
+                return "По необходимости: совместимость со старым ПО";
             if (check.Relation == LibraryRelation.Older) return "Обновить: версия старее комплекта";
             if (check.Relation == LibraryRelation.Newer) return "Пропустить: установлена новее; понижение заблокировано";
             if (check.Relation == LibraryRelation.Incompatible) return "Установить требуемое поколение; найденное его не заменяет";

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -46,7 +46,7 @@ namespace ServiceTool
                     .All(term => start.Contains(term)), "Guide explains automatic discovery, choice, session scope and folder creation");
                 var bars = UserGuide.Sections.Single(section => section.Title == "Программы Барс, службы и агенты").Body;
                 Check(new[] { "Локальный комплект / Официальный репозиторий", "Локальный комплект / Яндекс Диск", "2.168, 1.168, 0.168",
-                    "группы свёрнуты", "_custom", "SHA-256", @"_Soft\2.12.xx.168\168.2", @"_Services\_bin\168.2" }
+                    "группы свёрнуты", "_custom", "SHA-256", @"Soft\2.12.xx.168\168.2", @"Services\_bin\168.2" }
                     .All(term => bars.Contains(term)), "Guide documents both sources, collapsed groups and the current storage layout");
                 Check(UserGuide.Find("Отмена ОТМЕНА", "отмена").SequenceEqual(new[] { 0, 7 }), "Case-insensitive search");
                 Check(UserGuide.Find("text", " ").Count == 0, "Whitespace query is empty");

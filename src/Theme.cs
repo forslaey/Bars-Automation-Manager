@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -44,6 +44,7 @@ namespace ServiceTool
     internal sealed class WindowActionKeyFilter : IMessageFilter, IDisposable
     {
         private const int KeyDown = 0x0100, KeyUp = 0x0101;
+        private readonly System.Collections.Generic.Dictionary<Keys, Form> held = new System.Collections.Generic.Dictionary<Keys, Form>();
 
         internal WindowActionKeyFilter() { Application.AddMessageFilter(this); }
 
@@ -52,20 +53,24 @@ namespace ServiceTool
             if (message.Msg != KeyDown && message.Msg != KeyUp) return false;
             Keys key = (Keys)message.WParam.ToInt32();
             if (key != Keys.Enter && key != Keys.Space) return false;
+            if (message.Msg == KeyUp) { held.Remove(key); return false; }
 
             var target = Control.FromChildHandle(message.HWnd);
             if (target == null) return false;
             var popup = target.TopLevelControl as ToolStripDropDown;
             var owner = popup == null ? target : popup.Tag as BrandComboBox;
-            if (owner == null || !(owner.FindForm() is BrandWindow)) return false;
-            var text = target as TextBoxBase;
-            if (text != null && !text.ReadOnly) return false;
-            var combo = target as ComboBox;
-            if (combo != null && combo.DropDownStyle != ComboBoxStyle.DropDownList) return false;
+            var form = owner == null ? null : owner.FindForm();
+            if (!(form is BrandWindow)) return false;
+            bool repeat = (message.LParam.ToInt64() & (1L << 30)) != 0;
+            Form origin;
+            if (!repeat) { held[key] = form; return false; }
+            // A held confirmation key must not activate a newly opened window.
+            if (!held.TryGetValue(key, out origin) || origin == form) return false;
+            held[key] = null; // Also keep the original window blocked after return.
             return true;
         }
 
-        public void Dispose() { Application.RemoveMessageFilter(this); }
+        public void Dispose() { Application.RemoveMessageFilter(this); held.Clear(); }
     }
 
     internal static class NativeWindowTheme
@@ -271,10 +276,58 @@ namespace ServiceTool
     {
         private int markedRow = -1;
         internal Color SelectionMark;
-        public ServiceGrid() { DoubleBuffered = true; SetStyle(ControlStyles.ResizeRedraw, true); }
+        public ServiceGrid() { DoubleBuffered = true; ShowCellToolTips = false; SetStyle(ControlStyles.ResizeRedraw, true); }
+
+        private int batchDepth;
+        private bool currentCellChanged, selectionChanged;
+
+        internal IDisposable BatchUpdate()
+        {
+            if (batchDepth++ == 0) SuspendLayout();
+            return new GridUpdate(this);
+        }
+
+        private sealed class GridUpdate : IDisposable
+        {
+            private ServiceGrid grid;
+            internal GridUpdate(ServiceGrid grid) { this.grid = grid; }
+            public void Dispose()
+            {
+                var target = grid;
+                grid = null;
+                if (target == null || target.batchDepth > 1)
+                {
+                    if (target != null) target.batchDepth--;
+                    return;
+                }
+                try { target.ResumeLayout(true); }
+                finally
+                {
+                    target.batchDepth--;
+                    bool current = target.currentCellChanged, selection = target.selectionChanged;
+                    target.currentCellChanged = target.selectionChanged = false;
+                    if (!target.IsDisposed)
+                    {
+                        if (current) target.OnCurrentCellChanged(EventArgs.Empty);
+                        if (selection) target.OnSelectionChanged(EventArgs.Empty);
+                        target.Invalidate();
+                    }
+                }
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool ValidateRect(IntPtr window, IntPtr rectangle);
+
+        protected override void OnSelectionChanged(EventArgs e)
+        {
+            if (batchDepth != 0) { selectionChanged = true; return; }
+            base.OnSelectionChanged(e);
+        }
 
         protected override void OnCurrentCellChanged(EventArgs e)
         {
+            if (batchDepth != 0) { currentCellChanged = true; return; }
             base.OnCurrentCellChanged(e);
             int current = CurrentCellAddress.Y;
             if (markedRow == current) return;
@@ -318,7 +371,7 @@ namespace ServiceTool
         }
     }
 
-    internal sealed class InputCaptionLabel : Label
+    internal sealed class InputCaptionLabel : HoverFreeLabel
     {
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -364,11 +417,45 @@ namespace ServiceTool
         }
     }
 
-    internal sealed class FlushLabel : Label
+    internal sealed class FlushLabel : HoverFreeLabel
     {
         public bool SingleLine { get; set; }
         internal Func<Graphics,int> InkLeft { get; set; }
         internal bool WrapLines { get; set; }
+        internal bool WrapLongWords { get; set; }
+
+        internal string VisibleText(Graphics graphics, int width)
+        {
+            if (!WrapLongWords || String.IsNullOrEmpty(Text) || width < 1) return Text;
+            const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+            var result = new System.Text.StringBuilder(Text.Length);
+            int position = 0;
+            while (position < Text.Length)
+            {
+                if (Char.IsWhiteSpace(Text[position])) { result.Append(Text[position++]); continue; }
+                int start = position;
+                while (position < Text.Length && !Char.IsWhiteSpace(Text[position])) position++;
+                string word = Text.Substring(start, position - start);
+                if (word.Length < 2 || TextRenderer.MeasureText(graphics, word, Font, Size.Empty, flags).Width <= width)
+                {
+                    result.Append(word);
+                    continue;
+                }
+                int[] boundaries = System.Globalization.StringInfo.ParseCombiningCharacters(word);
+                for (int offset = 0; offset < boundaries.Length;)
+                {
+                    int end = offset + 1;
+                    while (end < boundaries.Length && TextRenderer.MeasureText(graphics,
+                        word.Substring(boundaries[offset], (end + 1 == boundaries.Length ? word.Length : boundaries[end + 1]) - boundaries[offset]),
+                        Font, Size.Empty, flags).Width <= width) end++;
+                    if (offset > 0) result.AppendLine();
+                    int last = end == boundaries.Length ? word.Length : boundaries[end];
+                    result.Append(word, boundaries[offset], last - boundaries[offset]);
+                    offset = end;
+                }
+            }
+            return result.ToString();
+        }
         protected override void OnPaint(PaintEventArgs e)
         {
             TextFormatFlags flags = TextFormatFlags.PreserveGraphicsTranslateTransform | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix |
@@ -381,12 +468,13 @@ namespace ServiceTool
                 int shift=InkLeft(e.Graphics)-TextInkMetrics.Left(Text,Font,e.Graphics,true,ForeColor,BackColor);
                 bounds.X+=shift;bounds.Width-=shift;
             }
+            string text = VisibleText(e.Graphics, bounds.Width);
             if(WrapLines)
             {
-                int height=TextRenderer.MeasureText(e.Graphics,Text,Font,new Size(Math.Max(1,bounds.Width),Int32.MaxValue),flags).Height;
+                int height=TextRenderer.MeasureText(e.Graphics,text,Font,new Size(Math.Max(1,bounds.Width),Int32.MaxValue),flags).Height;
                 bounds.Y+=Math.Max(0,(bounds.Height-height)/2);
             }
-            TextRenderer.DrawText(e.Graphics, Text, Font, bounds, ForeColor, flags);
+            TextRenderer.DrawText(e.Graphics, text, Font, bounds, ForeColor, flags);
         }
     }
 
@@ -757,6 +845,7 @@ namespace ServiceTool
         public bool Selected { get; set; }
         public bool HideFocusOutline { get; set; }
         public bool KeepCustomColorsWhenDisabled { get; set; }
+        internal bool KeepAppearanceWhileModal { get; set; }
         public Color? FillOverride { get; set; }
         public Color? GradientEndOverride { get; set; }
         public Color? TextOverride { get; set; }
@@ -775,6 +864,7 @@ namespace ServiceTool
         private Color surfaceFill, surfaceEdge, surfaceBackground;
         private Color? surfaceGradientEnd;
         private float surfaceDpi;
+        private Rectangle surfaceBackdrop;
 
         public BrandButton()
         {
@@ -785,6 +875,11 @@ namespace ServiceTool
             FlatAppearance.BorderSize = 0;
             Cursor = Cursors.Hand;
             UseVisualStyleBackColor = false;
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            using (ApplicationJournal.BeginClick(this)) base.OnClick(e);
         }
 
         protected override void OnFontChanged(EventArgs e)
@@ -832,7 +927,7 @@ namespace ServiceTool
             bool focus = Enabled && Focused && ShowFocusCues && !HideFocusOutline;
             if (focus) edge = ThemePalette.SeaWaveColor(true);
             Color background = Parent == null ? p.Canvas : Parent.BackColor;
-            EnsureSurface(fill, edge, background, e.Graphics.DpiX, gradientEnd);
+            EnsureSurface(fill, edge, PaintParentBackground && Parent != null ? Color.Transparent : background, e.Graphics.DpiX, gradientEnd);
             e.Graphics.DrawImageUnscaled(surface, 0, 0);
             int offset = (int)Math.Round(pressMotion.Value * 2 * e.Graphics.DpiX / 96F);
             Rectangle textBounds = new Rectangle(CaptionInsetX, CaptionInsetY + offset,
@@ -854,18 +949,31 @@ namespace ServiceTool
                 e.Graphics.Restore(saved);
             }
             else
-                TextRenderer.DrawText(e.Graphics, Text, Font, textBounds, text,
+            {
+                int captionHeight = TextRenderer.MeasureText(e.Graphics, Text, Font,
+                    new Size(textBounds.Width, Int32.MaxValue), CaptionFlags).Height;
+                if (captionHeight > Font.Height + 4)
+                {
+                    textBounds.Y += Math.Max(0, (textBounds.Height - captionHeight) / 2);
+                    textBounds.Height = Math.Min(textBounds.Height, captionHeight);
+                    TextRenderer.DrawText(e.Graphics, Text, Font, textBounds, text,
+                        TextFormatFlags.HorizontalCenter | CaptionFlags);
+                }
+                else TextRenderer.DrawText(e.Graphics, Text, Font, textBounds, text,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | CaptionFlags);
+            }
             if (LeadingAccentColor.HasValue)
             {
                 int inset = (int)Math.Round(12 * e.Graphics.DpiX / 96F);
                 int width = (int)Math.Round(16 * e.Graphics.DpiX / 96F);
                 TextRenderer.DrawText(e.Graphics, "!", Font,
-                    new Rectangle(inset, offset, width, Height), Enabled ? LeadingAccentColor.Value : p.DisabledText,
+                    new Rectangle(inset, offset, width, Height), Enabled || KeepAppearanceWhileModal ? LeadingAccentColor.Value : p.DisabledText,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
             if (Adornment != null) Adornment(e);
         }
+
+        internal bool PaintParentBackground { get; set; }
 
         internal Action<PaintEventArgs> Adornment { get; set; }
 
@@ -883,7 +991,7 @@ namespace ServiceTool
 
         internal void ResolveColors(out Color fill, out Color text, out Color edge, out Color? gradientEnd)
         {
-            if (!Enabled)
+            if (!Enabled && !KeepAppearanceWhileModal)
             {
                 fill = Color.FromArgb(50, 74, 66);
                 gradientEnd = Color.FromArgb(32, 47, 44);
@@ -943,8 +1051,11 @@ namespace ServiceTool
 
         private void EnsureSurface(Color fill, Color edge, Color background, float dpi, Color? gradientEnd)
         {
+            bool useBackdrop = background.A == 0 && Parent != null;
+            Rectangle backdrop = useBackdrop ? new Rectangle(Location, Parent.ClientSize) : Rectangle.Empty;
             if (surface != null && surface.Size == ClientSize && surfaceFill == fill &&
-                surfaceEdge == edge && surfaceBackground == background && surfaceDpi == dpi && surfaceGradientEnd == gradientEnd) return;
+                surfaceEdge == edge && surfaceBackground == background && surfaceDpi == dpi && surfaceGradientEnd == gradientEnd &&
+                surfaceBackdrop == backdrop) return;
             if (surface != null) { surface.Dispose(); surface = null; }
             int width = Math.Max(1, Width), height = Math.Max(1, Height);
             var outer = new Rectangle(1, 1, Math.Max(0, width - 2), Math.Max(0, height - 2));
@@ -963,6 +1074,12 @@ namespace ServiceTool
                     float outside = Coverage(x, y, outer, radius);
                     float inside = edge == fill ? outside : Coverage(x, y, inner, Math.Max(0, radius - 1));
                     float border = outside - inside, canvas = 1F - outside;
+                    if (background.A == 0)
+                    {
+                        pixels[y * width + x] = Color.FromArgb((int)Math.Round(outside * 255),
+                            Blend(edge, rowFill, outside == 0 ? 0 : inside / outside)).ToArgb();
+                        continue;
+                    }
                     pixels[y * width + x] = Color.FromArgb(
                         (int)Math.Round(rowFill.R * inside + edge.R * border + background.R * canvas),
                         (int)Math.Round(rowFill.G * inside + edge.G * border + background.G * canvas),
@@ -974,8 +1091,24 @@ namespace ServiceTool
                 System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             try { System.Runtime.InteropServices.Marshal.Copy(pixels, 0, data.Scan0, pixels.Length); }
             finally { surface.UnlockBits(data); }
+            if (useBackdrop)
+            {
+                using (var foreground = surface)
+                {
+                    surface = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                    surface.SetResolution(dpi, dpi);
+                    using (var graphics = Graphics.FromImage(surface))
+                    {
+                        graphics.TranslateTransform(-Left, -Top);
+                        using (var args = new PaintEventArgs(graphics, Bounds)) InvokePaintBackground(Parent, args);
+                        graphics.ResetTransform();
+                        graphics.DrawImageUnscaled(foreground, 0, 0);
+                    }
+                }
+            }
             surfaceFill = fill; surfaceEdge = edge; surfaceBackground = background; surfaceDpi = dpi;
             surfaceGradientEnd = gradientEnd;
+            surfaceBackdrop = backdrop;
         }
 
         private static float Coverage(int x, int y, Rectangle box, float radius)
@@ -1016,8 +1149,90 @@ namespace ServiceTool
 
 namespace ServiceTool
 {
+    // Win32 forces gray text on a disabled EDIT. Preserve the themed text when
+    // a modal window locks its owner, while keeping the original edit disabled.
+    internal class ThemeTextBox : TextBox
+    {
+        private const int PaintMessage = 0x000F, EraseBackground = 0x0014, Print = 0x0317, PrintClient = 0x0318;
+        private const int FirstVisibleLine = 0x00CE;
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct EditPaint
+        {
+            internal IntPtr Dc;
+            internal int Erase;
+            internal Rectangle Area;
+            internal int Restore, Update;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValArray, SizeConst = 32)]
+            internal byte[] Reserved;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr BeginPaint(IntPtr window, out EditPaint paint);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool EndPaint(IntPtr window, ref EditPaint paint);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (!Enabled && Parent != null && !Parent.Enabled)
+            {
+                if (message.Msg == EraseBackground) { message.Result = (IntPtr)1; return; }
+                if (message.Msg == PaintMessage && message.WParam == IntPtr.Zero)
+                {
+                    EditPaint paint;
+                    IntPtr dc = BeginPaint(Handle, out paint);
+                    try { if (dc != IntPtr.Zero) using (var graphics = Graphics.FromHdc(dc)) PaintLockedText(graphics); }
+                    finally { EndPaint(Handle, ref paint); }
+                    return;
+                }
+                if ((message.Msg == PrintClient || message.Msg == Print || message.Msg == PaintMessage) && message.WParam != IntPtr.Zero)
+                {
+                    using (var graphics = Graphics.FromHdc(message.WParam)) PaintLockedText(graphics);
+                    return;
+                }
+            }
+            base.WndProc(ref message);
+        }
+
+        private void PaintLockedText(Graphics graphics)
+        {
+            using (var brush = new SolidBrush(BackColor)) graphics.FillRectangle(brush, ClientRectangle);
+            string value = UseSystemPasswordChar || PasswordChar != '\0' ? new string('●', TextLength) : Text;
+            if (value.Length == 0) return;
+            const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix |
+                TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping;
+            int first = Math.Max(0, SendMessage(Handle, FirstVisibleLine, IntPtr.Zero, IntPtr.Zero).ToInt32());
+            if (!Multiline)
+            {
+                int start = Math.Min(first, value.Length - 1);
+                var position = GetPositionFromCharIndex(start);
+                var alignment = TextAlign == HorizontalAlignment.Right ? TextFormatFlags.Right :
+                    TextAlign == HorizontalAlignment.Center ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left;
+                int left = Math.Max(0, Math.Min(position.X, ClientSize.Width));
+                if (TextAlign != HorizontalAlignment.Left) left = 0;
+                TextRenderer.DrawText(graphics, value.Substring(start), Font,
+                    new Rectangle(left, 0, ClientSize.Width - left, ClientSize.Height), ForeColor,
+                    flags | alignment | TextFormatFlags.VerticalCenter);
+                return;
+            }
+            for (int line = first; ; line++)
+            {
+                int start = GetFirstCharIndexFromLine(line);
+                if (start < 0 || start >= value.Length) break;
+                Point position = GetPositionFromCharIndex(start);
+                if (position.Y >= ClientSize.Height) break;
+                int next = GetFirstCharIndexFromLine(line + 1);
+                int end = next < 0 ? value.Length : Math.Min(next, value.Length);
+                if (end <= start) break;
+                TextRenderer.DrawText(graphics, value.Substring(start, end - start).TrimEnd('\r', '\n'), Font,
+                    position, ForeColor, flags);
+            }
+        }
+    }
+
     // Retain the native edit behavior, selection and password masking; paint only its border.
-    internal sealed class BrandTextBox : TextBox
+    internal sealed class BrandTextBox : ThemeTextBox
     {
         private ThemePalette palette;
         internal bool KeepCaretOnFocus;
@@ -1052,6 +1267,7 @@ namespace ServiceTool
         internal event EventHandler EmptyManagedPopupRequested;
         private ToolStripDropDown managedPopup;
         private Action<object> appendManagedPopupItem;
+        private Action refreshManagedPopupItems;
         private int? ownerDismissMessageTime;
         public ThemePalette Palette;
         public bool HoverHighlight = false;
@@ -1128,6 +1344,30 @@ namespace ServiceTool
             if (appendManagedPopupItem != null) appendManagedPopupItem(item);
         }
 
+        internal void ReplaceChoices(string[] values, string selected)
+        {
+            int target = Array.IndexOf(values, selected);
+            if (target < 0 && selected != null)
+                target = Array.FindIndex(values, value => String.Equals(value, selected, StringComparison.OrdinalIgnoreCase));
+            bool same = Items.Count == values.Length;
+            for (int i = 0; same && i < values.Length; i++) same = String.Equals(GetItemText(Items[i]), values[i], StringComparison.Ordinal);
+            if (same)
+            {
+                if (SelectedIndex != target) SelectedIndex = target;
+                return;
+            }
+
+            BeginUpdate();
+            try
+            {
+                Items.Clear();
+                Items.AddRange(values);
+                SelectedIndex = target;
+                if (refreshManagedPopupItems != null) refreshManagedPopupItems();
+            }
+            finally { EndUpdate(); }
+        }
+
         private void ShowManagedPopup()
         {
             if (!Enabled || managedPopup != null || Palette == null) return;
@@ -1179,6 +1419,7 @@ namespace ServiceTool
 
             var popup = new ToolStripDropDown
             {
+                ShowItemToolTips = false,
                 AutoSize = false, Padding = new Padding(1), BackColor = Palette.Border,
                 Tag = this,
                 DropShadowEnabled = false, Renderer = new FlatPopupRenderer(),
@@ -1192,28 +1433,58 @@ namespace ServiceTool
             popup.Items.Add(host);
             popup.Size = new Size(width, height + 2);
             managedPopup = popup;
-            if (LiveManagedItems)
+            Action fitPopup = () =>
             {
+                int grown = Math.Min(Items.Count, maxRows) * rowHeight;
+                if (grown == host.Height) return;
+                host.Size = new Size(width - 2, grown);
+                popup.Size = new Size(width, grown + 2);
+                if (openAbove) popup.Top = above.Y - popup.Height;
+            };
+            if (LiveManagedItems)
                 appendManagedPopupItem = item =>
                 {
-                    list.Rows.Add(GetItemText(item));
-                    int grown = Math.Min(Items.Count, maxRows) * rowHeight;
-                    if (grown == host.Height) return;
-                    host.Size = new Size(width - 2, grown);
-                    popup.Size = new Size(width, grown + 2);
-                    if (openAbove) popup.Top = above.Y - popup.Height;
+                    using (list.BatchUpdate())
+                    {
+                        list.Rows.Add(GetItemText(item));
+                        fitPopup();
+                    }
                 };
-            }
+            refreshManagedPopupItems = () =>
+            {
+                if (Items.Count == 0) { popup.Close(); return; }
+                int scrollRow = list.FirstDisplayedScrollingRowIndex;
+                string focused = list.CurrentRow == null ? null : Convert.ToString(list.CurrentRow.Cells[0].Value);
+                using (list.BatchUpdate())
+                {
+                    list.Rows.Clear();
+                    int focus = -1;
+                    foreach (var item in Items)
+                    {
+                        string text = GetItemText(item);
+                        int idx = list.Rows.Add(text);
+                        if (text == focused) focus = idx;
+                    }
+                    fitPopup();
+                    if (focus >= 0) list.CurrentCell = list.Rows[focus].Cells[0];
+                    else if (SelectedIndex >= 0) list.CurrentCell = list.Rows[SelectedIndex].Cells[0];
+                    else { list.CurrentCell = null; list.ClearSelection(); }
+                    if (scrollRow >= 0) list.FirstDisplayedScrollingRowIndex = Math.Min(scrollRow, Items.Count - 1);
+                }
+            };
 
             bool committing = false;
             Action<int> commit = row =>
             {
                 if (committing || managedPopup != popup || row < 0 || row >= Items.Count) return;
                 committing = true;
-                SelectedIndex = row;
-                OnSelectionChangeCommitted(EventArgs.Empty);
-                popup.Close();
+                object chosen = Items[row];
+                popup.Close(ToolStripDropDownCloseReason.ItemClicked);
+                int index = IsDisposed || !Enabled ? -1 : Items.IndexOf(chosen);
+                if (index < 0) return;
                 if (CanFocus) Focus();
+                SelectedIndex = index;
+                OnSelectionChangeCommitted(EventArgs.Empty);
             };
             list.CellClick += (sender, args) => commit(args.RowIndex);
             list.TouchCellTapped += (sender, args) => commit(args.RowIndex);
@@ -1235,6 +1506,7 @@ namespace ServiceTool
             {
                 managedPopup = null;
                 appendManagedPopupItem = null;
+                refreshManagedPopupItems = null;
                 // ToolStrip can close before the owner processes the same press.
                 // Suppress that press only, even when the next press is already queued.
                 ownerDismissMessageTime = e.CloseReason == ToolStripDropDownCloseReason.AppClicked &&
@@ -1528,7 +1800,7 @@ namespace ServiceTool
         private bool arranging;
         internal bool FillAvailableWidth {get;set;}
         internal int PreferredRowHeight {get{return pickerSize.Height;}}
-        internal int PreferredRowWidth {get{return PathFieldMetrics.Measure(field).Width+pickerSize.Width+(int)System.Math.Round(12F*pickerSize.Width/buttonWidth);}}
+        internal int PreferredRowWidth {get{return PathFieldMetrics.Measure(this.field).Width+pickerSize.Width+(int)System.Math.Round(12F*pickerSize.Width/buttonWidth);}}
         internal PathPickerRow(BrandTextBox path,BrandButton button,int width)
         {
             field=path;picker=button;buttonWidth=width;

@@ -103,6 +103,25 @@ namespace ServiceTool
             foreach(var old in previous)DeletePrevious(old.File,old.Sha256,progress);
             return package;
         }
+        internal static void CleanupPrevious(SoftwarePackage current, string folder, Action<string> log)
+        {
+            foreach (string file in Directory.EnumerateFiles(folder))
+            {
+                if (String.Equals(file,current.File,StringComparison.OrdinalIgnoreCase) || SoftwareCatalog.PackageId(file) != current.Id) continue;
+                try
+                {
+                    ToolsDeployment.SafePath(file);
+                    var old = SoftwareCatalog.Describe(current.Id,file,"Комплект");
+                    if (old.Architecture == current.Architecture && SoftwareCatalog.Compare(old.Version,current.Version) < 0)
+                        DeletePrevious(file,old.Sha256,log);
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is InvalidDataException || error is UnauthorizedAccessException)) throw;
+                    log("Прежний установщик сохранён: " + Path.GetFileName(file) + ". " + error.Message);
+                }
+            }
+        }
         private static void DeletePrevious(string file,string expectedHash,Action<string> progress)
         {
             try

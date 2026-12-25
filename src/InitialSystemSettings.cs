@@ -56,7 +56,7 @@ namespace ServiceTool
             catch (Exception error) { return new Dictionary<string, string> { { "desktop.Error", error.Message } }; }
         }
 
-        internal static string Script(string operation,string group,bool sharedMetadata = false)
+        internal static string Script(string operation,string group,bool sharedMetadata = false, bool nativeDomainRole = false)
         {
             if(operation!="query"&&operation!="apply"&&operation!="defaults")throw new InvalidDataException("Неизвестная операция настроек");
             if(group=="folders"){if(operation=="defaults")throw new InvalidDataException("Для папок нет универсального стандарта разрешений Windows");return BarsFolderPermissions.Script(operation=="apply");}
@@ -68,11 +68,28 @@ function ReadValue($path,$name){$key=Get-Item -LiteralPath $path -ErrorAction Si
 function Put($path,$name,$value){if($null -eq $value){Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction SilentlyContinue}else{if(-not(Test-Path -LiteralPath $path)){New-Item -Path $path -Force | Out-Null};New-ItemProperty -LiteralPath $path -Name $name -Value $value -PropertyType DWord -Force | Out-Null};$expected=if($null -eq $value){'Не определено'}else{[string]$value};if((ReadValue $path $name) -ne $expected){throw ('Windows не подтвердила параметр '+$name)}}
 ");
             if (!sharedMetadata) s.AppendLine("$barsMetadata=@{};");
-            if (query)
-                s.AppendLine("if(-not $barsMetadata.ContainsKey('os')){$barsMetadata.os=Get-CimInstance Win32_OperatingSystem};'Windows='+$barsMetadata.os.Caption;");
-            if (query || group == "passwords")
-                s.AppendLine("if(-not $barsMetadata.ContainsKey('computer')){$barsMetadata.computer=Get-CimInstance Win32_ComputerSystem};$computer=$barsMetadata.computer;");
-            if (query) s.AppendLine("'DomainJoined='+$computer.PartOfDomain;");
+            if (group == "passwords")
+            {
+                if (nativeDomainRole)
+                {
+                    try
+                    {
+                        int role = WindowsAccountInfo.ReadMachineDomainRole();
+                        s.AppendLine("$domainController=" + (role >= 4 ? "$true" : "$false") +
+                            ";$domainMember=" + (role == 0 || role == 2 ? "$false" : "$true") + ";");
+                    }
+                    catch (System.ComponentModel.Win32Exception error)
+                    {
+                        s.AppendLine("throw 'Политика паролей: Windows не сообщила роль компьютера. Код " + error.NativeErrorCode + ".';");
+                    }
+                    catch (InvalidOperationException error)
+                    {
+                        s.AppendLine("throw 'Политика паролей: " + error.Message.Replace("'", "''") + "';");
+                    }
+                }
+                else
+                    s.AppendLine("$computer=Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 5;$domainController=$computer.DomainRole -ge 4;$domainMember=$computer.PartOfDomain;");
+            }
             if (group == "admin" || group == "passwords")
                 s.AppendLine(@"if(-not $barsMetadata.ContainsKey('definitions')){
  $definitions = @()
@@ -200,7 +217,7 @@ $firewallBackup=ReadValue $firewallBackupPath $firewallBackupName
             }
             else if(group=="admin")
             {
-                if (query) s.AppendLine("if($barsMetadata.os.LastBootUpTime){'Boot='+$barsMetadata.os.LastBootUpTime.ToUniversalTime().Ticks}");
+
                 foreach(var p in AdminPolicies)
                 {
                     string expected=Value(defaults?p.Default:p.Bars);string value=(defaults?p.Default:p.Bars).HasValue?expected:"$null";
@@ -209,11 +226,13 @@ $firewallBackup=ReadValue $firewallBackupPath $firewallBackupName
                     s.AppendLine("'"+p.Name+"='+(ReadValue $system '"+p.Name+"');");
                     if(p.Modern)s.AppendLine("}else{'"+p.Name+"=Недоступно в этой Windows'}");
                 }
-                if(!query)s.AppendLine("'BARS_RESTART_REQUIRED';");
+                if (query)
+                    s.AppendLine("try{$os=Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5;if($os.LastBootUpTime){'Boot='+$os.LastBootUpTime.ToUniversalTime().Ticks}}catch{'BootWarning=Не удалось прочитать время загрузки Windows (WMI). '+$_.Exception.Message.Replace([char]13,' ').Replace([char]10,' ')};");
+                else s.AppendLine("'BARS_RESTART_REQUIRED';");
             }
             else
             {
-                if(!query)s.AppendLine("if($computer.DomainRole -ge 4){throw 'На контроллере домена локальный профиль паролей не применяется. Используй доменную политику'};");
+                if(!query)s.AppendLine("if($domainController){throw 'На контроллере домена локальный профиль паролей не применяется. Используй доменную политику'};");
                 s.AppendLine(@"$windowsDirectory=[Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
 $policyTempRoot=Join-Path $windowsDirectory 'Temp'
 $temp=Join-Path $policyTempRoot ('bars-policy-'+[guid]::NewGuid().ToString('N'))
@@ -236,7 +255,9 @@ function InvokePasswordPolicy($stage,[string[]]$arguments){
  $code=$LASTEXITCODE
  if($code -eq 0){return}
  if($code -eq 740){
-  throw ('Политика паролей: '+$stage+' (secedit, код 740). Windows требует права администратора для проверки и применения.')
+  $failure=[InvalidOperationException]::new(('Политика паролей: '+$stage+' (secedit, код 740). Windows требует права администратора для проверки и применения.'))
+  $failure.Data['BarsNeedsElevation']=$true
+  throw $failure
  }
  $details=@()
  if(Test-Path -LiteralPath $log){
@@ -263,7 +284,7 @@ $env:TEMP=$temp
 $env:TMP=$temp
 $export=Join-Path $temp 'export.inf'
 $exportArgs=@('/export','/cfg',$export,'/areas','SECURITYPOLICY')
-" + (query ? "if($computer.PartOfDomain){$exportArgs+='/mergedpolicy'}" : "") + @"
+" + (query ? "if($domainMember){$exportArgs+='/mergedpolicy'}" : "") + @"
 InvokePasswordPolicy 'не удалось прочитать исходные настройки' $exportArgs
 $before=ReadPolicies $export;
 ");
@@ -272,7 +293,7 @@ $before=ReadPolicies $export;
                     string keys = string.Join(",", PasswordPolicies.Where(p => !p.Modern).Select(p => "'" + p.Name + "'"));
                     s.AppendLine("$missing=@(@(" + keys + ") | Where-Object { !$before.ContainsKey($_) });");
                     s.AppendLine(@"if($missing.Count){
- $source=if($computer.PartOfDomain){'объединённая политика домена и компьютера'}else{'локальная политика компьютера'}
+ $source=if($domainMember){'объединённая политика домена и компьютера'}else{'локальная политика компьютера'}
  throw ('Политика паролей: в экспорте secedit ('+$source+') отсутствуют параметры раздела [System Access]: '+($missing -join ', ')+'.')
 }");
                 }
@@ -292,15 +313,16 @@ $before=ReadPolicies $export;
             }
             return s.ToString();
         }
-        internal static string QueryScript(bool profile = false, bool includeFolders = true)
+        internal static string QueryScript(bool profile = false, bool includeFolders = true, bool nativeDomainRole = false)
         {
             var query = new StringBuilder("$barsMetadata=@{};");
             foreach (string group in new[] { "admin", "passwords", "firewall", "smartscreen", "folders" })
             {
                 if (!includeFolders && group == "folders") continue;
                 if (profile) query.Append("$barsGroupClock=[Diagnostics.Stopwatch]::StartNew();");
-                query.Append("try{$lines=& {" + Script("query",group,true) + "};foreach($line in $lines){'" +
-                    group + ".'+$line}}catch{'" + group + ".Error='+$_.Exception.Message.Replace([char]13,' ').Replace([char]10,' ')}");
+                query.Append("try{$lines=& {" + Script("query",group,true,nativeDomainRole) + "};foreach($line in $lines){'" +
+                    group + ".'+$line}}catch{'" + group + ".Error='+$_.Exception.Message.Replace([char]13,' ').Replace([char]10,' ');" +
+                    "if($_.Exception.Data['BarsNeedsElevation']){'" + group + ".NeedsElevation=1'}}");
                 if (profile) query.Append("finally{'BARS_PROFILE." + group + "='+$barsGroupClock.ElapsedMilliseconds}");
                 query.Append(';');
             }
@@ -314,12 +336,15 @@ $before=ReadPolicies $export;
             if(parts[1]=="kiosk")return KioskTouchSettings.Run(parts[0],progress);
             if(parts[1]=="certificates")return MintsifryCertificates.Run(parts[0],progress);
             if(parts[0]=="query" && parts[1]=="folders") return BarsFolderPermissions.Query();
+            if(parts[1]=="folders" && (parts[0]=="apply" || parts[0]=="defaults"))
+                return FolderPermissionBackup.Run(parts[0]=="defaults",
+                    ()=>RunScript(BarsFolderPermissions.Script(true),progress,OperationPhase(data),false,true),progress);
             if(parts[0]=="query"&&(parts[1]=="all"||parts[1]=="all-profile"||parts[1]=="quick"||parts[1]=="quick-profile"))
             {
                 bool profile = parts[1].EndsWith("-profile", StringComparison.Ordinal);
                 bool includeFolders = parts[1].StartsWith("all", StringComparison.Ordinal);
                 var clock = System.Diagnostics.Stopwatch.StartNew();
-                var result=RunScript(QueryScript(profile, includeFolders: false),progress,OperationPhase(data),true);
+                var result=RunScript(QueryScript(profile, includeFolders: false, nativeDomainRole: true),progress,OperationPhase(data),true);
                 if (profile) result.Message += Environment.NewLine + "BARS_PROFILE.powershell=" + clock.ElapsedMilliseconds;
                 clock.Restart();
                 try{result.Message+=Environment.NewLine+KioskTouchSettings.Run("query",null).Message;}
@@ -344,7 +369,7 @@ $before=ReadPolicies $export;
                 }
                 return result;
             }
-            return RunScript(Script(parts[0],parts[1]),progress,OperationPhase(data), parts[0] == "query",
+            return RunScript(Script(parts[0],parts[1],nativeDomainRole: true),progress,OperationPhase(data), parts[0] == "query",
                 parts[0] == "apply" && parts[1] == "folders");
         }
     }

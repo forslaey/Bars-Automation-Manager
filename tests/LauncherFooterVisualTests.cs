@@ -127,7 +127,7 @@ namespace ServiceTool
                     var controls = Walk(form).ToArray();
                     var about = controls.OfType<LauncherTitleButton>().Single();
                     var logo = controls.OfType<SnowBanner>().Single();
-                    var footer = new[] { "Инструкция", "Скачать комплект", "Закрыть программу" }
+                    var footer = new[] { "Инструкция", "Сведения о системе", "Скачать комплект", "Закрыть программу" }
                         .Select(text => controls.OfType<BrandButton>().Single(button => button.Text == text)).ToArray();
                     var cards = controls.OfType<Card>().ToArray();
                     foreach (var size in new[] { new Size(870, 740), new Size(1024, 620),
@@ -159,16 +159,22 @@ namespace ServiceTool
                         if (footer.Concat(cards.SelectMany(card => Walk(card).OfType<BrandButton>()))
                             .Any(button => !button.Primary || !button.LauncherAccent))
                             throw new Exception("Launcher footer uses the card button style " + test);
-                        if (footer.Any(button => button.Height != footer[0].Height || button.Top != footer[0].Top))
-                            throw new Exception("Footer heights and vertical alignment " + test);
-
-                        for (int column = 0; column < footer.Length; column++)
+                        var footerBounds = footer.Select(ScreenBounds).ToArray();
+                        var rows = footerBounds.GroupBy(b=>b.Top).OrderBy(g=>g.Key).ToArray();
+                        if(footerBounds.Any(b=>b.Height!=footerBounds[0].Height || b.Width<=0))
+                            throw new Exception("Footer action size " + test);
+                        foreach(var group in rows)
                         {
-                            var bounds = ScreenBounds(footer[column]);
-                            if (bounds.Left != columns[column].Left || bounds.Right != columns[column].Right)
-                                throw new Exception("Footer button does not match card edges " + test + " column " + column +
-                                    " button " + bounds + " card " + columns[column]);
+                            var row=group.OrderBy(b=>b.Left).ToArray();
+                            if (row.Min(b=>b.Left)<columns.First().Left-1 || row.Max(b=>b.Right)>columns.Last().Right+1 ||
+                                row.Max(b=>b.Width)-row.Min(b=>b.Width)>1)
+                                throw new Exception("Footer row width " + test);
+                            var gaps=row.Zip(row.Skip(1),(a,b)=>b.Left-a.Right).ToArray();
+                            if(gaps.Length>0 && (gaps.Min()<=0 || gaps.Max()-gaps.Min()>1))
+                                throw new Exception("Unequal footer gaps " + test);
                         }
+                        if (rows.Zip(rows.Skip(1),(a,b)=>b.Key-a.Max(x=>x.Bottom)).Any(gap=>gap<=0))
+                            throw new Exception("Overlapping footer rows " + test);
                         foreach (var button in footer.Concat<Button>(new[] { about }))
                         for (Control parent = button.Parent; parent != null; parent = parent.Parent)
                             if (!ScreenBounds(parent).Contains(ScreenBounds(button)))

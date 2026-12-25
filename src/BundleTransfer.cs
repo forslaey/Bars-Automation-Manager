@@ -124,46 +124,55 @@ namespace ServiceTool
             if(File.Exists(part)&&(File.GetAttributes(part)&FileAttributes.ReparsePoint)!=0)throw new IOException("Временный файл является ссылкой");
             long offset=File.Exists(part)?new FileInfo(part).Length:0;
             if(offset>file.Size){Quarantine(root,part);offset=0;}
-            if(offset==file.Size&&File.Exists(part)&&file.Sha256!=null&&!String.Equals(YandexBundleSource.Hash(part,token),file.Sha256,StringComparison.OrdinalIgnoreCase))
+            // A complete part goes through the same final validation as a fresh download.
+            // If that part is stale, retry once from zero without consuming a network retry.
+            bool existingComplete = offset == file.Size && file.Size > 0;
+            for (;;)
             {
-                // Quarantine only this manager's failed part; preserve it for diagnosis.
-                Quarantine(root,part);offset=0;
-            }
-            progress(offset==file.Size&&file.Size>0?file.Size-1:offset);
-            if(offset<file.Size)
-            {
-                string identity=String.Join("|",file.Path,file.Sha256??file.TransferId,file.Size);
-                string cache=SoftwarePartialDownload.Cache(cacheRoot??root,identity);
-                long network=0;
-                try
+                progress(offset==file.Size&&file.Size>0?file.Size-1:offset);
+                if(offset<file.Size)
                 {
-                    SoftwarePartialDownload.Transfer(Path.GetFileName(file.Path),identity,cache,part,token,
-                        value=>
-                        {
-                            if(stage!=null && (value.NetworkBytes==0||value.Bytes==value.Total))stage(value.Stage);
-                            long delta=value.NetworkBytes>=network?value.NetworkBytes-network:value.NetworkBytes;
-                            network=value.NetworkBytes;
-                            if(received!=null&&delta>0)received(delta);
-                            progress(value.Bytes==file.Size&&file.Size>0?file.Size-1:value.Bytes);
-                        },stage,
-                        (attempt,start,etag,read)=>
-                        {
-                            Uri uri=linkProvider(file,attempt);
-                            ValidateDownloadUri(uri);
-                            return SoftwarePartialDownload.Http(uri,attempt,start,etag,read,
-                                request=>{request.Timeout=90000;request.ServicePoint.ConnectionLimit=6;},ValidateDownloadUri);
-                        },file.Size,file.Size,file.Sha256!=null,part);
+                    string identity=String.Join("|",file.Path,file.Sha256??file.TransferId,file.Size);
+                    string cache=SoftwarePartialDownload.Cache(cacheRoot??root,identity);
+                    long network=0;
+                    try
+                    {
+                        SoftwarePartialDownload.Transfer(Path.GetFileName(file.Path),identity,cache,part,token,
+                            value=>
+                            {
+                                if(stage!=null && (value.NetworkBytes==0||value.Bytes==value.Total))stage(value.Stage);
+                                long delta=value.NetworkBytes>=network?value.NetworkBytes-network:value.NetworkBytes;
+                                network=value.NetworkBytes;
+                                if(received!=null&&delta>0)received(delta);
+                                progress(value.Bytes==file.Size&&file.Size>0?file.Size-1:value.Bytes);
+                            },stage,
+                            (attempt,start,etag,read)=>
+                            {
+                                Uri uri=linkProvider(file,attempt);
+                                ValidateDownloadUri(uri);
+                                return SoftwarePartialDownload.Http(uri,attempt,start,etag,read,
+                                    request=>{request.Timeout=90000;request.ServicePoint.ConnectionLimit=6;},ValidateDownloadUri);
+                            },file.Size,file.Size,file.Sha256!=null,part);
+                    }
+                    catch(DownloadReadException ex){throw new BundleTransientException(ex.Message,ex);}
                 }
-                catch(DownloadReadException ex){throw new BundleTransientException(ex.Message,ex);}
-            }
-            token.ThrowIfCancellationRequested();
-            if(new FileInfo(part).Length!=file.Size)throw new BundleTransientException("Передача оборвалась до получения полного файла: "+file.Path,null);
-            if(stage!=null)stage(file.Sha256==null?"Проверка архива":"Проверка SHA-256");
-            if(file.Sha256!=null&&!String.Equals(YandexBundleSource.Hash(part,token),file.Sha256,StringComparison.OrdinalIgnoreCase))
-            {
-                Quarantine(root,part);
-                if(file.Group=="Утилиты"&&ToolArchives.Supports(file.Path))throw new BundleArchiveException("SHA-256 архива не совпадает.");
-                throw new BundleTransientException("SHA-256 не совпадает; повреждённая копия сохранена в карантине",null);
+                token.ThrowIfCancellationRequested();
+                if(new FileInfo(part).Length!=file.Size)throw new BundleTransientException("Передача оборвалась до получения полного файла: "+file.Path,null);
+                if(stage!=null)stage(file.Sha256==null?"Проверка архива":"Проверка SHA-256");
+                if(file.Sha256!=null&&!String.Equals(YandexBundleSource.Hash(part,token),file.Sha256,StringComparison.OrdinalIgnoreCase))
+                {
+                    Quarantine(root,part);
+                    if (existingComplete)
+                    {
+                        existingComplete = false;
+                        offset = 0;
+                        token.ThrowIfCancellationRequested();
+                        continue;
+                    }
+                    if(file.Group=="Утилиты"&&ToolArchives.Supports(file.Path))throw new BundleArchiveException("SHA-256 архива не совпадает.");
+                    throw new BundleTransientException("SHA-256 не совпадает; повреждённая копия сохранена в карантине",null);
+                }
+                break;
             }
             if(file.Group=="Утилиты"&&ToolArchives.Supports(file.Path))
             {
@@ -188,14 +197,27 @@ namespace ServiceTool
             Directory.CreateDirectory(Path.GetDirectoryName(destination));
             lock(BundlePublication.Gate)
             {
-                BundleMaintenance.ValidateAgainstLocal(root,part,file,token,identities);
+                var runtime = LibraryCatalog.RuntimeForBundle(file.Path);
+                if (runtime != null)
+                {
+                    var candidate = LibraryDiscovery.Describe(part, file.Path);
+                    if (String.IsNullOrEmpty(file.Sha256) || candidate == null || candidate.Id != runtime.Id || candidate.Version != runtime.Version)
+                        throw new InvalidDataException("Версия или тип установщика .NET не подтверждены.");
+                    if (BundleMaintenance.HasVersionSibling(root,file,true,token)) throw new IOException("В комплекте уже есть более новая версия .NET.");
+                }
+                else BundleMaintenance.ValidateAgainstLocal(root,part,file,token,identities);
                 bool opaqueSoft=BundleRemoteFile.IsSoftContent(file.Path) && SoftwareCatalog.PackageId(file.Path)==null;
                 if(originalHash!=null&&!BundleRemoteFile.IsBarsPackage(file.Path)&&!opaqueSoft&&!(file.Group=="Утилиты"&&ToolArchives.Supports(file.Path))&&
                     !(file.Group=="Запускатель"&&BundlePackageIdentity.Read(destination,file.Path)==null))
                     BundlePackageIdentity.ValidateUpgrade(destination,part,file.Path);
                 if(stage!=null)stage("Публикация");
-                BundlePublication.Publish(part,destination,originalHash,token,null);
+                using (PerformanceTrace.Begin("bundle.publish"))
+                    BundlePublication.Publish(part,destination,originalHash,token,null,BundleRemoteFile.IsBarsPackage(file.Path) ? root : null);
                 if (identities != null) identities.Published(destination);
+                BundleMaintenance.RetirePrevious(file,destination,message => {
+                    ApplicationJournal.Event("Скачать комплект","bundle.retention",message,file.Path);
+                    if (stage != null) stage(message);
+                });
             }
             progress(file.Size);
         }

@@ -67,7 +67,7 @@ namespace ServiceTool
                         Button back = Button(form, "В меню"), report = Button(form, "Журнал"), restart = Button(form,"Перезагрузка");
                         Check(!Children(form).OfType<Button>().Any(b=>b.Text=="О программе"),"About exists only in launcher");
                         Check(restart.Left<back.Left && back.Bottom==report.Bottom && back.Height>=38,"Restart before menu on aligned footer");
-                        Check(Children(form).OfType<Label>().Any(l=>l.Text=="Менеджер системных библиотек Windows"),"Localized content heading preserves product window title");
+                        Check(Children(form).OfType<Label>().Any(l=>l.Text=="Менеджер библиотек"),"Localized content heading preserves product window title");
                         var all = Field<BrandButton>(form, "selectAll");
                         var allChecks = Field<Dictionary<string, LibraryCheck>>(form, "checks");
                         var notApplicable = ((LibraryPackage)grid.Rows[grid.Rows.Count - 1].Tag).Id;

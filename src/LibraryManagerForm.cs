@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -16,11 +16,15 @@ namespace ServiceTool
         private readonly ModuleJournalPopup liveJournal;
         private readonly LibraryGridScrollBar gridScroll = new LibraryGridScrollBar();
         private readonly ServiceGrid grid = new ServiceGrid();
-        private readonly DownloadProgressView transfer=new DownloadProgressView();
+        private readonly DownloadProgressView transfer = new DownloadProgressView
+        {
+            CompactEmptyDetails = true,
+            AutoFitParentRow = false
+        };
         private readonly Label summary, sourceLabel, activity;
         private readonly BrandButton refresh, install, stop, report, selectAll;
         private readonly RefreshToggle monitor = new RefreshToggle();
-        private readonly JournalTextBox journal = new JournalTextBox();
+        private readonly JournalTextBox journal = new JournalTextBox { FollowUpdates = true };
         private readonly Timer timer = new Timer { Interval = 30000 };
         private readonly Dictionary<string, LibraryCheck> checks = new Dictionary<string, LibraryCheck>();
         private readonly HashSet<string> selection = new HashSet<string>();
@@ -38,12 +42,14 @@ namespace ServiceTool
         private bool closeAfterCancel;
         private bool rebootRequired, pendingRestart;
         private readonly BrandButton restart;
-        private readonly ToolTip restartHelp = new ToolTip();
+        private readonly ToolTip restartHelp = new DisabledHoverToolTip();
         private readonly TableLayoutPanel statusLayout;
         private readonly Card tableCard;
         private readonly TableLayoutPanel actions;
         private readonly RowStyle actionsRow = new RowStyle(SizeType.Absolute, 62);
-        private readonly RowStyle progressRow = new RowStyle(SizeType.Absolute, 82);
+        private readonly RowStyle progressRow = new RowStyle(SizeType.Absolute, 54);
+        private RowStyle footerRow = new RowStyle(SizeType.Absolute, 94);
+        private readonly RowStyle footerActivityRow = new RowStyle(SizeType.Absolute, 32);
         private readonly BrandButton windowsComponents;
         private Func<bool, DialogResult> confirmCancellation = null;
         internal const string CancelWarning = "Отменить очередь и завершить процессы текущего установщика?\r\n\r\nСначала отправим запрос закрытия; через 2 секунды завершим оставшиеся процессы этой очереди. Принудительное прерывание может оставить компонент установленным частично. Полный откат не гарантирован; после отмены нужна проверка.\r\n\r\nСистемную службу Windows Installer и посторонние установки не завершаем. Windows может продолжить завершение своей операции или откат.";
@@ -72,14 +78,14 @@ namespace ServiceTool
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             const int titleHeight = 32, monitorRowHeight = 28, sourceRowHeight = 33, cardBottom = 7, cardGap = 9;
             int statusHeight = titleHeight + monitorRowHeight + sourceRowHeight + ModuleHeadingStyle.Top + cardBottom + cardGap;
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, statusHeight)); body.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); body.RowStyles.Add(progressRow); body.RowStyles.Add(new RowStyle(SizeType.Absolute, 94));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, statusHeight)); body.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); body.RowStyles.Add(progressRow); body.RowStyles.Add(footerRow);
             var status = new Card { Dock = DockStyle.Fill, Padding = new Padding(ModuleHeadingStyle.Left,ModuleHeadingStyle.Top,12,cardBottom), Margin = new Padding(0, 0, 0, cardGap) };
             statusLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 4, Margin = Padding.Empty };
             statusLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             statusLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0)); // Theme switch on compact screens.
             statusLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
             statusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, titleHeight)); statusLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); statusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, monitorRowHeight)); statusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, sourceRowHeight));
-            Label title = ModuleHeading("Менеджер системных библиотек Windows"); statusLayout.Controls.Add(title, 0, 0);
+            Label title = ModuleHeading("Менеджер библиотек"); statusLayout.Controls.Add(title, 0, 0);
             monitor.Text = "Проверять каждые 30 с"; monitor.AccessibleName = "Проверять каждые 30 секунд"; monitor.Dock = DockStyle.None; monitor.Anchor = AnchorStyles.Right; monitor.Checked = true; monitor.Height = 28;
             // Balance the card's top inset against the space above the folder button.
             monitor.Margin = new Padding(0, 0, 0, ModuleHeadingStyle.Top - 2);
@@ -120,7 +126,7 @@ namespace ServiceTool
                         source = selected;
                         UpdateSource();
                     }
-                    catch (Exception ex) { Log("Не удалось выбрать папку установщиков. " + ex.Message); return; }
+                    catch (Exception ex) { WriteLibraryLog("Не удалось открыть выбранную папку установщиков.", ex.ToString()); return; }
                 }
                 await RefreshAsync(true);
             };
@@ -130,8 +136,10 @@ namespace ServiceTool
             status.Controls.Add(statusLayout);
             body.Controls.Add(status, 0, 0);
             tableCard = new Card { Dock = DockStyle.Fill, Padding = new Padding(12, 10, 12, 12), Margin = new Padding(0, 0, 0, 12) };
-            var tableLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty };
-            tableLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); tableLayout.RowStyles.Add(new RowStyle(SizeType.Absolute,0)); tableLayout.RowStyles.Add(actionsRow); tableLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var tableLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+            tableLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            tableLayout.RowStyles.Add(actionsRow);
+            tableLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             actions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1, Margin = new Padding(0, 0, 0, 10) };
             foreach (int weight in new[] { 1, 1, 1, 1, 1, 1 }) actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F/6)); actions.Padding=new Padding(0,0,14,0);actions.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             refresh = Button("Сканировать систему", false); refresh.Click += async delegate { await RefreshAsync(true); };
@@ -140,12 +148,30 @@ namespace ServiceTool
             install = Button("Установить выбранные", true); install.Click += async delegate { await InstallAsync(); };
             stop = Button("Отменить операцию", false); stop.Margin = Padding.Empty; stop.Enabled = false;
             stop.Click += delegate { if (installing && !cancelRequested && ConfirmCancel(false)) RequestCancellation(false); };
-            actions.Controls.Add(install, 0, 0); actions.Controls.Add(select, 1, 0); actions.Controls.Add(selectAll, 2, 0); actions.Controls.Add(refresh, 3, 0); actions.Controls.Add(stop, 5, 0); tableLayout.Controls.Add(actions, 0, 1);
+            actions.Controls.Add(install, 0, 0); actions.Controls.Add(select, 1, 0); actions.Controls.Add(selectAll, 2, 0); actions.Controls.Add(refresh, 3, 0); actions.Controls.Add(stop, 5, 0); tableLayout.Controls.Add(actions, 0, 0);
             var network=Button("Обновления .NET",false);network.Margin=new Padding(0,0,10,0);
             network.Click += async delegate { await OpenDotNetUpdates(); };
-            actions.Controls.Add(network,4,0);ModuleNavigation.EqualButtons(actions,gridScroll);
+            actions.Controls.Add(network,4,0);
+            ModuleNavigation.FooterWithHeight(actions, false, 52, install, select, selectAll, refresh, network, stop);
+            bool actionLayoutQueued = false;
+            tableLayout.Layout += delegate
+            {
+                if (actionLayoutQueued || !tableLayout.IsHandleCreated || IsDisposed) return;
+                actionLayoutQueued = true;
+                tableLayout.BeginInvoke((MethodInvoker)delegate
+                {
+                    try
+                    {
+                        if (IsDisposed || !Visible) return;
+                        int height = ModuleNavigation.PreferredFooterHeight(actions) + actions.Margin.Vertical;
+                        if (actionsRow.Height != height) actionsRow.Height = height;
+                        if (actions.Height + actions.Margin.Vertical != height) tableLayout.PerformLayout();
+                    }
+                    finally { actionLayoutQueued = false; }
+                });
+            };
             ConfigureGrid(); var gridSlot = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-            gridScroll.LimitTrackToWholeRows=true;gridScroll.UseCardBackground=true; gridScroll.Dock = DockStyle.Right; gridScroll.Width = 14; gridScroll.Bind(grid); gridSlot.Controls.Add(grid); gridSlot.Controls.Add(gridScroll); tableLayout.Controls.Add(gridSlot, 0, 2); tableCard.Controls.Add(tableLayout); body.Controls.Add(tableCard, 0, 1);
+            gridScroll.LimitTrackToWholeRows=true;gridScroll.UseCardBackground=true; gridScroll.Dock = DockStyle.Right; gridScroll.Width = 14; gridScroll.Bind(grid); gridSlot.Controls.Add(grid); gridSlot.Controls.Add(gridScroll); tableLayout.Controls.Add(gridSlot, 0, 1); tableCard.Controls.Add(tableLayout); body.Controls.Add(tableCard, 0, 1);
             liveJournal = new ModuleJournalPopup(this, journal, () => Colors, "Журнал проверки и установки", OpenJournal);
             transfer.Dock = DockStyle.Fill; transfer.Margin = new Padding(0, 2, 0, 2); body.Controls.Add(transfer, 0, 2);
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 2, Padding = new Padding(0, 10, 0, 0), Margin = Padding.Empty };
@@ -163,14 +189,84 @@ namespace ServiceTool
             ModuleNavigation.RightAlignedFooter(footer, report, windowsComponents, restart, back, close);
             var footerStack = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
             footerStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            footerStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+            footerStack.RowStyles.Add(footerActivityRow);
             footerStack.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             footerStack.Controls.Add(activity, 0, 0);
             footerStack.Controls.Add(footer, 0, 1);
             body.Controls.Add(footerStack, 0, 3);
             Root.AutoScroll = false;
-            TableWorkspace.CompactColumns(grid, Button("Сведения о строке", false), 4, 2, 3, 6);
-            Root.Controls.Add(TableWorkspace.WithFooter(body, grid, footerStack), 0, 1); SetTheme(Colors.Dark, false); UpdateSource();
+            TableWorkspace.FitWholeRows(grid, gridScroll, () => grid.Parent.Controls.OfType<Button>()
+                .Where(button => button.Visible && button.Dock == DockStyle.Bottom).Sum(button => button.Height));
+            // Progress belongs to the fixed footer, not to the scrolling table.
+            body.Controls.Remove(transfer);
+            body.RowStyles.RemoveAt(2); body.RowCount = 3; body.SetRow(footerStack, 2);
+            footerStack.RowCount = 3;
+            footerStack.SetRow(activity, 1); footerStack.SetRow(footer, 2);
+            footerStack.RowStyles.Insert(0, progressRow);
+            footerStack.Controls.Add(transfer, 0, 0);
+            body.RowStyles[2].Height += progressRow.Height;
+            var workspace = (TableLayoutPanel)TableWorkspace.WithFooter(body, grid, footerStack, 4);
+            TableWorkspace.CompactColumns(grid, Button("Сведения о строке", false),
+                (FillContentPanel)workspace.GetControlFromPosition(0, 0), 4, 2, 3, 6);
+            footerRow = workspace.RowStyles[1];
+            // On short screens use the space alongside the two rows of full-size buttons.
+            footerStack.ColumnCount = 2;
+            var buttonColumn = new ColumnStyle(SizeType.Absolute, 0);
+            footerStack.ColumnStyles.Add(buttonColumn);
+            bool beside = false, reserving = false, pendingMeasure = false;
+            LayoutEventHandler reserveFooter = null;
+            reserveFooter = delegate {
+                if (!IsHandleCreated || IsDisposed || reserving) return;
+                reserving = true;
+                try
+                {
+                float scale;
+                using (var graphics = footerStack.CreateGraphics()) scale = graphics.DpiX / 96F;
+                int gap = ModuleNavigation.ScaleGap(scale);
+                int buttonWidth = (int)Math.Round(ModuleNavigation.FooterButtonWidth * scale);
+                int group = 3 * buttonWidth + gap * 2;
+                int available = footerStack.ClientSize.Width;
+                bool side = ClientSize.Height <= 560 * scale && available >= group + gap + 210 * scale &&
+                    available < 5 * buttonWidth + gap * 4;
+                if (side != beside || buttonColumn.Width != (side ? group : 0))
+                {
+                    beside = side;
+                    footerStack.SuspendLayout();
+                    try
+                    {
+                        buttonColumn.Width = side ? group : 0;
+                        footerStack.SetCellPosition(footer, new TableLayoutPanelCellPosition(side ? 1 : 0, side ? 0 : 2));
+                        footerStack.SetRowSpan(footer, side ? 3 : 1);
+                        footerStack.SetRowSpan(activity, side ? 2 : 1);
+                        transfer.Margin = new Padding(0, transfer.Margin.Top, side ? gap : 0, transfer.Margin.Bottom);
+                        activity.Margin = new Padding(0, 0, side ? gap : 0, activity.Margin.Bottom);
+                    }
+                    finally { footerStack.ResumeLayout(true); }
+                    // TableLayoutPanel can still report the old button column during a move.
+                    // Measure once more after WinForms commits the new spans and widths.
+                    if (!pendingMeasure)
+                    {
+                        pendingMeasure = true;
+                        BeginInvoke((MethodInvoker)delegate {
+                            pendingMeasure = false;
+                            if (IsDisposed || Disposing || !IsHandleCreated) return;
+                            reserveFooter(footerStack, null);
+                            workspace.PerformLayout();
+                        });
+                    }
+                }
+                int progressHeight = transfer.RequiredHeight;
+                if (progressRow.Height != progressHeight) progressRow.Height = progressHeight;
+                int info = progressHeight + (int)Math.Ceiling(footerActivityRow.Height);
+                int buttonsHeight = ModuleNavigation.PreferredFooterHeight(footer);
+                int minimum = beside ? Math.Max(info, buttonsHeight) : info + buttonsHeight;
+                if (footerRow.Height != minimum) footerRow.Height = minimum;
+                }
+                finally { reserving = false; }
+            };
+            footerStack.Layout += reserveFooter;
+            footer.Layout += reserveFooter;
+            Root.Controls.Add(workspace, 0, 1); SetTheme(Colors.Dark, false); UpdateSource();
             ClientSizeChanged += delegate { UpdateBannerHeight(); };
             VisibleChanged += delegate { timer.Enabled = Visible && monitor.Checked && !preview && !installing && !checking; };
             timer.Tick += async delegate { if (!installing && !checking && Visible) await RefreshAsync(false); };
@@ -178,7 +274,7 @@ namespace ServiceTool
             {
                 UpdateBannerHeight();
                 if (preview) { FillPreview(); return; }
-                if (!String.IsNullOrEmpty(sourceError)) Log(sourceError);
+                if (!String.IsNullOrEmpty(sourceError)) WriteLibraryLog("Сохранённый каталог не удалось прочитать. Проверяем доступные компоненты.", sourceError);
                 await RefreshAsync(true); if (!IsDisposed && !Disposing) timer.Enabled = Visible && monitor.Checked;
             };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
@@ -211,7 +307,7 @@ namespace ServiceTool
             int themeWidth = compact ? px(96) : 0;
             if (statusLayout.ColumnStyles[1].Width != themeWidth) statusLayout.ColumnStyles[1].Width = themeWidth;
             SetResponsiveBanner(statusLayout, compact, scale);
-            int headerHeight = px(shortTable ? 38 : compact ? 44 : 56);
+            int headerHeight = px(shortTable ? 28 : compact ? 44 : 56);
             if (grid.ColumnHeadersHeight != headerHeight) grid.ColumnHeadersHeight = headerHeight;
 
             var wrap = shortTable ? DataGridViewTriState.False : DataGridViewTriState.True;
@@ -219,16 +315,17 @@ namespace ServiceTool
             Root.Padding = new Padding(px(26), px(shortTable ? 8 : 12), px(26), px(shortTable ? 8 : 12));
             tableCard.Padding = new Padding(px(12), px(shortTable ? 6 : 10), px(12), px(shortTable ? 6 : 12));
             tableCard.Margin = new Padding(0, 0, 0, px(shortTable ? 6 : 12));
-            actions.Margin = new Padding(0, 0, 0, px(shortTable ? 6 : 10));
-            int actionHeight = px(shortTable ? 52 : 62);
-            if (actionsRow.Height != actionHeight) actionsRow.Height = actionHeight;
+            actions.Margin = new Padding(0, 0, 0, px(10));
+            int activityHeight = px(shortTable ? 20 : 32);
+            if (footerActivityRow.Height != activityHeight) footerActivityRow.Height = activityHeight;
+            activity.Margin = new Padding(0, 0, activity.Margin.Right, shortTable ? 0 : ModuleNavigation.ActionGap);
 
             if (transfer.InlineDetails != compact)
             {
                 transfer.InlineDetails = compact;
-                progressRow.Height = px(compact ? 56 : 82);
                 transfer.Invalidate();
             }
+            activity.Parent.PerformLayout();
         }
         private void MeasureTableColumns(Graphics graphics)
         {
@@ -364,6 +461,12 @@ namespace ServiceTool
         }
         private void Log(string text)
         {
+            WriteLibraryLog(text, null);
+        }
+
+        private void WriteLibraryLog(string text, string details)
+        {
+            ApplicationJournal.Event("Менеджер библиотек", "libraries.log", text, details);
             if (IsDisposed) return; text = OperationMessage.FinishSentence(text); journal.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + text + Environment.NewLine); journal.SelectionStart = journal.TextLength; journal.ScrollToCaret();
             if (journal.TextLength > 150000) journal.Text = journal.Text.Substring(journal.TextLength - 100000);
             if (operationJournal != null)
@@ -371,11 +474,38 @@ namespace ServiceTool
                 try { operationJournal.Append(text); journalWriteFailed = false; }
                 catch (Exception ex)
                 {
-                    if (!journalWriteFailed) journal.AppendText("Не удалось записать журнал на диск: " + ex.Message + ". Записи остаются в памяти; повторим сохранение при завершении." + Environment.NewLine);
+                    if (!journalWriteFailed)
+                    {
+                        ApplicationJournal.Failure("Менеджер библиотек", "libraries.journal.write", ex);
+                        journal.AppendText("Не удалось записать журнал на диск. Записи остались в окне. При завершении повторим сохранение." + Environment.NewLine);
+                    }
                     journalWriteFailed = true;
                 }
             }
         }
+        private static string InstallerOutcome(LibraryInstallResult result)
+        {
+            switch (result.ExitCode)
+            {
+                case 0: return "Установщик завершил работу.";
+                case 3010: case 1641: return "Для завершения изменений требуется перезагрузка.";
+                case 1602: case 1223: return "Пользователь отменил операцию.";
+                case 1618: return "В Windows уже выполняется другая установка. Дождись её завершения.";
+                case 5: return "Windows отказала в доступе. Проверь права на установку.";
+                case 1612: return "Windows не нашла исходные файлы установщика.";
+                case 1638: return "Windows обнаружила другую версию компонента.";
+                default: return "Установщик сообщил об ошибке. Подробности доступны в техническом журнале.";
+            }
+        }
+
+        private void LogInstallerResult(string package, LibraryOperation step, LibraryInstallResult result)
+        {
+            string details = "operation=" + step + " | exit=" + result.ExitCode +
+                " | hex=0x" + result.ExitCode.ToString("X8") + " | Windows=" + new Win32Exception(result.ExitCode).Message +
+                " | state=" + result.State + " | installer=" + result.Message + " | log=" + result.LogPath;
+            WriteLibraryLog(package + ". " + InstallerOutcome(result), details);
+        }
+
         private void SelectMissing()
         {
             useFocusedRow = false; explicitSelection = false; selection.Clear(); foreach (LibraryCheck check in VisibleChecks) if (check.Package.Recommended && LibraryVersions.NeedsInstall(check)) selection.Add(check.Package.Id);
@@ -427,22 +557,25 @@ namespace ServiceTool
             int scroll = grid.FirstDisplayedScrollingRowIndex; binding = true;
             try
             {
-                grid.Rows.Clear();
-                foreach (LibraryCheck check in LibraryPresentation.Sort(VisibleChecks))
+                using (grid.BatchUpdate())
                 {
-                    LibraryPackage package = check.Package;
-                    string detail = (package.Preview ? "Предварительная версия. " : "") + (package.Interactive ? "С собственным окном установки. " : "") + check.Detail;
-                    int index = grid.Rows.Add(selection.Contains(package.Id), package.Name, LibraryVersions.Required(package), LibraryPresentation.SystemVersion(check), package.Architecture == "both" ? "x86 / x64" : package.Architecture, check.Caption, LibraryVersions.Advice(check));
-                    foreach (DataGridViewCell cell in grid.Rows[index].Cells)
+                    grid.Rows.Clear();
+                    foreach (LibraryCheck check in LibraryPresentation.Sort(VisibleChecks))
                     {
-                        string value = cell.Value as string;
-                        cell.ToolTipText = String.IsNullOrEmpty(value) ? detail : value + Environment.NewLine + detail;
+                        LibraryPackage package = check.Package;
+                        string detail = (package.Preview ? "Предварительная версия. " : "") + (package.Interactive ? "С собственным окном установки. " : "") + check.Detail;
+                        int index = grid.Rows.Add(selection.Contains(package.Id), package.Name, LibraryVersions.Required(package), LibraryPresentation.SystemVersion(check), package.Architecture == "both" ? "x86 / x64" : package.Architecture, check.Caption, LibraryVersions.Advice(check));
+                        foreach (DataGridViewCell cell in grid.Rows[index].Cells)
+                        {
+                            string value = cell.Value as string;
+                            cell.ToolTipText = String.IsNullOrEmpty(value) ? detail : value + Environment.NewLine + detail;
+                        }
+                        grid.Rows[index].Tag = package; grid.Rows[index].Cells[0].ReadOnly = true;
+                        StyleLibraryStatus(grid.Rows[index]);
+                        if (package.Id == active) grid.CurrentCell = grid.Rows[index].Cells[1];
                     }
-                    grid.Rows[index].Tag = package; grid.Rows[index].Cells[0].ReadOnly = true;
-                    StyleLibraryStatus(grid.Rows[index]);
-                    if (package.Id == active) grid.CurrentCell = grid.Rows[index].Cells[1];
+                    if (scroll >= 0 && scroll < grid.Rows.Count) grid.FirstDisplayedScrollingRowIndex = scroll;
                 }
-                if (scroll >= 0 && scroll < grid.Rows.Count) grid.FirstDisplayedScrollingRowIndex = scroll;
             }
             finally { binding = false; } UpdateSummary();
         }
@@ -515,6 +648,7 @@ namespace ServiceTool
             string downloadedTo = pendingDotNetSource;
             pendingDotNetSource = null;
             if (preview || !Directory.Exists(downloadedTo)) return;
+            await CleanupDeferredInstallersAsync();
             if (!Directory.Exists(source))
             {
                 source = downloadedTo;
@@ -528,28 +662,36 @@ namespace ServiceTool
         internal async Task RefreshAsync(bool refreshSource)
         {
             if (checking || installing || IsDisposed) return;
-            bool showProgress=refreshSource&&!firstScan;if(showProgress)transfer.BeginOperation("Проверяем компоненты…",true,LibraryCatalog.All().Count());checking = true; windowsComponents.Enabled = false; refresh.Enabled = install.Enabled = restart.Enabled = false; activity.Text = "Проверяем систему…";
+            bool showProgress=refreshSource&&!firstScan;if(showProgress)transfer.BeginOperation("Проверяем компоненты…",true,LibraryCatalog.All().Count());checking = true;
+            var waiting = new DelayedOperationFeedback(() =>
+            {
+                if (IsDisposed) return;
+                windowsComponents.Enabled = refresh.Enabled = install.Enabled = restart.Enabled = false;
+                activity.Text = "Проверяем систему…";
+            });
             try
             {
+                if (!preview) await CleanupDeferredInstallersAsync();
                 if (refreshSource && !String.IsNullOrEmpty(source) && Directory.Exists(source))
                 {
                     try { using (PerformanceTrace.Begin("libraries.source")) await ReadSourceAsync(); }
-                    catch (Exception ex) { Log("Источник не обновлён; проверяем систему по сохранённому каталогу: " + ex.Message); }
+                    catch (Exception ex) { WriteLibraryLog("Не удалось обновить источник. Проверяем систему по сохранённому каталогу.", ex.ToString()); }
                 }
                 List<LibraryCheck> found = await Task.Run(() => PerformanceTrace.Measure("libraries.scan.worker", () => LibraryDetection.Scan((done,total,name)=>{if(showProgress){transfer.SetWork(total);transfer.OperationReporter("Проверен компонент: "+name);transfer.CompleteStep();}})));
                 if (IsDisposed || Disposing) return;
                 checks.Clear(); foreach (LibraryCheck check in found) checks[check.Package.Id] = check;
                 if (firstScan) {
                     SelectMissing(); firstScan = false;
-                    if (!preview) try { var saved = PausedLibraryQueue.Load(); if (saved.Count > 0) { selection.Clear(); foreach (var id in saved) if (checks.ContainsKey(id) && checks[id].State != LibraryState.NotApplicable) selection.Add(id); Log("Восстановлен выбор приостановленной очереди. Проверь состояния и выбери действие заново; автоматически ничего не запускается."); } } catch (Exception ex) { Log("Не удалось восстановить выбор: " + ex.Message); }
+                    if (!preview) try { var saved = PausedLibraryQueue.Load(); if (saved.Count > 0) { selection.Clear(); foreach (var id in saved) if (checks.ContainsKey(id) && checks[id].State != LibraryState.NotApplicable) selection.Add(id); Log("Восстановлен выбор приостановленной очереди. Проверь состояния и выбери действие заново; автоматически ничего не запускается."); } } catch (Exception ex) { WriteLibraryLog("Не удалось восстановить выбор компонентов.", ex.ToString()); }
                 }
-                UpdateRestartAvailability();
+                waiting.Dispose();
                 RenderRows(); Log("Проверка завершена. Подходящих компонентов: " + checks.Values.Count(c => c.State == LibraryState.Installed) + " из " + checks.Count + "; нужно обновить: " + checks.Values.Count(c => c.Relation == LibraryRelation.Older) + "; нужна проверка: " + checks.Values.Count(c => c.State == LibraryState.Unknown) + ".");
                 activity.Text = "Проверка работает без папки установщиков.";if(showProgress)transfer.FinishOperation("Проверка компонентов завершена.",success:true);
             }
-            catch (Exception ex) { if(showProgress)transfer.FinishOperation("Проверка не завершена",failed:true);Log("Ошибка проверки: " + ex.Message); activity.Text = "Не удалось завершить проверку."; }
+            catch (Exception ex) { if(showProgress)transfer.FinishOperation("Проверка не завершена",failed:true);WriteLibraryLog("Не удалось завершить проверку компонентов.", ex.ToString()); activity.Text = "Не удалось завершить проверку."; }
             finally
             {
+                waiting.Dispose();
                 checking = false;
                 if (!IsDisposed)
                 {
@@ -559,6 +701,16 @@ namespace ServiceTool
             }
             await RefreshPendingDotNetAsync();
         }
+        private async Task CleanupDeferredInstallersAsync()
+        {
+            var messages = new List<string>();
+            await Task.Run(() => InstallerRetention.DrainDotNet(messages.Add));
+            foreach (string message in messages)
+            {
+                int separator = message.IndexOf(": ", StringComparison.Ordinal);
+                WriteLibraryLog(separator < 0 ? message : message.Substring(0, separator), message);
+            }
+        }
         private async Task ReadSourceAsync()
         {
             string external = Path.Combine(source, "libraries.catalog.xml");
@@ -567,9 +719,9 @@ namespace ServiceTool
             List<LibraryPackage> packages = await Task.Run(() => LibraryDiscovery.Scan(source, SafeActivity,
                 () => installing && cancelRequested, warnings.Add));
             if (IsDisposed || Disposing) return;
-            foreach (string warning in warnings) Log(warning);
+            if (warnings.Count != 0) WriteLibraryLog("При чтении каталога получены предупреждения (" + warnings.Count + "). Подробности по файлам есть в техническом журнале.", String.Join(" | ", warnings));
             LibraryCatalog.MergeDiscovered(packages);
-            try { LibraryCatalog.Save(LibraryCatalog.CachePath); } catch (Exception ex) { Log("Каталог доступен в сеансе, но не сохранён: " + ex.Message); }
+            try { LibraryCatalog.Save(LibraryCatalog.CachePath); } catch (Exception ex) { WriteLibraryLog("Каталог доступен до закрытия программы. Сохранить его на диск не удалось.", ex.ToString()); }
             Log("Каталог обновлён из метаданных: " + packages.Count + " пакетов. Для изменения версий пересборка не нужна.");
         }
         private void SafeActivity(string text)
@@ -607,164 +759,204 @@ namespace ServiceTool
                 using (var dialog = new FolderBrowserDialog { Description = "Выбери папку комплекта Менеджер автоматизации Барс или папку _libraries", ShowNewFolderButton = false, SelectedPath = BundleFolders.PickerStart(source) })
                 { if (ScopedDialogs.Show(this, dialog) != DialogResult.OK) return;
                     try { source = LibrarySource.NormalizeRoot(dialog.SelectedPath); }
-                    catch (Exception ex) { Log("Не удалось выбрать папку: " + ex.Message); return; } }
+                    catch (Exception ex) { WriteLibraryLog("Не удалось открыть выбранную папку.", ex.ToString()); return; } }
             }
             }
             UpdateSource(); transfer.BeginOperation("Подготавливаем выбранные компоненты…"); bool queueComplete=false;
             libraryPlanReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             installing = true; windowsComponents.Enabled = false; stopRequested = cancelRequested = closeAfterCancel = false; timer.Stop(); install.Enabled = refresh.Enabled = selectAll.Enabled = restart.Enabled = false; stop.Enabled = true;
             string archiveStage = null;
+            bool attemptedInstall = false;
             var preparedArchives = new Dictionary<string, LibraryPackage>(StringComparer.OrdinalIgnoreCase);
             foreach (DataGridViewRow row in grid.Rows) row.Cells[0].ReadOnly = true;
             try
             {
-                string reports = Path.Combine(ApplicationStorage.DirectoryPath, "LibraryReports"); Directory.CreateDirectory(reports);
-                operationJournal = new LibraryJournal(source, operation, targets.Select(c => c.Package.Name).ToArray());
-                journalWriteFailed = false;
-                Log("Журнал этой операции: " + operationJournal.FilePath);
-                foreach (LibraryCheck target in targets) Log(target.Package.Name + ": до начала — " + target.Caption + "; версия в системе: " + (String.IsNullOrEmpty(target.ActualVersion) ? "не обнаружена" : target.ActualVersion) + "; версия в комплекте: " + LibraryVersions.Required(target.Package) + ".");
-                Log("Подготавливаем выбранные компоненты. Они будут обработаны по очереди, один за другим. При отмене уже выполненные изменения могут сохраниться.");
-                if (operation != LibraryOperation.Remove) await ReadSourceAsync();
-                Directory.CreateDirectory(ApplicationStorage.DirectoryPath); if (operation != LibraryOperation.Remove) File.WriteAllText(ApplicationStorage.FilePath("library-source.txt"), source, Encoding.UTF8);
-                List<LibraryPackage> chosen = targetIds.Select(LibraryCatalog.Find).Where(p => p != null).ToList();
-                List<LibraryPackage> plan = operation == LibraryOperation.Remove ? chosen.Where(p => p.Kind != LibraryKind.Composite).OrderByDescending(p => p.Order).ToList() : LibraryPlan.Expand(chosen);
-                libraryPlanReady.TrySetResult(true);
-                foreach (LibraryPackage dependency in plan.Where(p => !targetIds.Contains(p.Id))) Log("Добавлена зависимость: " + dependency.Name);
-                var needed = new List<LibraryPackage>();
-                foreach (LibraryPackage package in plan)
+                try
                 {
-                    if (stopRequested) break;
-                    LibraryCheck state = await Task.Run(() => LibraryDetection.Check(package)); checks[package.Id] = state;
-                    bool required = operation != LibraryOperation.Remove && LibraryPlan.RequiredFirst(package);
-                    if (operation == LibraryOperation.Remove && !LibraryVersions.CanRemove(state)) { Log(package.Name + ": удаление не выполнялось — подходящий установленный компонент для удаления не найден. " + state.Detail); continue; }
-                    if (state.State == LibraryState.Installed && (operation == LibraryOperation.Install || operation == LibraryOperation.Update || state.Relation == LibraryRelation.Newer || !targetIds.Contains(package.Id))) { Log(package.Name + ": установка не требуется — подходящая или более новая версия уже есть в системе. " + state.Detail); continue; }
-                    if (state.State == LibraryState.NotApplicable || required && state.State == LibraryState.Unknown)
-                        throw new InvalidOperationException((required ? "Обязательный компонент «" : "Компонент «") +
-                            package.Name + "». " + state.Detail);
-                    if (state.State == LibraryState.Unknown && (operation == LibraryOperation.Install || operation == LibraryOperation.Update ||
-                        operation == LibraryOperation.Reinstall && !LibraryVersions.CanRemove(state)))
+                    string reports = ApplicationJournal.InstallerFolder("LibraryReports"); Directory.CreateDirectory(reports);
+                    operationJournal = new LibraryJournal(source, operation, targets.Select(c => c.Package.Name).ToArray());
+                    journalWriteFailed = false;
+                    WriteLibraryLog("Начата запись журнала операции.", operationJournal.FilePath);
+                    foreach (LibraryCheck target in targets) Log(target.Package.Name + ": до начала — " + target.Caption + "; версия в системе: " + (String.IsNullOrEmpty(target.ActualVersion) ? "не обнаружена" : target.ActualVersion) + "; версия в комплекте: " + LibraryVersions.Required(target.Package) + ".");
+                    Log("Подготавливаем выбранные компоненты. Они будут обработаны по очереди, один за другим. При отмене уже выполненные изменения могут сохраниться.");
+                    if (operation != LibraryOperation.Remove) await ReadSourceAsync();
+                    Directory.CreateDirectory(ApplicationStorage.DirectoryPath); if (operation != LibraryOperation.Remove) File.WriteAllText(ApplicationStorage.FilePath("library-source.txt"), source, Encoding.UTF8);
+                    List<LibraryPackage> chosen = targetIds.Select(LibraryCatalog.Find).Where(p => p != null).ToList();
+                    List<LibraryPackage> plan = operation == LibraryOperation.Remove ? chosen.Where(p => p.Kind != LibraryKind.Composite).OrderByDescending(p => p.Order).ToList() : LibraryPlan.Expand(chosen);
+                    libraryPlanReady.TrySetResult(true);
+                    foreach (LibraryPackage dependency in plan.Where(p => !targetIds.Contains(p.Id))) Log("Добавлена зависимость: " + dependency.Name);
+                    var needed = new List<LibraryPackage>();
+                    var beforeQueue = await Task.Run(() => LibraryDetection.CheckSelected(plan, () => cancelRequested));
+                    foreach (LibraryCheck state in beforeQueue)
                     {
-                        Log(package.Name + ": пропущено до подтверждения состояния. " + state.Detail);
-                        continue;
-                    }
-                    if (operation == LibraryOperation.Reinstall && (state.Relation == LibraryRelation.Newer || state.HasNewerParts))
-                        throw new InvalidOperationException(package.Name + ": переустановка старым комплектом заблокирована");
-                    if (operation != LibraryOperation.Remove && (package.Kind == LibraryKind.VcBundle || package.Kind == LibraryKind.VcLegacy))
-                    {
-                        try { await Task.Run(() => LibraryVcProfiles.ValidateNoDowngrade(package, LibraryMaintenance.Inventory())); }
-                        catch (InvalidOperationException error)
-                        { throw new InvalidOperationException("Обязательный компонент «" + package.Name + "». " + error.Message, error); }
-                    }
-                    needed.Add(package);
-                }
-                if (!stopRequested && operation != LibraryOperation.Remove)
-                    await Task.Run(() => needed.ForEach(LibraryDevExpress.VerifyPrerequisite));
-                if (operation != LibraryOperation.Remove && needed.Any(package => VcArchivePackage.Matches(package.RelativePath)))
-                {
-                    archiveStage = Path.Combine(Path.GetTempPath(), "bars-vc-" + Guid.NewGuid().ToString("N"));
-                    Directory.CreateDirectory(archiveStage);
-                }
-                foreach (LibraryPackage package in needed)
-                {
-                    if (stopRequested) break;
-                    if (operation == LibraryOperation.Remove || operation == LibraryOperation.Reinstall && LibraryVersions.CanRemove(checks[package.Id]))
-                    {
-                        SafeActivity("Проверяем деинсталлятор: " + package.Name + "…");
-                        await Task.Run(() =>
+                        if (stopRequested) break;
+                        LibraryPackage package = state.Package;
+                        checks[package.Id] = state;
+                        bool required = operation != LibraryOperation.Remove && LibraryPlan.RequiredFirst(package);
+                        if (operation == LibraryOperation.Remove && !LibraryVersions.CanRemove(state)) { WriteLibraryLog(package.Name + ": подходящий компонент для удаления не найден.", state.Detail); continue; }
+                        if (state.State == LibraryState.Installed && (operation == LibraryOperation.Install || operation == LibraryOperation.Update || state.Relation == LibraryRelation.Newer || !targetIds.Contains(package.Id))) { WriteLibraryLog(package.Name + ": подходящая или более новая версия уже установлена.", state.Detail); continue; }
+                        if (state.State == LibraryState.NotApplicable || required && state.State == LibraryState.Unknown)
+                            throw new InvalidOperationException((required ? "Обязательный компонент «" : "Компонент «") +
+                                package.Name + "». " + state.Detail);
+                        if (state.State == LibraryState.Unknown && (operation == LibraryOperation.Install || operation == LibraryOperation.Update ||
+                            operation == LibraryOperation.Reinstall && !LibraryVersions.CanRemove(state)))
                         {
-                            if (LibraryDevExpress.Check(package) != null || LibraryDevExpress.CanRemoveWithoutInstaller(package)) return;
-                            LibraryMaintenance.PrepareRemoval(package, LibraryMaintenance.Resolve(package), operation, Path.Combine(reports, "preflight.log"));
-                        });
-                    }
-                    if (operation != LibraryOperation.Remove)
-                    {
-                        SafeActivity("Проверяем файл: " + package.Name + "…");
-                        try
+                            WriteLibraryLog(package.Name + ": пропущено до подтверждения состояния.", state.Detail);
+                            continue;
+                        }
+                        if (operation == LibraryOperation.Reinstall && (state.Relation == LibraryRelation.Newer || state.HasNewerParts))
+                            throw new InvalidOperationException(package.Name + ": переустановка старым комплектом заблокирована");
+                        if (operation != LibraryOperation.Remove && (package.Kind == LibraryKind.VcBundle || package.Kind == LibraryKind.VcLegacy))
                         {
-                            if (VcArchivePackage.Matches(package.RelativePath))
+                            try { await Task.Run(() => LibraryVcProfiles.ValidateNoDowngrade(package, LibraryMaintenance.Inventory())); }
+                            catch (InvalidOperationException error)
+                            { throw new InvalidOperationException("Обязательный компонент «" + package.Name + "». " + error.Message, error); }
+                        }
+                        needed.Add(package);
+                    }
+                    if (!stopRequested && operation != LibraryOperation.Remove)
+                        await Task.Run(() => needed.ForEach(LibraryDevExpress.VerifyPrerequisite));
+                    if (operation != LibraryOperation.Remove && needed.Any(package => VcArchivePackage.Matches(package.RelativePath)))
+                    {
+                        archiveStage = Path.Combine(Path.GetTempPath(), "bars-vc-" + Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(archiveStage);
+                    }
+                    foreach (LibraryPackage package in needed)
+                    {
+                        if (stopRequested) break;
+                        if (operation == LibraryOperation.Remove || operation == LibraryOperation.Reinstall && LibraryVersions.CanRemove(checks[package.Id]))
+                        {
+                            SafeActivity("Проверяем деинсталлятор: " + package.Name + "…");
+                            await Task.Run(() =>
                             {
-                                SafeActivity("Распаковываем Visual C++ и проверяем установщик…");
-                                preparedArchives[package.Id] = await Task.Run(() => VcArchivePackage.Prepare(
-                                    LibrarySource.PackagePath(source, package), archiveStage, package, VcArchivePackage.Password, () => cancelRequested));
+                                if (LibraryDevExpress.Check(package) != null || LibraryDevExpress.CanRemoveWithoutInstaller(package)) return;
+                                LibraryMaintenance.PrepareRemoval(package, LibraryMaintenance.Resolve(package), operation, Path.Combine(reports, "preflight.log"));
+                            });
+                        }
+                        if (operation != LibraryOperation.Remove)
+                        {
+                            SafeActivity("Проверяем файл: " + package.Name + "…");
+                            try
+                            {
+                                if (VcArchivePackage.Matches(package.RelativePath))
+                                {
+                                    SafeActivity("Распаковываем Visual C++ и проверяем установщик…");
+                                    preparedArchives[package.Id] = await Task.Run(() => VcArchivePackage.Prepare(
+                                        LibrarySource.PackagePath(source, package), archiveStage, package, VcArchivePackage.Password, () => cancelRequested));
+                                }
+                                else await Task.Run(() => LibrarySource.VerifyFile(LibrarySource.PackagePath(source, package), package, () => cancelRequested));
                             }
-                            else await Task.Run(() => LibrarySource.VerifyFile(LibrarySource.PackagePath(source, package), package, () => cancelRequested));
-                        }
-                        catch (Exception error)
-                        {
-                            if (error is OperationCanceledException) throw;
-                            throw new InvalidOperationException((LibraryPlan.RequiredFirst(package) ? "Обязательный компонент «" : "Компонент «") +
-                                package.Name + "». Не удалось подготовить установщик. " + error.Message, error);
-                        }
-                    }
-                }
-                if (stopRequested || needed.Count == 0) { transfer.FinishOperation(needed.Count==0?"Для выбранных компонентов нет действий.":"Очередь остановлена до запуска установщиков.");Log(needed.Count == 0 ? "Для выбранных компонентов нет действий в этой очереди." : "Очередь остановлена до запуска установщиков"); return; }
-                transfer.SetWork(needed.Count);PausedLibraryQueue.Save(new string[0], operation);
-                using (LibrarySession session = await Task.Run(() => LibrarySession.Start(() => cancelRequested)))
-                {
-                    activeSession = session; if (cancelRequested) session.Cancel();
-                    for (int i = 0; i < needed.Count && !stopRequested; i++)
-                    {
-                        LibraryPackage package = needed[i]; string prefix = "[" + (i + 1) + "/" + needed.Count + "] " + package.Name;
-                        LibraryOperation step = operation == LibraryOperation.Reinstall && !targetIds.Contains(package.Id) ? LibraryOperation.Install : operation;
-                        if ((step == LibraryOperation.Install || step == LibraryOperation.Update) && checks[package.Id].Relation == LibraryRelation.Older) step = LibraryOperation.Update;
-                        Log(prefix + (step == LibraryOperation.Remove ? ": удаление…" : step == LibraryOperation.Reinstall ? ": переустановка…" : step == LibraryOperation.Update ? ": обновление…" : ": установка…"));
-                        var progress=transfer.OperationReporter;
-                        LibraryPackage executable;
-                        bool fromArchive = preparedArchives.TryGetValue(package.Id, out executable);
-                        LibraryInstallResult result;
-                        try
-                        {
-                            using (await WindowsOperationQueue.EnterAsync(() => SafeActivity(WindowsOperationQueue.WaitingMessage),
-                                () => cancelRequested, owner: package.Name))
+                            catch (Exception error)
                             {
-                                result = await Task.Run(() => session.Execute(fromArchive ? executable : package,
-                                    fromArchive ? archiveStage : source, step, text => progress(prefix + ": " + text)));
+                                if (error is OperationCanceledException) throw;
+                                throw new InvalidOperationException((LibraryPlan.RequiredFirst(package) ? "Обязательный компонент «" : "Компонент «") +
+                                    package.Name + "». Не удалось подготовить установщик. " + error.Message, error);
                             }
                         }
-                        catch (Exception error)
+                    }
+                    if (stopRequested || needed.Count == 0) { transfer.FinishOperation(needed.Count==0?"Для выбранных компонентов нет действий.":"Очередь остановлена до запуска установщиков.");Log(needed.Count == 0 ? "Для выбранных компонентов нет действий в этой очереди." : "Очередь остановлена до запуска установщиков"); return; }
+                    transfer.SetWork(needed.Count);PausedLibraryQueue.Save(new string[0], operation);
+                    using (LibrarySession session = await Task.Run(() => LibrarySession.Start(() => cancelRequested)))
+                    {
+                        activeSession = session; if (cancelRequested) session.Cancel();
+                        bool foundationVerified = false;
+                        for (int i = 0; i < needed.Count && !stopRequested; i++)
                         {
-                            if (error is OperationCanceledException || error is Win32Exception) throw;
-                            throw new InvalidOperationException((LibraryPlan.RequiredFirst(package) ? "Обязательный компонент «" : "Компонент «") +
-                                package.Name + "». " + error.Message, error);
+                            LibraryPackage package = needed[i]; string prefix = "[" + (i + 1) + "/" + needed.Count + "] " + package.Name;
+                            LibraryOperation step = operation == LibraryOperation.Reinstall && !targetIds.Contains(package.Id) ? LibraryOperation.Install : operation;
+                            if ((step == LibraryOperation.Install || step == LibraryOperation.Update) && checks[package.Id].Relation == LibraryRelation.Older) step = LibraryOperation.Update;
+                            Log(prefix + (step == LibraryOperation.Remove ? ": удаление…" : step == LibraryOperation.Reinstall ? ": переустановка…" : step == LibraryOperation.Update ? ": обновление…" : ": установка…"));
+                            var progress=transfer.OperationReporter;
+                            LibraryPackage executable;
+                            bool fromArchive = preparedArchives.TryGetValue(package.Id, out executable);
+                            LibraryInstallResult result;
+                            try
+                            {
+                                using (await WindowsOperationQueue.EnterAsync(() => SafeActivity(WindowsOperationQueue.WaitingMessage),
+                                    () => cancelRequested, owner: package.Name))
+                                {
+                                    if (step != LibraryOperation.Remove)
+                                    {
+                                        var dependencies = LibraryPlan.VerifyBefore(package, plan, foundationVerified);
+                                        if (dependencies.Length != 0)
+                                        {
+                                            var current = await Task.Run(() => LibraryDetection.CheckSelected(dependencies, () => cancelRequested));
+                                            foreach (var confirmed in current) checks[confirmed.Package.Id] = confirmed;
+                                            var blocked = current.FirstOrDefault(item => item.State != LibraryState.Installed);
+                                            if (blocked != null)
+                                                throw new InvalidOperationException("Перед запуском не подтверждён компонент «" + blocked.Package.Name + "». " + blocked.Detail);
+                                        }
+                                        if (!LibraryPlan.RequiredFirst(package)) foundationVerified = true;
+                                    }
+                                    if (stopRequested) break;
+                                    attemptedInstall = true;
+                                    result = await Task.Run(() => session.Execute(fromArchive ? executable : package,
+                                        fromArchive ? archiveStage : source, step, text => progress(prefix + ": " + text)));
+                                }
+                            }
+                            catch (Exception error)
+                            {
+                                if (error is OperationCanceledException || error is Win32Exception) throw;
+                                throw new InvalidOperationException((LibraryPlan.RequiredFirst(package) ? "Обязательный компонент «" : "Компонент «") +
+                                    package.Name + "». " + error.Message, error);
+                            }
+                            LogInstallerResult(prefix, step, result);
+                            if (closeAfterCancel && cancelRequested) break;
+                            LibraryCheck observed = await Task.Run(() => LibraryDetection.Check(package));
+                            checks[package.Id] = observed;
+                            RenderRows();
+                            Log(prefix + ": после проверки — " + observed.Caption + "; версия в системе: " +
+                                (String.IsNullOrEmpty(observed.ActualVersion) ? "не обнаружена" : observed.ActualVersion) + ". " + LibraryVersions.Advice(observed));
+                            if (result.Reboot) {
+                                transfer.FinishOperation("Нужна перезагрузка. Остаток очереди сохранён.");
+                                rebootRequired = pendingRestart = true;
+                                PausedLibraryQueue.Save(needed.Skip(i).Select(p => p.Id), operation);
+                                Log("Пакет «" + package.Name + "» запросил перезагрузку" +
+                                    ". Выбор оставшихся компонентов сохранён. После перезагрузки проверь состояние и подтверди продолжение.");
+                                break;
+                            }
+                            string failure = LibraryPlan.QueueFailure(package, step, result, observed);
+                            if (failure != null)
+                            {
+                                transfer.FinishOperation("Очередь остановлена на пакете «" + package.Name + "».", failed:true);
+                                WriteLibraryLog("Очередь остановлена на компоненте «" + package.Name + "». " + (LibraryPlan.Success(result.ExitCode) ? "Повторная проверка не подтвердила ожидаемое состояние." : InstallerOutcome(result)), failure);
+                                break;
+                            }
+                            transfer.CompleteStep();if(i==needed.Count-1)queueComplete=true;
                         }
-                        Log(prefix + ": " + result.Message + ". Код завершения: " + result.ExitCode + (String.IsNullOrEmpty(result.LogPath) ? "" : ". Подробный журнал установщика: " + result.LogPath));
-                        if (closeAfterCancel && cancelRequested) break;
-                        List<LibraryCheck> updated = await Task.Run(() => LibraryDetection.Scan()); checks.Clear(); foreach (var check in updated) checks[check.Package.Id] = check; RenderRows();
-                        if (checks.ContainsKey(package.Id)) Log(prefix + ": после проверки — " + checks[package.Id].Caption + "; версия в системе: " + (String.IsNullOrEmpty(checks[package.Id].ActualVersion) ? "не обнаружена" : checks[package.Id].ActualVersion) + ". " + LibraryVersions.Advice(checks[package.Id]));
-                        if (result.Reboot) {
-                            transfer.FinishOperation("Нужна перезагрузка. Остаток очереди сохранён.");
-                            rebootRequired = pendingRestart = true;
-                            PausedLibraryQueue.Save(needed.Skip(i).Select(p => p.Id), operation);
-                            Log("Пакет «" + package.Name + "» запросил перезагрузку, код " + result.ExitCode +
-                                ". Выбор оставшихся компонентов сохранён. После перезагрузки проверь состояние и подтверди продолжение.");
-                            break;
-                        }
-                        LibraryCheck observed;
-                        checks.TryGetValue(package.Id, out observed);
-                        string failure = LibraryPlan.QueueFailure(package, step, result, observed);
-                        if (failure != null)
-                        {
-                            transfer.FinishOperation("Очередь остановлена на пакете «" + package.Name + "».", failed:true);
-                            Log(failure);
-                            break;
-                        }
-                        transfer.CompleteStep();if(i==needed.Count-1)queueComplete=true;
                     }
                 }
-            }
-            catch (OperationCanceledException) { transfer.FinishOperation("Операция отменена. Проверь состояние компонентов.",cancelled:true);Log("Операция отменена. Запусти проверку системы перед повторной установкой."); }
-            catch (Win32Exception ex) { transfer.FinishOperation(ex.NativeErrorCode==1223?"Запрос прав администратора отменён":"Ошибка установки: "+ex.Message,failed:ex.NativeErrorCode!=1223,cancelled:ex.NativeErrorCode==1223);Log(ex.NativeErrorCode == 1223 ? "Запрос прав администратора отменён; новые пакеты не запускались" : "Ошибка установки: " + ex.Message); }
-            catch (Exception ex)
-            {
-                transfer.FinishOperation("Очередь остановлена. Подробности в журнале.", failed:true);
-                Log("Очередь остановлена. " + ex.Message);
+                catch (OperationCanceledException) { transfer.FinishOperation("Операция отменена. Проверь состояние компонентов.",cancelled:true);Log("Операция отменена. Запусти проверку системы перед повторной установкой."); }
+                catch (Win32Exception ex) { transfer.FinishOperation(ex.NativeErrorCode==1223?"Запрос прав администратора отменён":"Ошибка установки: "+ex.Message,failed:ex.NativeErrorCode!=1223,cancelled:ex.NativeErrorCode==1223);WriteLibraryLog(ex.NativeErrorCode == 1223 ? "Запрос прав администратора отменён. Новые пакеты не запускались." : "Windows не смогла выполнить установку. Подробности в техническом журнале.", "Win32=" + ex.NativeErrorCode + " | " + ex); }
+                catch (Exception ex)
+                {
+                    transfer.FinishOperation("Очередь остановлена. Подробности в журнале.", failed:true);
+                    WriteLibraryLog("Очередь остановлена. Выполни повторную проверку компонента. Причина ошибки записана в технических деталях.", ex.ToString());
+                }
+                if (attemptedInstall && !closeAfterCancel && !IsDisposed)
+                {
+                    try
+                    {
+                        var updated = await Task.Run(() => LibraryDetection.CheckSelected(LibraryCatalog.All().ToArray(), () => closeAfterCancel));
+                        if (!closeAfterCancel && !IsDisposed)
+                        {
+                            checks.Clear();
+                            foreach (var check in updated) checks[check.Package.Id] = check;
+                        }
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception error)
+                    {
+                        WriteLibraryLog("Не удалось обновить весь список после очереди. Результаты отдельных проверок сохранены.", error.ToString());
+                    }
+                }
             }
             finally
             {
                 if (archiveStage != null)
-                    PackageZipExtraction.CleanupFolder(archiveStage, "Не удалось удалить временную папку Visual C++: ", item => Log(item.Stage));
+                    PackageZipExtraction.CleanupFolder(archiveStage, "Не удалось удалить временную папку Visual C++: ", item => WriteLibraryLog("Временные файлы Visual C++ не удалось удалить.", item.Stage));
                 if (!String.IsNullOrWhiteSpace(source))
-                    BundleSession.CleanIdle(BundleFolders.BundleRoot(source), Log);
+                    BundleSession.CleanIdle(BundleFolders.BundleRoot(source), detail => WriteLibraryLog("Сведения об очистке временных загрузок записаны.", detail));
                 if (operationJournal != null)
                 {
                     Log(cancelRequested ? "Работа остановлена по запросу пользователя. Перед повтором нажми «Проверить систему»." : "Обработка очереди завершена. Результат каждого компонента и причины остановки указаны выше.");
@@ -773,7 +965,7 @@ namespace ServiceTool
                     try { operationJournal.Save(); journalWriteFailed = false; }
                     catch (Exception ex) { journalWriteFailed = true; if (!IsDisposed) BrandMessageBox.Show(this, "Не удалось сохранить журнал: " + savedPath + "\r\n" + ex.Message + "\r\nЗаписи остаются в окне журнала. Проверь доступность папки и свободное место.", "Журнал не сохранён", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
                     operationJournal = null;
-                    Log(journalWriteFailed ? "Внимание: журнал не сохранён на диск." : "Журнал сохранён: " + savedPath);
+                    WriteLibraryLog(journalWriteFailed ? "Журнал не удалось сохранить на диск." : "Журнал операции сохранён.", savedPath);
                 }
                 if(cancelRequested)transfer.FinishOperation("Операция отменена. Проверь состояние компонентов.",cancelled:true);else if(queueComplete)transfer.FinishOperation("Очередь выполнена. Результаты подтверждены.",success:true);else if(transfer.Snapshot.Active)transfer.FinishOperation("Очередь не завершена — прочитай журнал",failed:true);
                 libraryPlanReady.TrySetResult(true);
@@ -795,15 +987,10 @@ namespace ServiceTool
         {
             try
             {
-                if (String.IsNullOrEmpty(source) || !Directory.Exists(source))
-                {
-                    using (var dialog = new FolderBrowserDialog { Description = "Выбери папку комплекта Менеджер автоматизации Барс или папку _libraries с журналами", ShowNewFolderButton = false, SelectedPath = BundleFolders.PickerStart(source) })
-                    { if (ScopedDialogs.Show(owner, dialog) != DialogResult.OK) return; source = LibrarySource.NormalizeRoot(dialog.SelectedPath); UpdateSource(); }
-                }
-                string folder = LibraryJournal.Folder(source); Directory.CreateDirectory(folder);
+                string folder = LibraryJournal.Folder(); Directory.CreateDirectory(folder);
                 Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true });
             }
-            catch (Exception ex) { Log("Не удалось открыть папку журналов: " + ex.Message); }
+            catch (Exception ex) { WriteLibraryLog("Не удалось открыть папку журналов.", ex.ToString()); }
         }
         private void FillPreview()
         {

@@ -1,7 +1,7 @@
 using System;using System.Collections.Generic;using System.ComponentModel;using System.Linq;using System.Net;using System.Runtime.InteropServices;using System.IO;
 namespace ServiceTool{
 internal sealed class ServiceListener{internal uint Pid;internal string Address;internal int Port;internal bool Udp;internal string Display {get{return Address+":"+Port;}}}
-internal sealed class ServiceEndpointInfo{internal string Summary;internal string ConfiguredCheck;internal string RestartExecutable;internal bool NoOwnedPort, RegisteredRunning;internal List<string> HttpAddresses=new List<string>();internal uint Pid;internal List<ServiceListener> Listeners=new List<ServiceListener>();internal List<string> Checks=new List<string>();}
+internal sealed class ServiceEndpointInfo{internal string Summary;internal string ConfiguredCheck;internal string RestartExecutable;internal bool NoOwnedPort, RegisteredRunning, QueueCheckFailed;internal List<string> HttpAddresses=new List<string>();internal uint Pid, RegisteredPid;internal List<ServiceListener> Listeners=new List<ServiceListener>();internal List<string> Checks=new List<string>();}
 internal sealed class ServiceEndpointBatch
 {
     private readonly Lazy<ILookup<uint, ServiceListener>> sockets =
@@ -54,7 +54,9 @@ internal static List<ServiceListener> Listeners(uint? pid, bool udp = false)
                 int port = Marshal.ReadByte(memory, row + portOffset) * 256 + Marshal.ReadByte(memory, row + portOffset + 1);
                 byte[] address = new byte[v6 ? 16 : 4];
                 Marshal.Copy(IntPtr.Add(memory, row + addressOffset), address, 0, address.Length);
-                var ip = v6 ? new IPAddress(address, unchecked((uint)IPAddress.NetworkToHostOrder(Marshal.ReadInt32(memory, row + 16)))) : new IPAddress(address);
+                // GetExtendedTcpTable/GetExtendedUdpTable expose the interface index
+                // in the same form used by the Windows socket and .NET endpoint APIs.
+                var ip = v6 ? new IPAddress(address, unchecked((uint)Marshal.ReadInt32(memory, row + 16))) : new IPAddress(address);
                 result.Add(new ServiceListener { Pid = owner, Address = v6 ? "[" + ip + "]" : ip.ToString(), Port = port, Udp = udp });
             }
         }
@@ -64,7 +66,7 @@ internal static List<ServiceListener> Listeners(uint? pid, bool udp = false)
 }
 
 private delegate uint TableReader(IntPtr table, ref int size, bool order, int family, int kind, uint reserved);
-internal static string TcpAddress(ServiceListener listener){return new UriBuilder("tcp",listener.Address=="[::]"?"::1":listener.Address.StartsWith("[")?listener.Address.Trim('[',']'):listener.Address=="0.0.0.0"?"127.0.0.1":listener.Address,listener.Port).Uri.AbsoluteUri;}
+internal static string TcpAddress(ServiceListener listener){return LocalServiceAddress.Tcp(listener.Address,listener.Port);}
 internal static ServiceEndpointInfo Inspect(string name)
 {
     var snapshot = ServiceCatalog.ReadSnapshot();
@@ -109,7 +111,12 @@ private static ServiceEndpointInfo InspectRegistered(ServiceEntry service, Servi
 }
 internal static ServiceEndpointInfo InspectRegistered(ServiceEntry service, int shared, ServiceEndpointBatch batch = null)
 {
-    var result = InspectCore(service.BinaryPath, service.ProcessId, shared, batch);
+    string wrapper;
+    var result = shared == 1 && service.ProcessId != 0 &&
+        ExecutablePaths.TryGetExecutable(service.BinaryPath, out wrapper) && NssmServiceProcess.IsWrapper(wrapper)
+        ? InspectNssm(service, batch)
+        : InspectCore(service.BinaryPath, service.ProcessId, shared, batch);
+    result.RegisteredPid = service.ProcessId;
     string executable;
     result.RegisteredRunning = result.Pid != 0 && shared == 1 && service.State == "Running";
     if (result.RegisteredRunning && service.CanStop && service.StartupKnown && service.StartMode != "Disabled" &&
@@ -117,6 +124,30 @@ internal static ServiceEndpointInfo InspectRegistered(ServiceEntry service, int 
         result.RestartExecutable = executable;
     return result;
 }
+private static ServiceEndpointInfo InspectNssm(ServiceEntry service, ServiceEndpointBatch batch)
+{
+    var waiting = new ServiceEndpointInfo { Pid = service.ProcessId,
+        Summary = "Служба запущена через NSSM, PID " + service.ProcessId + "." };
+    string application = NssmServiceProcess.ReadApplication(service.Name);
+    if (application == null)
+    {
+        waiting.Summary += " Путь Application в параметрах NSSM не определён. Запрос не отправлен.";
+        return waiting;
+    }
+    if (ServiceDiagnosticRoutes.IsExcluded(application)) return Excluded();
+    var children = NssmServiceProcess.FindChildren(service.ProcessId, application);
+    if (children.Count != 1)
+    {
+        waiting.Summary += children.Count == 0
+            ? " Рабочий процесс " + Path.GetFileName(application) + " не найден среди дочерних процессов NSSM. Запрос не отправлен."
+            : " NSSM запустил несколько процессов с этим путём. Запрос не отправлен.";
+        return waiting;
+    }
+    var result = InspectCore("\"" + application + "\"", children[0], 0, batch);
+    result.Summary = waiting.Summary + " Рабочий " + result.Summary;
+    return result;
+}
+
 private static ServiceEndpointInfo Excluded()
 {
     return new ServiceEndpointInfo { Summary = "Диагностика SyncExternal отключена." };
@@ -165,17 +196,28 @@ private static ServiceEndpointInfo InspectCore(string binaryPath, uint processId
     var configured = route == null ? new List<string>() : ServiceHostingConfig.Read(executable);
     bool needsQueues = result.Listeners.Count == 0 || route != null &&
         !configured.Any(address => result.Listeners.Any(listener => MatchesListener(listener, new Uri(address))));
-    var httpSys = !needsQueues ? new List<string>() : batch == null ? ServiceHttpSys.Read(checked((int)result.Pid)) : batch.HttpQueues(result.Pid);
+    var httpSys = new List<string>();
+    if (needsQueues)
+    {
+        try { httpSys = batch == null ? ServiceHttpSys.Read(checked((int)result.Pid)) : batch.HttpQueues(result.Pid); }
+        catch (IOException error) { result.Summary += " " + error.Message; result.QueueCheckFailed = true; }
+    }
     SelectChecks(result, route, configured, httpSys);
     return result;
 }
 
 internal static void SelectChecks(ServiceEndpointInfo result, string route, List<string> configured, List<string> httpSys)
 {
+    result.Checks.Clear();
+    result.HttpAddresses.Clear();
+    result.NoOwnedPort = false;
+    var assigned = LocalServiceAddress.Assigned();
+    configured = configured.Where(url => LocalServiceAddress.IsLocal(new Uri(url), assigned)).ToList();
     result.ConfiguredCheck = route == null || configured.Count == 0 ? null
-        : new Uri(new Uri(configured[0]), route).AbsoluteUri;
+        : LocalServiceAddress.Route(configured[0], route);
     var ports = new HashSet<int>(configured.Select(url => new Uri(url).Port));
     var queues = httpSys.Select(url => new Uri(url))
+        .Where(uri => LocalServiceAddress.IsLocal(uri, assigned))
         .Where(uri => ports.Count == 0 || ports.Contains(uri.Port))
         .OrderBy(uri => uri.AbsolutePath.Length).ToList();
     var direct = configured.Select(url => new Uri(url))
@@ -183,10 +225,10 @@ internal static void SelectChecks(ServiceEndpointInfo result, string route, List
     if (route != null)
     {
         result.HttpAddresses = queues.Concat(direct)
-            .Select(address => address.GetLeftPart(UriPartial.Path).TrimEnd('/') + "/")
+            .Select(address => LocalServiceAddress.Base(address).TrimEnd('/') + "/")
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         foreach (string address in result.HttpAddresses)
-            result.Checks.Add(new Uri(new Uri(address), route).AbsoluteUri);
+            result.Checks.Add(LocalServiceAddress.Route(address, route));
         if (result.Checks.Count != 0)
         {
             result.Summary += " Штатная проверка отклика: GET «/" + route + "». Порт подтверждён процессом или HTTP.sys.";
@@ -198,7 +240,7 @@ internal static void SelectChecks(ServiceEndpointInfo result, string route, List
     // URLs owned by an HTTP.sys queue still attest to the underlying TCP port.
     foreach (var uri in queues)
     {
-        string fallback = new UriBuilder("tcp", uri.Host, uri.Port).Uri.AbsoluteUri;
+        string fallback = LocalServiceAddress.Tcp(uri.DnsSafeHost, uri.Port);
         if (!result.Checks.Contains(fallback)) result.Checks.Add(fallback);
     }
     foreach (var listener in result.Listeners)
@@ -206,7 +248,7 @@ internal static void SelectChecks(ServiceEndpointInfo result, string route, List
         if (ports.Count != 0 && !ports.Contains(listener.Port)) continue;
         string fallback = TcpAddress(listener);
         Uri uri;
-        if (Uri.TryCreate(fallback, UriKind.Absolute, out uri) && uri.IsLoopback && !result.Checks.Contains(fallback))
+        if (Uri.TryCreate(fallback, UriKind.Absolute, out uri) && LocalServiceAddress.IsLocal(uri, assigned) && !result.Checks.Contains(fallback))
             result.Checks.Add(fallback);
     }
     if (result.Checks.Count != 0)
@@ -216,7 +258,12 @@ internal static void SelectChecks(ServiceEndpointInfo result, string route, List
     }
     else
     {
-        result.NoOwnedPort = true;
+        result.NoOwnedPort = !result.QueueCheckFailed &&
+            !result.Listeners.Any(listener => ports.Count == 0 || ports.Contains(listener.Port));
+        if (result.Listeners.Count != 0)
+            result.Summary += " TCP-порты рабочего процесса: " +
+                String.Join(", ", result.Listeners.Select(listener => listener.Display).Distinct()) + ".";
+        if (result.QueueCheckFailed) return;
         result.Summary += ports.Count == 0 ? " Локальный порт процесса не обнаружен."
             : " Порты из конфигурации (" + String.Join(", ", ports) +
                 ") не открыты выбранным процессом или его очередью HTTP.sys.";
@@ -228,7 +275,7 @@ private static bool MatchesListener(ServiceListener listener, Uri binding)
     IPAddress actual, expected;
     if (listener.Port != binding.Port || !IPAddress.TryParse(listener.Address.Trim('[', ']'), out actual)) return false;
     bool wildcard = IPAddress.Any.Equals(actual) || IPAddress.IPv6Any.Equals(actual);
-    if (!IPAddress.TryParse(binding.Host.Trim('[', ']'), out expected))
+    if (!IPAddress.TryParse(binding.DnsSafeHost, out expected))
         return wildcard || IPAddress.IsLoopback(actual);
     return actual.Equals(expected) || wildcard && actual.AddressFamily == expected.AddressFamily;
 }

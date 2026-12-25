@@ -173,52 +173,71 @@ namespace ServiceTool
         {
             var old=grid.Rows.Cast<DataGridViewRow>().Select(row=>(Row)row.Tag)
                 .Where(row=>row!=null).ToDictionary(row=>row.Package+"|"+row.Path,StringComparer.OrdinalIgnoreCase);
-            DisposeArtwork();
-            grid.Rows.Clear();
-            packages.Clear();
-            foreach(var package in local)
+            var current = grid.CurrentRow == null ? null : grid.CurrentRow.Tag as Row;
+            int first = grid.FirstDisplayedScrollingRowIndex;
+            int column = grid.CurrentCell == null ? 0 : grid.CurrentCell.ColumnIndex;
+            using (grid.BatchUpdate())
             {
-                string name=package.Name;
-                Tuple<string,bool,bool> item;
-                bool online=catalog.TryGetValue(name,out item);
-                bool damaged=package.State==ToolArchives.ReadState.Damaged;
-                bool ready=package.Exists&&package.State==ToolArchives.ReadState.Ready;
-                var row=new Row{Package=name,Icon=TableIcons.ToolPackage(name),Artwork=ToolExecutableIcons.Decode(package.PackageIcon),Ready=ready,Damaged=damaged,
-                    Unavailable=package.State==ToolArchives.ReadState.Unavailable,
-                    CanDownload=online&&item.Item3,Selected=online&&item.Item3};
-                Row saved;
-                if(old.TryGetValue(name+"|",out saved)){row.Selected=(row.CanDownload||row.Ready)&&saved.Selected;row.Expanded=saved.Expanded;}
-                var executables=ready?package.Executables:new string[0];
-                if(executables.Length==1)
+                DisposeArtwork();
+                grid.Rows.Clear();
+                packages.Clear();
+                foreach(var package in local)
                 {
-                    row.SingleExecutable=executables[0];
-                    row.Shortcut = old.TryGetValue(name+"|",out saved) && saved.SingleExecutable==row.SingleExecutable
-                        ? saved.Shortcut : row.Selected;
+                    string name=package.Name;
+                    Tuple<string,bool,bool> item;
+                    bool online=catalog.TryGetValue(name,out item);
+                    bool damaged=package.State==ToolArchives.ReadState.Damaged;
+                    bool ready=package.Exists&&package.State==ToolArchives.ReadState.Ready;
+                    var row=new Row{Package=name,Icon=TableIcons.ToolPackage(name),Artwork=ToolExecutableIcons.Decode(package.PackageIcon),Ready=ready,Damaged=damaged,
+                        Unavailable=package.State==ToolArchives.ReadState.Unavailable,
+                        CanDownload=online&&item.Item3,Selected=online&&item.Item3};
+                    Row saved;
+                    if(old.TryGetValue(name+"|",out saved)){row.Selected=(row.CanDownload||row.Ready)&&saved.Selected;row.Expanded=saved.Expanded;}
+                    var executables=ready?package.Executables:new string[0];
+                    if(executables.Length==1)
+                    {
+                        row.SingleExecutable=executables[0];
+                        row.Shortcut = old.TryGetValue(name+"|",out saved) && saved.SingleExecutable==row.SingleExecutable
+                            ? saved.Shortcut : row.Selected;
+                    }
+                    packages.Add(name,row);
+                    row.HasVariants=executables.Length>1;
+                    string localSource=ready ? PackageSourceLabels.LocalBundle : ToolArchives.ReadStatus(package.State);
+                    if (!row.Ready && !row.CanDownload && String.IsNullOrEmpty(localSource))
+                        localSource = "Файл недоступен для скачивания";
+                    string source=PackageSourceLabels.Combine(localSource, online ? item.Item1 : null);
+                    var rendered=Add(row,row.HasVariants?(row.Expanded?"▾  ":"▸  ")+name:name,source);
+                    if(online && ready)
+                        rendered.Cells[2].ToolTipText=source+"\r\n"+(item.Item2 ?
+                            "Локальная копия совпадает с проверенным источником." :
+                            "Совпадение локальной копии с облаком не подтверждено.");
+                    if(ToolsDeployment.IsDesktopPackage(name))
+                        rendered.Cells[1].ToolTipText=name+"\r\nРаспаковывается на рабочий стол.";
+                    if(executables.Length<2)continue;
+                    foreach(string executable in executables)
+                    {
+                        byte[] image=null;
+                        if(package.Artwork!=null)package.Artwork.TryGetValue(executable,out image);
+                        var child=new Row{Package=name,Path=executable,Icon=row.Icon,Artwork=ToolExecutableIcons.Decode(image),Ready=true};
+                        if(old.TryGetValue(name+"|"+executable,out saved)){child.Shortcut=saved.Shortcut;child.Selected=saved.Selected;}else child.Selected=child.Shortcut=row.Selected;
+                        Add(child,executable,"").Visible=row.Expanded;
+                    }
                 }
-                packages.Add(name,row);
-                row.HasVariants=executables.Length>1;
-                string localSource=ready ? PackageSourceLabels.LocalBundle : ToolArchives.ReadStatus(package.State);
-                if (!row.Ready && !row.CanDownload && String.IsNullOrEmpty(localSource))
-                    localSource = "Файл недоступен для скачивания";
-                string source=PackageSourceLabels.Combine(localSource, online ? item.Item1 : null);
-                var rendered=Add(row,row.HasVariants?(row.Expanded?"▾  ":"▸  ")+name:name,source);
-                if(online && ready)
-                    rendered.Cells[2].ToolTipText=source+"\r\n"+(item.Item2 ?
-                        "Локальная копия совпадает с проверенным источником." :
-                        "Совпадение локальной копии с облаком не подтверждено.");
-                if(ToolsDeployment.IsDesktopPackage(name))
-                    rendered.Cells[1].ToolTipText=name+"\r\nРаспаковывается на рабочий стол.";
-                if(executables.Length<2)continue;
-                foreach(string executable in executables)
+                Fit();
+                if (current != null)
                 {
-                    byte[] image=null;
-                    if(package.Artwork!=null)package.Artwork.TryGetValue(executable,out image);
-                    var child=new Row{Package=name,Path=executable,Icon=row.Icon,Artwork=ToolExecutableIcons.Decode(image),Ready=true};
-                    if(old.TryGetValue(name+"|"+executable,out saved)){child.Shortcut=saved.Shortcut;child.Selected=saved.Selected;}else child.Selected=child.Shortcut=row.Selected;
-                    Add(child,executable,"").Visible=row.Expanded;
+                    var match = grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(candidate =>
+                    {
+                        var item = candidate.Tag as Row;
+                        return candidate.Visible && item != null &&
+                            String.Equals(item.Package, current.Package, StringComparison.OrdinalIgnoreCase) &&
+                            String.Equals(item.Path, current.Path, StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (match != null) grid.CurrentCell = match.Cells[column];
                 }
+                if (first >= 0 && first < grid.Rows.Count && grid.Rows[first].Visible)
+                    grid.FirstDisplayedScrollingRowIndex = first;
             }
-            Fit();
         }
         protected override void Dispose(bool disposing)
         {

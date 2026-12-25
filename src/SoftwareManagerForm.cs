@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -23,13 +23,13 @@ namespace ServiceTool
         private readonly Label activity;
         private readonly BrandButton refresh,install,cancel,folderButton,back,associations,remove,access;
         private readonly DownloadProgressView transfer=new DownloadProgressView{Dock=DockStyle.Fill,Margin=new Padding(0,4,0,8)};
-        private readonly JournalTextBox journal=new JournalTextBox();
+        private readonly JournalTextBox journal=new JournalTextBox { FollowUpdates = true };
         private readonly bool preview;
         private readonly bool serviceInstaller;
         private readonly SoftwareDefinition[] apps;
         private readonly Func<string,SoftwarePackage> latestSource;
         private string source;
-        private bool busy,checking,closeAfter,fittingRows,fitRowsPending;
+        private bool busy,checking,checkWaitingVisible,closeAfter,fittingRows,fitRowsPending;
         private volatile bool cancelled;
         private LibrarySession session;
         private CancellationTokenSource downloadCancellation;
@@ -49,7 +49,7 @@ namespace ServiceTool
             body.RowStyles.Add(new RowStyle(SizeType.Absolute,96));
             body.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             body.RowStyles.Add(new RowStyle(SizeType.Absolute,serviceInstaller ? 0 : 44));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, serviceInstaller ? 80 :
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute,
                 2 * ModuleNavigation.FooterButtonHeight + 2 * ModuleNavigation.ActionGap));
             var heading=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=3,Margin=new Padding(0,0,0,12),Padding=new Padding(0,8,0,0)};
             heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,520));
@@ -83,39 +83,43 @@ namespace ServiceTool
             remote.Text="Настроить неконтролируемый доступ AnyDesk / RuDesktop";remote.Checked=false;
             options.Controls.Add(remote,0,0);body.Controls.Add(options,0,2);
             options.Visible=!serviceInstaller;
-            var actions=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=3,RowCount=2,Margin=new Padding(0,0,0,10)};for(int i=0;i<3;i++)actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100F/3));actions.RowStyles.Add(new RowStyle(SizeType.Percent,50));actions.RowStyles.Add(new RowStyle(SizeType.Percent,50));
-            install=Button("Установить",true);install.Click+=async delegate{await Install();};remove=Button("Удалить",false);remove.Destructive=false;remove.Click+=async delegate{await RemoveSelected();};access=Button("Настроить удалённый доступ",false);access.Margin=Padding.Empty;access.Click+=async delegate{await ConfigureSelected();};
+            var actions = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3,
+                Margin = new Padding(0, 0, 0, ModuleNavigation.ActionGap) };
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            actions.RowStyles.Add(new RowStyle(SizeType.Absolute, ModuleNavigation.FooterButtonHeight));
+            actions.RowStyles.Add(new RowStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
+            actions.RowStyles.Add(new RowStyle(SizeType.Absolute, ModuleNavigation.FooterButtonHeight));
+            install=Button("Установить",true);install.Click+=async delegate{await Install();};remove=Button("Удалить",false);remove.Destructive=false;remove.Click+=async delegate{await RemoveSelected();};
             refresh=Button(serviceInstaller ? "Проверить в сети" : "Проверить версии в сети",false);refresh.Click+=async delegate{await RefreshPackages(true);};
             if(!serviceInstaller)
             {
+                access = Button("Настроить удалённый доступ", false);
+                access.Click += async delegate { await ConfigureSelected(); };
                 associations=Button("Приложения по умолчанию",false);
                 associations.Click+=delegate{OpenDefaultApps();};
             }
             cancel=Button("Отменить",false);cancel.Margin=Padding.Empty;cancel.Enabled=false;cancel.Click+=delegate{if(busy&&(downloadCancellation!=null||BrandMessageBox.Show(this,LibraryManagerForm.CancelWarning,"Отмена",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes))RequestCancel(false);};
-            foreach(var button in new[]{install,remove,access})button.Margin=new Padding(button.Margin.Left,0,button.Margin.Right,6);
-            if(serviceInstaller)
+            var selectedActions = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var generalActions = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            ModuleNavigation.StandardFooter(selectedActions, serviceInstaller ? new Button[] { install, remove } : new Button[] { install, remove, access });
+            ModuleNavigation.StandardFooter(generalActions, serviceInstaller ? new Button[] { refresh, cancel } : new Button[] { refresh, associations, cancel });
+            actions.Controls.Add(selectedActions, 0, 0);
+            actions.Controls.Add(generalActions, 0, 2);
+            LayoutEventHandler fitActions = delegate
             {
-                access.Visible=false;
-                actions.ColumnCount=1;
-                actions.ColumnStyles.Clear();
-                actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-                actions.Controls.Add(ServiceActionRow(0,ModuleNavigation.ActionGap / 2,install,remove),0,0);
-                actions.Controls.Add(ServiceActionRow(ModuleNavigation.ActionGap / 2,0,refresh,cancel),0,1);
-            }
-            else
+                if (!actions.IsHandleCreated) return;
+                int selected = ModuleNavigation.PreferredFooterHeight(selectedActions);
+                int general = ModuleNavigation.PreferredFooterHeight(generalActions);
+                if (actions.RowStyles[0].Height != selected) actions.RowStyles[0].Height = selected;
+                if (actions.RowStyles[2].Height != general) actions.RowStyles[2].Height = general;
+                int height = selected + general + (int)Math.Ceiling(actions.RowStyles[1].Height) + actions.Margin.Vertical;
+                if (body.RowStyles[3].Height != height) body.RowStyles[3].Height = height;
+            };
+            actions.Layout += fitActions;
+            selectedActions.Layout += fitActions;
+            generalActions.Layout += fitActions;
+            if (!serviceInstaller)
             {
-                actions.ColumnCount = 1;
-                actions.ColumnStyles.Clear();
-                actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                actions.RowCount = 3;
-                actions.RowStyles.Insert(1, new RowStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
-                var selectedActions = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-                var generalActions = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-                ModuleNavigation.StandardFooter(selectedActions, install, remove, access);
-                ModuleNavigation.StandardFooter(generalActions, refresh, associations, cancel);
-                actions.Controls.Add(selectedActions, 0, 0);
-                actions.Controls.Add(generalActions, 0, 2);
-
                 // Center the option between the table and the painted button, including footer rounding.
                 EventHandler alignOptions = delegate
                 {
@@ -151,6 +155,9 @@ namespace ServiceTool
             outer.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             transfer.InlineDetails = true;
             transfer.PauseUpperButton = cancel;
+            transfer.AlignToScrollingActions = true;
+            cancel.SizeChanged += delegate { if (transfer.IsHandleCreated) transfer.PerformLayout(); };
+            cancel.LocationChanged += delegate { if (transfer.IsHandleCreated) transfer.PerformLayout(); };
             transfer.Margin = new Padding(0, 0, 0, 8);
             outer.RowStyles.Add(new RowStyle(SizeType.Absolute,60));
             outer.RowStyles.Add(new RowStyle(SizeType.Absolute,54));
@@ -183,20 +190,6 @@ namespace ServiceTool
         }
         string IModuleOperation.ActiveOperation { get { return busy && !checking ? "Установка программ: операция с программами" : null; } }
 
-        private static TableLayoutPanel ServiceActionRow(int top,int bottom,params BrandButton[] buttons)
-        {
-            var row=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2*buttons.Length-1,RowCount=1,Margin=Padding.Empty};
-            row.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-            for(int index=0;index<buttons.Length;index++)
-            {
-                if (index > 0) row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ModuleNavigation.ActionGap));
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F / buttons.Length));
-                buttons[index].Dock = DockStyle.Fill;
-                buttons[index].Margin = new Padding(0, top, 0, bottom);
-                row.Controls.Add(buttons[index], 2 * index, 0);
-            }
-            return row;
-        }
         private void ConfigureGrid()
         {
             grid.Dock=DockStyle.Fill;grid.Margin=Padding.Empty;grid.BorderStyle=BorderStyle.None;
@@ -264,7 +257,7 @@ namespace ServiceTool
             foreach(DataGridViewRow row in grid.Rows) StyleProgramStatus(row);
             grid.Invalidate();
         }
-        private void Log(string text){if(IsDisposed)return;journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);}
+        private void Log(string text){if(IsDisposed)return;ApplicationJournal.Event(Text,"software.log",text);journal.AppendText(DateTime.Now.ToString("HH:mm:ss")+"  "+OperationMessage.FinishSentence(text)+Environment.NewLine);}
         private void Progress(string text){if(IsDisposed||cancelled)return;if(busy&&!checking&&!transfer.Snapshot.Complete&&!transfer.Snapshot.Failed)transfer.Stage(text);if(IsDisposed||!IsHandleCreated)return;try{BeginInvoke((MethodInvoker)delegate{if(!IsDisposed&&busy&&!transfer.Snapshot.Complete&&!transfer.Snapshot.Failed)activity.Text=text;});}catch(InvalidOperationException){}}
         private void LogProgress(string text){Progress(text);if(IsDisposed||!IsHandleCreated)return;try{BeginInvoke((MethodInvoker)delegate{Log(text);});}catch(InvalidOperationException){}}
         private bool ChooseSource()
@@ -294,13 +287,20 @@ namespace ServiceTool
         }
         private void Lock(bool value)
         {
-            if(value){if(checking)transfer.BeginOperation("Проверяем список программ…",false);else transfer.BeginOperation("Подготавливаем работу с выбранными программами…");}
-            busy=value;folderButton.Enabled=refresh.Enabled=install.Enabled=remove.Enabled=access.Enabled=back.Enabled=!value;cancel.Enabled=value;
-            if(associations!=null)associations.Enabled=!value;
-
-            back.Enabled=!value||checking||ManagerApplicationContext.ActiveContext!=null;UpdateActions();
+            if(value && !checking)transfer.BeginOperation("Подготавливаем работу с выбранными программами…");
+            busy=value;
+            SetBusyButtons(value && (!checking || checkWaitingVisible));
             if(!value&&!IsDisposed){if(transfer.Snapshot.Active)transfer.FinishOperation(cancelled?"Операция отменена":"Операция остановлена. Результат — в журнале.",cancelled:cancelled);if(transfer.Snapshot.Complete||transfer.Snapshot.Failed)activity.Text=transfer.Snapshot.Stage;UpdateRows();if(closeAfter)BeginInvoke((MethodInvoker)delegate{Close();});}
         }
+        private void SetBusyButtons(bool blocked)
+        {
+            folderButton.Enabled = refresh.Enabled = !blocked;
+            cancel.Enabled = blocked && !cancelled;
+            if (associations != null) associations.Enabled = !blocked;
+            back.Enabled = !blocked || checking || ManagerApplicationContext.ActiveContext != null;
+            UpdateActions();
+        }
+
         private List<SoftwarePackage> ReadLocalPackages(bool resolveUnknownVersion)
         {
             LibraryCancellation.Current = () => cancelled;
@@ -316,6 +316,17 @@ namespace ServiceTool
             finally { LibraryCancellation.Current = null; }
         }
 
+        private string checkedSource;
+
+        private async Task<SoftwareCheck[]> ReadInstalledPackages(bool allowAny, bool resolveUnknownVersion)
+        {
+            var installed = await Task.Run(() => PerformanceTrace.Measure("software.installed.worker",
+                () => SoftwareDetection.CheckAll(apps.Select(app => app.Id).ToArray(), allowAny, () => cancelled)));
+            if (resolveUnknownVersion && !cancelled && !IsDisposed)
+                foreach (var check in installed) transfer.CompleteStep();
+            return installed;
+        }
+
         private async Task RefreshPackages(bool resolveUnknownVersion=false)
         {
             if(serviceInstaller && apps.Length==0)
@@ -326,30 +337,64 @@ namespace ServiceTool
                 return;
             }
             if(busy||preview)return;
-            bool allowAny=true,scanSucceeded=false,cloudFailed=false;
+            bool allowAny=true,scanSucceeded=false,cloudFailed=false,committed=false;
+            string[] unavailable = new string[0];
             checking=true;cancelled=false;Lock(true);
-            if(resolveUnknownVersion)transfer.BeginOperation("Проверяем программы и версии…",true,
-                serviceInstaller ? apps.Length+2 : apps.Length*2+1);
+            transfer.BeginOperation(resolveUnknownVersion ? "Проверяем программы и версии…" : "Проверяем список программ…",
+                resolveUnknownVersion, resolveUnknownVersion ? (serviceInstaller ? apps.Length+2 : apps.Length*2+1) : 1);
+            var waiting = new DelayedOperationFeedback(() =>
+            {
+                if (IsDisposed || cancelled) return;
+                checkWaitingVisible = true;
+                SetBusyButtons(true);
+            });
             sourceLabel.Text=source??"Папка не выбрана";
             try
             {
-                offline.Clear();networkPackages.Clear();packages.Clear();checks.Clear();selection.Clear();UpdateRows();
-                var installed=await Task.Run(()=>PerformanceTrace.Measure("software.installed.worker",()=>apps.Select(app=>{var found=SoftwareDetection.Check(app.Id,allowAny);if(resolveUnknownVersion)transfer.CompleteStep();return found;}).ToArray()));
-                if(cancelled||IsDisposed)return;foreach(var check in installed)checks[check.Id]=check;
-                UpdateRows();
-                if(checks.Values.Any(c=>c.Id!=Win10Tweaker.Id && c.State==LibraryState.Unknown && c.Detail.Contains("доступ")))
+                var localRead = Task.Run(() => PerformanceTrace.Measure("software.local-packages.worker", () => ReadLocalPackages(resolveUnknownVersion)));
+                var installedRead = ReadInstalledPackages(allowAny, resolveUnknownVersion);
+                await Task.WhenAll(installedRead, localRead);
+                if (cancelled || IsDisposed) return;
+                var installed = installedRead.Result.ToDictionary(item => item.Id);
+                var local = localRead.Result;
+                if (installed.Values.Any(c => c.Id != Win10Tweaker.Id && c.State == LibraryState.Unknown && c.Detail.Contains("доступ")))
                 {
                     Progress("Уточняем регистрацию с правами администратора");
-                    using(var elevated=await Task.Run(()=>LibrarySession.Start(()=>cancelled))){session=elevated;var snapshot=await Task.Run(()=>elevated.ExecuteSystem("software-query",serviceInstaller?"service-local":allowAny?"allow-anydesk32":"x64-only","",Progress));if(snapshot.ExitCode!=0)throw new InvalidOperationException(snapshot.Message);if(cancelled||IsDisposed)return;foreach(var check in SoftwareDetection.ParseQuery(snapshot.Message,serviceInstaller))if(check.Id!=Win10Tweaker.Id)checks[check.Id]=check;session=null;}
+                    using (var elevated = await Task.Run(() => LibrarySession.Start(() => cancelled)))
+                    {
+                        session = elevated;
+                        try
+                        {
+                            var snapshot = await Task.Run(() => elevated.ExecuteSystem("software-query",
+                                serviceInstaller ? "service-local" : allowAny ? "allow-anydesk32" : "x64-only", "", Progress));
+                            if (snapshot.ExitCode != 0) throw new InvalidOperationException(snapshot.Message);
+                            if (cancelled || IsDisposed) return;
+                            foreach (var item in SoftwareDetection.ParseQuery(snapshot.Message, serviceInstaller))
+                                if (item.Id != Win10Tweaker.Id) installed[item.Id] = item;
+                        }
+                        finally { session = null; }
+                    }
                 }
-                var local = await Task.Run(() => PerformanceTrace.Measure("software.local-packages.worker", () => ReadLocalPackages(resolveUnknownVersion)));
-                if(resolveUnknownVersion)transfer.CompleteStep();if(cancelled||IsDisposed)return;foreach(var app in apps){var candidate=SoftwareSources.Best(local,app.Id);if(candidate!=null){offline[app.Id]=candidate;packages[app.Id]=candidate;}}
-                UpdateRows();
+                if (resolveUnknownVersion) transfer.CompleteStep();
+                if (cancelled || IsDisposed) return;
                 var updates=resolveUnknownVersion && !serviceInstaller ? await Task.WhenAll(apps.Select(app=>Task.Run(()=>
                 {
                     LibraryCancellation.Current=()=>cancelled;
-                    try{var found=PerformanceTrace.Measure("software.online."+app.Id,()=>latestSource(app.Id));if(found!=null)transfer.CompleteStep();return found;}catch(Exception ex){Progress(app.Name+": официальный источник недоступен. "+ex.Message);return null;}finally{LibraryCancellation.Current=null;}
+                    try { return PerformanceTrace.Measure("software.online."+app.Id,()=>latestSource(app.Id)); }
+                    catch(OperationCanceledException) { if(cancelled) throw; return null; }
+                    catch(Exception ex)
+                    {
+                        LogProgress(app.Name+": официальный источник недоступен. "+ex.Message);
+                        return null;
+                    }
+                    finally
+                    {
+                        LibraryCancellation.Current=null;
+                        if(!cancelled) transfer.CompleteStep();
+                    }
                 }))) : new SoftwarePackage[0];
+                if(resolveUnknownVersion && !serviceInstaller && !cancelled)
+                    unavailable = apps.Where((app,index)=>updates[index]==null).Select(app=>app.Name).ToArray();
                 if(resolveUnknownVersion&&serviceInstaller)
                 {
                     try
@@ -368,6 +413,17 @@ namespace ServiceTool
                     }
                 }
                 if(cancelled||IsDisposed)return;
+                offline.Clear(); networkPackages.Clear(); packages.Clear(); checks.Clear();
+                foreach (var item in installed) checks[item.Key] = item.Value;
+                foreach (var app in apps)
+                {
+                    var candidate = SoftwareSources.Best(local, app.Id);
+                    if (candidate == null) continue;
+                    offline[app.Id] = candidate;
+                    packages[app.Id] = candidate;
+                }
+                checkedSource = source;
+                committed = true;
                 foreach(var candidate in updates.Where(p=>p!=null))
                 {
                     networkPackages[candidate.Id] = candidate;
@@ -384,31 +440,48 @@ namespace ServiceTool
                 if(cancelled)throw new OperationCanceledException();
                 selection.Clear();foreach(var app in apps){if(packages.ContainsKey(app.Id)&&(checks[app.Id].State==LibraryState.Missing || checks[app.Id].State==LibraryState.Installed && packages[app.Id].Version!="0.0" && SoftwareCatalog.Compare(packages[app.Id].Version,checks[app.Id].Version)>0))selection.Add(app.Id);}
                 scanSucceeded=!cloudFailed;
-                Log(cloudFailed?"Локальные пакеты проверены. Сетевая проверка не завершена.":resolveUnknownVersion&&updates.Any(u=>u==null)?"Проверка завершена. Официальный источник в сети недоступен, предлагается установка проверенных локальных копий программ.":"Проверка завершена.");
+                Log(cloudFailed?"Локальные пакеты проверены. Сетевая проверка не завершена.":unavailable.Length>0?
+                    "Проверка завершена. Не удалось узнать версию в сети для "+String.Join(", ",unavailable)+".":"Проверка завершена.");
                 activity.Text="Выбери программы и проверь источник установщиков.";
             }
             catch(OperationCanceledException){if(!IsDisposed)Log("Проверка отменена");}catch(Exception ex){if(!IsDisposed)Log("Проверка не завершена: "+ex.Message);}
-            finally{transfer.FinishOperation(cancelled?"Проверка отменена":scanSucceeded?"Проверка списка завершена. Выбери действие.":cloudFailed?"Локальная проверка завершена. Яндекс Диск недоступен.":"Проверка не завершена — прочитай журнал",success:resolveUnknownVersion&&scanSucceeded&&transfer.WorkFinished,failed:!scanSucceeded&&!cancelled,cancelled:cancelled);checking=false;if(!IsDisposed)Lock(false);}
+            finally{
+                if (!committed && !String.Equals(checkedSource, source, StringComparison.OrdinalIgnoreCase))
+                {
+                    offline.Clear(); networkPackages.Clear(); packages.Clear(); checks.Clear(); selection.Clear();
+                }
+                string result = cancelled ? "Проверка отменена" :
+                    cloudFailed ? "Локальная проверка завершена. Яндекс Диск недоступен." :
+                    !scanSucceeded ? "Проверка не завершена — прочитай журнал" :
+                    unavailable.Length == 1 ? "Не удалось узнать версию "+unavailable[0]+" в сети." :
+                    unavailable.Length > 1 ? "Не получены версии в сети для "+unavailable.Length+" программ. Подробности в журнале." :
+                    "Проверка списка завершена. Выбери действие.";
+                transfer.FinishOperation(result,success:!cancelled&&scanSucceeded&&(!resolveUnknownVersion||transfer.WorkFinished),
+                    failed:!scanSucceeded&&!cancelled,cancelled:cancelled);
+                waiting.Dispose();checkWaitingVisible=false;checking=false;if(!IsDisposed)Lock(false);}
         }
         private void UpdateRows()
         {
-            if(grid.Rows.Count==0)foreach(var app in apps){int index=grid.Rows.Add(false,app.Name,"Не проверено","");grid.Rows[index].Tag=app.Id;grid.Rows[index].MinimumHeight=44;}
-            selectable.Clear();
-            foreach(DataGridViewRow row in grid.Rows)
+            using (grid.BatchUpdate())
             {
-                string id=Convert.ToString(row.Tag);SoftwareCheck check;SoftwarePackage package;checks.TryGetValue(id,out check);packages.TryGetValue(id,out package);
-                SoftwarePackage local, network;
-                offline.TryGetValue(id, out local);
-                networkPackages.TryGetValue(id, out network);
-                row.Cells[3].Value = package == null ? "Пакет не найден\r\nВыбери _soft или проверь доступ к сайту" :
-                    FormatAvailability(package, local, network);
-                row.Cells[3].ToolTipText = (string)row.Cells[3].Value;
-                bool allowed=check!=null&&check.State==LibraryState.Installed||package!=null&&check!=null&&check.State==LibraryState.Missing&&(package.Architecture=="x64"||id=="anydesk"||id==Win10Tweaker.Id);
-                if(allowed)selectable.Add(id);else selection.Remove(id);row.Cells[0].Value=selection.Contains(id);
-                row.Cells[0].ToolTipText=allowed?"Щёлкни, чтобы выбрать или снять отметку":"Сначала проверь установленную программу и пакет";
-                StyleProgramStatus(row);
+                if(grid.Rows.Count==0)foreach(var app in apps){int index=grid.Rows.Add(false,app.Name,"Не проверено","");grid.Rows[index].Tag=app.Id;grid.Rows[index].MinimumHeight=44;}
+                selectable.Clear();
+                foreach(DataGridViewRow row in grid.Rows)
+                {
+                    string id=Convert.ToString(row.Tag);SoftwareCheck check;SoftwarePackage package;checks.TryGetValue(id,out check);packages.TryGetValue(id,out package);
+                    SoftwarePackage local, network;
+                    offline.TryGetValue(id, out local);
+                    networkPackages.TryGetValue(id, out network);
+                    row.Cells[3].Value = package == null ? "Пакет не найден\r\nВыбери _soft или проверь доступ к сайту" :
+                        FormatAvailability(package, local, network);
+                    row.Cells[3].ToolTipText = (string)row.Cells[3].Value;
+                    bool allowed=check!=null&&check.State==LibraryState.Installed||package!=null&&check!=null&&check.State==LibraryState.Missing&&(package.Architecture=="x64"||id=="anydesk"||id==Win10Tweaker.Id);
+                    if(allowed)selectable.Add(id);else selection.Remove(id);row.Cells[0].Value=selection.Contains(id);
+                    row.Cells[0].ToolTipText=allowed?"Щёлкни, чтобы выбрать или снять отметку":"Сначала проверь установленную программу и пакет";
+                    StyleProgramStatus(row);
+                }
+                grid.InvalidateColumn(0);
             }
-            grid.InvalidateColumn(0);
             FitRows();UpdateActions();
         }
 
@@ -482,14 +555,22 @@ namespace ServiceTool
             bool remoteSelected=apps.Any(app=>app.Remote&&selection.Contains(app.Id));
             remote.Enabled=!serviceInstaller&&!busy&&remoteSelected;
             if(!remoteSelected)remote.Checked=false;
-            install.Enabled=!busy&&ChosenInstallable().Length>0;remove.Enabled=!busy&&ChosenInstalled().Length>0;access.Enabled=!serviceInstaller&&!busy&&ChosenInstalled(true).Length>0;
+            bool available = !busy || checking && !checkWaitingVisible;
+            install.Enabled=available&&ChosenInstallable().Length>0;remove.Enabled=available&&ChosenInstalled().Length>0;
+            if (access != null) access.Enabled = available && ChosenInstalled(true).Length > 0;
         }
+        private SoftwareRemoteDialog CreateRemoteDialog(string id)
+        {
+            bool installed = id == "anydesk" && ChosenInstalled(true).Contains(id);
+            return new SoftwareRemoteDialog(Colors, Icon, id, installed);
+        }
+
         private async Task ConfigureSelected()
         {
             if(serviceInstaller)return;
             if(busy||preview)return;string[] ids=ChosenInstalled(true);if(ids.Length==0)return;var secrets=new Dictionary<string,string>();
             foreach (string id in ids)
-            using (var dialog = new SoftwareRemoteDialog(Colors, Icon, id, ids.Length == 1 && id == "anydesk"))
+            using (var dialog = CreateRemoteDialog(id))
             {
                 var response = await ModuleNavigation.ShowOwnedAsync(this, dialog);
                 if (response == DialogResult.Retry)
@@ -605,11 +686,23 @@ namespace ServiceTool
             if(busy||preview)return;var ids=ChosenInstallable();if(ids.Length==0){activity.Text="Отметь программы для установки.";return;}
             if(String.IsNullOrWhiteSpace(source)&&ids.Any(id=>!Path.IsPathRooted(packages[id].File)||!File.Exists(packages[id].File))&&!ChooseSource())return;
             var secrets=new Dictionary<string,string>();
-            if(!serviceInstaller&&remote.Checked)foreach(string id in ids.Where(id=>SoftwareCatalog.Find(id).Remote))using(var dialog=new SoftwareRemoteDialog(Colors,Icon,id)) {if(await ModuleNavigation.ShowOwnedAsync(this, dialog)!=DialogResult.OK)return;secrets[id]=dialog.Password;}
+            if(!serviceInstaller && remote.Checked)
+                foreach(string id in ids.Where(id=>SoftwareCatalog.Find(id).Remote))
+                using(var dialog=CreateRemoteDialog(id))
+                {
+                    var response=await ModuleNavigation.ShowOwnedAsync(this,dialog);
+                    if(response==DialogResult.Retry && id=="anydesk")
+                    {
+                        await ResetAnyDeskProfile();
+                        return;
+                    }
+                    if(response!=DialogResult.OK)return;
+                    secrets[id]=dialog.Password;
+                }
             if(BrandMessageBox.Show(this,InstallConfirmation(ids),Text,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
             cancelled=false;Lock(true);bool reboot=false;
             transfer.SetWork(ids.Length*2);var ready=new List<SoftwarePackage>();string preparationError=null;
-            int installationFailures=0;
+            var installationFailures=new List<string>();
             try
             {
                 foreach(string id in ids)
@@ -656,7 +749,7 @@ namespace ServiceTool
                 if(anyDeskUpdate!=null)
                 {
                     stopAnyDesk=BrandMessageBox.Show(this,
-                        "Для обновления нужно закрыть AnyDesk и временно остановить его службу. Текущий удалённый сеанс прервётся. Продолжить с локальной консоли?",
+                        "Установщик обновит AnyDesk. Текущий удалённый сеанс может прерваться. Продолжить с локальной консоли?",
                         "Обновление AnyDesk",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes;
                     if(!stopAnyDesk)
                     {
@@ -691,15 +784,17 @@ namespace ServiceTool
                         if(!String.IsNullOrEmpty(result.LogPath))Log("Журнал установщика: "+result.LogPath);
                         checks[id]=await Task.Run(()=>SoftwareDetection.Check(id,true));UpdateRows();
                         if(result.Reboot){reboot=true;break;}
-                        if(!LibraryPlan.Success(result.ExitCode)||result.State!=LibraryState.Installed)installationFailures++;
+                        if(!LibraryPlan.Success(result.ExitCode)||result.State!=LibraryState.Installed)installationFailures.Add(SoftwareCatalog.Find(id).Name);
                         else if(serviceInstaller && (id=="bandicam" || id=="telegram" || id==Win10Tweaker.Id))
                         {
-                            if(!await PublishServiceDesktopItems(checks[id],package)) installationFailures++;
+                            if(!await PublishServiceDesktopItems(checks[id],package)) installationFailures.Add(SoftwareCatalog.Find(id).Name);
                         }
                     }
                 }
-                if(!cancelled&&(preparationError!=null||installationFailures!=0||reboot))
-                    transfer.FinishOperation(reboot?"Нужна перезагрузка. Подробности в журнале.":"Часть программ пропущена или не установилась. Подробности в журнале.",failed:true);
+                if(!cancelled&&(preparationError!=null||installationFailures.Count!=0||reboot))
+                    transfer.FinishOperation(reboot?"Нужна перезагрузка. Подробности в журнале.":
+                        preparationError==null && installationFailures.Count==1 ? installationFailures[0]+". Ошибка установки. Подробности в журнале." :
+                        "Часть программ пропущена или не установилась. Подробности в журнале.",failed:true, showProcessedTotal:true);
             }
             catch(OperationCanceledException)
             {
@@ -813,7 +908,7 @@ namespace ServiceTool
         private readonly BrandCheckBox standard = new BrandCheckBox();
         private readonly string standardPassword;
         private readonly System.Windows.Forms.Timer keyboardTimer=new System.Windows.Forms.Timer();
-        private readonly ToolTip keyboardTips=new ToolTip();
+        private readonly ToolTip keyboardTips=new DisabledHoverToolTip();
         private readonly BrandButton ok;private readonly Label validation;private readonly Image logo;
         internal string Password { get; private set; }
         internal static bool PasswordsMatch(string password,string repeated){return password!=null&&password.Length>=8&&password.Length<=128&&!password.Any(Char.IsControl)&&String.Equals(password,repeated,StringComparison.Ordinal);}
@@ -843,11 +938,11 @@ namespace ServiceTool
             standard.Margin = new Padding(0, 2, 0, 2);
             layout.Controls.Add(standard, 0, 7);
             validation=new FlushLabel {InkLeft=g=>0,Text="От 8 до 128 символов",TextAlign=ContentAlignment.MiddleLeft,Dock=DockStyle.None,ForeColor=colors.Muted,Margin=Padding.Empty,Font=new Font("Segoe UI",9)};
-            layout.Controls.Add(new Label {Text=id=="rudesktop"?"Во время настройки администратор этого компьютера может увидеть пароль в параметрах запуска RuDesktop.":"Пароль передаётся напрямую в AnyDesk. В журнале менеджера он не сохраняется.",Dock=DockStyle.Fill,Name="passwordNotice",TextAlign=ContentAlignment.MiddleLeft,ForeColor=colors.Dark?colors.Warning:Color.FromArgb(190,35,35),Font=new Font("Segoe UI",9),Margin=new Padding(0,12,0,16)},0,9);
+            layout.Controls.Add(new HoverFreeLabel {Text=id=="rudesktop"?"Во время настройки администратор этого компьютера может увидеть пароль в параметрах запуска RuDesktop.":"Пароль передаётся напрямую в AnyDesk. В журнале менеджера он не сохраняется.",Dock=DockStyle.Fill,Name="passwordNotice",TextAlign=ContentAlignment.MiddleLeft,ForeColor=colors.Dark?colors.Warning:Color.FromArgb(190,35,35),Font=new Font("Segoe UI",9),Margin=new Padding(0,12,0,16)},0,9);
             var actions=new BufferedLayoutPanel {Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,Margin=Padding.Empty};actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,12));actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));actions.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             var cancel=new BrandButton {Text="Отмена",Palette=colors,Dock=DockStyle.Fill,DialogResult=DialogResult.Cancel,Margin=Padding.Empty};actions.Controls.Add(cancel,2,0);
             ok=new BrandButton {Text="Продолжить",Palette=colors,Primary=true,Dock=DockStyle.Fill,Margin=Padding.Empty,Enabled=false};
-            if (allowProfileReset && id == "anydesk")
+            if (id == "anydesk")
             {
                 for (int column = 0; column < 3; column++)
                 {
@@ -856,7 +951,7 @@ namespace ServiceTool
                 }
                 ok.Margin = new Padding(0, 0, 4, 0);
                 cancel.Margin = new Padding(4, 0, 0, 0);
-                var reset = new BrandButton { Text = AnyDeskProfileReset.Caption, Palette = colors,
+                var reset = new BrandButton { Text = AnyDeskProfileReset.Caption, Palette = colors, Enabled = allowProfileReset,
                     Dock = DockStyle.Fill, Margin = new Padding(4, 0, 4, 0), DialogResult = DialogResult.Retry };
                 actions.Controls.Add(reset, 1, 0);
             }
@@ -905,7 +1000,7 @@ namespace ServiceTool
             keyboardTips.IsBalloon=true;keyboardTips.ToolTipIcon=ToolTipIcon.Warning;keyboardTips.ToolTipTitle="Caps Lock включён";keyboardTimer.Interval=200;keyboardTimer.Tick+=delegate{UpdateKeyboard();};Shown+=delegate{keyboardTimer.Start();};InputLanguageChanged+=delegate{UpdateKeyboard();};
             AutoScaleMode=AutoScaleMode.Dpi;ResumeLayout(true);
         }
-        private sealed class KeyboardLanguageLabel : Label
+        private sealed class KeyboardLanguageLabel : HoverFreeLabel
         {
             protected override void OnPaint(PaintEventArgs e)
             {
@@ -943,7 +1038,7 @@ namespace ServiceTool
             var frame = new PathFieldFrame(box) { Dock = DockStyle.Fill };
             row.Controls.Add(frame, 0, 0);
             var eye=new PasswordEyeButton{Dock=DockStyle.Fill,Margin=new Padding(0,0,0,4),Palette=colors};eyes.Add(eye);eye.Click+=delegate{eye.Revealed=!eye.Revealed;box.UseSystemPasswordChar=!eye.Revealed;eye.AccessibleName=eye.Revealed?"Скрыть пароль":"Показать пароль";eye.Invalidate();box.Focus();};row.Controls.Add(eye,2,0);
-            var warning=new Label{Dock=DockStyle.Fill,Text="⚠",Font=new Font("Segoe UI Symbol",13),ForeColor=Color.Goldenrod,TextAlign=ContentAlignment.MiddleCenter,Margin=Padding.Empty,Visible=false};caps.Add(warning);keyboardTips.SetToolTip(warning,"Caps Lock включён. Проверь регистр букв пароля.");row.Controls.Add(warning,3,0);
+            var warning=new HoverFreeLabel{Dock=DockStyle.Fill,Text="⚠",Font=new Font("Segoe UI Symbol",13),ForeColor=Color.Goldenrod,TextAlign=ContentAlignment.MiddleCenter,Margin=Padding.Empty,Visible=false};caps.Add(warning);keyboardTips.SetToolTip(warning,"Caps Lock включён. Проверь регистр букв пароля.");row.Controls.Add(warning,3,0);
             return row;
         }
         internal static string LanguageLabel(string code){return code=="ru"?"РУС":code=="en"?"ENG":(code??"").ToUpperInvariant();}

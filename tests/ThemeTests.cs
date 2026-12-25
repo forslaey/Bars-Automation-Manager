@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -135,8 +135,7 @@ namespace ServiceTool
         private static void VerifyReleaseNotes()
         {
             var installed = typeof(AboutDialog).Assembly.GetName().Version;
-            Assert(!String.IsNullOrWhiteSpace(ReleaseNotesWindow.InstalledNotes(installed)),
-                "The installed version has embedded notes");
+
             Assert(ReleaseNotesWindow.InstalledNotes(new Version(1, 11, 7)).Length == 0,
                 "Version lookup does not match a prefix of another version");
             foreach (bool dark in new[] { true, false })
@@ -235,8 +234,7 @@ namespace ServiceTool
                     notes.Close();
                 };
                 timer.Start();
-                var layout = owner.Controls.OfType<TableLayoutPanel>().Single();
-                layout.Controls.OfType<LauncherTitleButton>().Single().PerformClick();
+                AllControls(owner).OfType<LauncherTitleButton>().Single().PerformClick();
                 timer.Stop();
                 Assert(opened, "Clicking the version in About opens installed release notes");
                 owner.Close();

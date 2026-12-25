@@ -12,7 +12,7 @@ namespace ServiceTool
     internal sealed class ServiceProbeForm : ManagerModuleForm
     {
         private readonly string serviceName;
-        private readonly JournalTextBox journal = new JournalTextBox();
+        private readonly JournalTextBox journal = new JournalTextBox { FollowUpdates = true };
         private readonly Label address, resultCode, elapsed, lastCheck, state;
         private readonly BrandButton check, swagger, back;
         private readonly Card summaryCard, journalCard;
@@ -21,12 +21,15 @@ namespace ServiceTool
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 10000 };
         private readonly Font strong, statusFont;
         private CancellationTokenSource activeCheck;
+        private bool checkWaitingVisible;
         private const string NoResponse = "Служба запущена, но отклика нет!";
         private string selectedAddress, swaggerAddress, restartExecutable;
         private bool restarting, confirmingRestart, swaggerSearched;
         private RowStatusTone tone;
-        private bool closing;
+        private bool closing, needsElevation;
 
+        internal event Action<string> DiagnosticMessage;
+        internal string DiagnosticText { get { return journal.Text; } }
         internal ServiceProbeForm(string name, bool preview = false)
             : base("Проверка отклика службы", new Size(840, 479))
         {
@@ -116,6 +119,7 @@ namespace ServiceTool
             statusMark.BringToFront();
             body.Controls.Add(summaryCard, 0, 1);
             journalCard = JournalPanel.Create(journal, "Журнал проверки", Colors);
+            var popup = new ModuleJournalPopup(this, journal, () => Colors, "Журнал проверки отклика");
             journalCard.Padding = new Padding(16, 13, 16, 12);
             foreach (Control child in journalCard.Controls)
             {
@@ -150,12 +154,19 @@ namespace ServiceTool
             swagger.Enabled = false;
             back = Button("Назад", false);
             back.Click += delegate { Close(); };
-            ModuleNavigation.StandardFooter(footer, check, swagger, back);
+            var showJournal = Button("Журнал", false);
+            showJournal.Click += delegate { popup.Show(); };
+            ModuleNavigation.StandardFooter(footer, check, swagger, showJournal, back);
             body.Controls.Add(footer, 0, 4);
             Root.Controls.Add(body, 0, 1);
-            check.Click += async delegate { await RunCheck(); };
+            check.Click += async delegate
+            {
+                if (needsElevation) OpenElevated();
+                else await RunCheck();
+            };
             swagger.Click += async delegate
             {
+                if (activeCheck != null || restarting || confirmingRestart) return;
                 if (restartExecutable != null)
                 {
                     await RestartService();
@@ -214,12 +225,19 @@ namespace ServiceTool
             using (var current = new CancellationTokenSource())
             {
                 activeCheck = current;
-                UpdateActions();
+                var waiting = new DelayedOperationFeedback(() =>
+                {
+                    if (closing || IsDisposed) return;
+                    checkWaitingVisible = true;
+                    UpdateActions();
+                });
                 try { await CheckResponse(current.Token, false); }
                 catch (OperationCanceledException) { }
                 catch (Exception error) { ShowCheckFailure(error); }
                 finally
                 {
+                    waiting.Dispose();
+                    checkWaitingVisible = false;
                     activeCheck = null;
                     if (!closing) UpdateActions();
                 }
@@ -228,6 +246,7 @@ namespace ServiceTool
 
         private async Task CheckResponse(CancellationToken token, bool afterRestart)
         {
+            WriteJournal("Начало проверки: " + serviceName);
             SetState(afterRestart ? "Ждём отклика службы…" : "Определяем адрес…", RowStatusTone.Neutral);
             var readiness = Stopwatch.StartNew();
             while (true)
@@ -254,6 +273,9 @@ namespace ServiceTool
                 {
                     SetState("Проверяем отклик…", RowStatusTone.Neutral);
                     string target = selectedAddress;
+                    var targetUri = new Uri(target);
+                    RecordProbe(null, (targetUri.Scheme == "tcp" ? "TCP-проверка: " : "Запрос: GET ") +
+                        target + "; порт=" + targetUri.Port + "; PID=" + endpoint.Pid);
                     var watch = Stopwatch.StartNew();
                     result = await Task.Run(() => ServiceProbe.Check(target, token), token);
                     milliseconds = watch.ElapsedMilliseconds;
@@ -269,16 +291,21 @@ namespace ServiceTool
                 }
 
                 SetRestart(null);
-                if (previous != selectedAddress || result == null || afterRestart) WriteJournal(endpoint.Summary);
+                if (previous != selectedAddress || result == null || afterRestart) RecordProbe(null, endpoint.Summary);
                 if (result == null)
                 {
                     resultCode.Text = elapsed.Text = "—";
                     lastCheck.Text = "Последняя проверка: " + DateTime.Now.ToString("HH:mm:ss");
-                    if (endpoint.NoOwnedPort && !Path.IsPathRooted(serviceName) && endpoint.RegisteredRunning)
+                    if (endpoint.NoOwnedPort && shown != null && !Path.IsPathRooted(serviceName) && endpoint.RegisteredRunning)
                         ShowNoResponse(endpoint.RestartExecutable, shown, false);
                     else
-                        SetState(shown != null ? "Порт из настроек не открыт" : endpoint.Pid != 0
+                    {
+                        SetRestart(endpoint.RestartExecutable);
+                        SetState(endpoint.QueueCheckFailed ? "Не удалось проверить очереди HTTP.sys" :
+                            shown != null ? "Порт из настроек не открыт" : endpoint.Pid != 0
                             ? "Локальный порт не подтверждён" : "Адрес службы не определён", RowStatusTone.Warning);
+                        WriteJournal(endpoint.QueueCheckFailed ? "Windows не смогла подтвердить адрес службы." : state.Text + ".");
+                    }
                 }
                 else
                 {
@@ -291,7 +318,7 @@ namespace ServiceTool
                         swaggerAddress = await Task.Run(() => ServiceSwagger.Find(endpoint.HttpAddresses, token), token);
                         token.ThrowIfCancellationRequested();
                         swaggerSearched = true;
-                        WriteJournal(swaggerAddress != null ? "Swagger обнаружен: " + swaggerAddress : "Swagger не обнаружен.");
+                        RecordProbe(swaggerAddress != null ? "Можно открыть Swagger." : "Swagger не обнаружен.", swaggerAddress);
                     }
                 }
                 UpdateActions();
@@ -308,8 +335,10 @@ namespace ServiceTool
                 : uri.Scheme == "tcp" ? "TCP-соединение на порту " + uri.Port + " не установлено"
                 : requestSent ? "ответа на GET " + uri.AbsolutePath + " нет"
                 : "проверить отклик на GET " + uri.AbsolutePath + " пока не удалось";
-            WriteJournal("Windows сообщает, что служба работает, однако " + details + ".");
-            if (!requestSent && uri != null) WriteJournal("Порт " + uri.Port + " из конфигурации не открыт этой службой.");
+            string message = !requestSent && uri != null
+                ? "Порт " + uri.Port + " из конфигурации не открыт этой службой."
+                : "Служба запущена. Получить ответ не удалось.";
+            RecordProbe(message, details);
             switch ((Path.GetFileName(executable) ?? "").ToUpperInvariant())
             {
                 case "BARS.MOBILESERVICE.EXE":
@@ -364,7 +393,13 @@ namespace ServiceTool
                             using (var helper = Process.Start(info))
                             {
                                 if (helper == null) throw new InvalidOperationException("Windows не запустила перезапуск.");
-                                helper.WaitForExit();
+                                var elapsedWait = Stopwatch.StartNew();
+                                while (!helper.WaitForExit(200))
+                                {
+                                    token.ThrowIfCancellationRequested();
+                                    if (elapsedWait.Elapsed >= TimeSpan.FromMinutes(2))
+                                        throw new TimeoutException("Windows ещё не подтвердила перезапуск. Обнови состояние службы перед повтором.");
+                                }
                                 if (helper.ExitCode == 0) return;
                                 int code = helper.ExitCode & 0xffff;
                                 int phase = helper.ExitCode & ~0xffff;
@@ -415,11 +450,38 @@ namespace ServiceTool
 
         private void UpdateActions()
         {
-            bool busy = activeCheck != null || restarting || confirmingRestart;
+            bool busy = checkWaitingVisible || restarting || confirmingRestart;
             check.Enabled = !busy;
             swagger.Enabled = !busy && (restartExecutable != null || swaggerAddress != null);
             back.Enabled = !restarting;
             timer.Enabled = !restarting && !confirmingRestart && monitor.Enabled && monitor.Checked;
+        }
+
+        internal static bool IsAdministrator()
+        {
+            using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+                return new System.Security.Principal.WindowsPrincipal(identity)
+                    .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+
+        private void OpenElevated()
+        {
+            try
+            {
+                string name = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(serviceName));
+                using (var process = Process.Start(new ProcessStartInfo(Application.ExecutablePath,
+                    "--diagnose-service-elevated " + name + (Colors.Dark ? " dark" : " light"))
+                    { UseShellExecute = true, Verb = "runas" }))
+                {
+                    if (process == null) throw new InvalidOperationException("Windows не запустила диагностику.");
+                }
+                Close();
+            }
+            catch (Win32Exception error)
+            {
+                WriteJournal(error.NativeErrorCode == 1223 ? "Повышение прав отменено." : error.Message);
+            }
+            catch (InvalidOperationException error) { WriteJournal(error.Message); }
         }
 
         private void ShowCheckFailure(Exception error)
@@ -433,8 +495,12 @@ namespace ServiceTool
             lastCheck.Text = "";
             monitor.Checked = monitor.Enabled = false;
             SetRestart(null);
-            SetState("Проверка отклика не выполнена", RowStatusTone.Warning);
-            WriteJournal(error.Message);
+            needsElevation = error is NssmAccessDeniedException && !IsAdministrator();
+            check.Text = needsElevation ? "С правами администратора" : "Проверить отклик";
+            SetState(needsElevation ? "Для проверки нужны права администратора" :
+                "Проверка отклика не выполнена", RowStatusTone.Warning);
+            RecordProbe(state.Text + ".", error.Message);
+            if (needsElevation) WriteJournal("Нажми «С правами администратора» и подтверди запрос Windows.");
         }
 
         private void ShowResult(ServiceProbeResult result, long milliseconds)
@@ -449,7 +515,8 @@ namespace ServiceTool
             resultCode.Text = result.Code != 0 ? "HTTP " + result.Code : result.Responded ? "TCP" : "—";
             elapsed.Text = milliseconds + " мс";
             lastCheck.Text = "Последняя проверка: " + DateTime.Now.ToString("HH:mm:ss");
-            WriteJournal(result.Message);
+            RecordProbe(state.Text.TrimEnd('.', '!') + ". Время проверки: " + milliseconds + " мс.",
+                resultCode.Text + " | " + result.Message);
         }
 
         private void SetState(string text, RowStatusTone color)
@@ -461,13 +528,27 @@ namespace ServiceTool
 
         private void WriteJournal(string message)
         {
+            RecordProbe(message, null);
+        }
+
+        private void RecordProbe(string message, string detail)
+        {
+            string saveError = ServiceDiagnosticJournal.Append("Диагностика " + serviceName, message, detail);
+            if (String.IsNullOrEmpty(message) && saveError == null) return;
             if (journal.TextLength > 60000)
             {
                 string history = journal.Text;
                 int start = history.IndexOf('\n', history.Length - 40000);
                 if (start >= 0) journal.Text = history.Substring(start + 1);
             }
-            journal.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + OperationMessage.FinishSentence(message) + Environment.NewLine);
+            if (!String.IsNullOrEmpty(message))
+            {
+                string text = ApplicationJournal.SafeText(message);
+                journal.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + OperationMessage.FinishSentence(text) + Environment.NewLine);
+                var sink = DiagnosticMessage;
+                if (sink != null) sink(serviceName + ": " + text);
+            }
+            if (saveError != null) journal.AppendText(saveError + Environment.NewLine);
             journal.ScrollToLine(Int32.MaxValue);
         }
 

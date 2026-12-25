@@ -165,7 +165,10 @@ namespace ServiceTool
     if(transfer!=null)transfer(new TransferProgress{Stage="Сохраняем проверенный файл…",File=update.FileName});
     File.Move(temporary,destination);
     // Publication is committed first; cancellation never deletes the old installer.
-    bool previousRemoved = CleanupPreviousInstaller(old,destination,update.Local.Sha256,cancel,preservePreviousInstaller);
+    bool previousRemoved = InstallerRetention.PublishDotNet(described,destination,preservePreviousInstaller);
+    described.RelativePath = destination.Substring(root.Length);
+    described.Sha256 = SoftwareCatalog.Hash(destination);
+    update.Local = described;
     if(transfer!=null)transfer(new TransferProgress{Stage="Готово",File=update.FileName,Complete=true});
     return previousRemoved;
    }finally{if(File.Exists(temporary))try{File.Delete(temporary);}catch(IOException){}catch(UnauthorizedAccessException){}}

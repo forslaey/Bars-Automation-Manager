@@ -43,8 +43,8 @@ namespace ServiceTool
         private static readonly Profile[] Profiles = {
             new Profile("8.2", "DevExpress 8.2", "Библиотеки DevExpress", 9),
             new Profile("13.2.7", "DevExpress 2013.2.7", "Библиотеки DevExpress 2013.2.7", 10),
-            new Profile("15.1.4", "DevExpress 15.1.4", "Библиотеки DevExpress 15.1.4", 11),
-            new Profile("22.1.4", "DevExpress 22.1.4", "Библиотеки DevExpress 22.1.4", 12)
+            new Profile("15.1.4", "DevExpress 15.1.4", "Библиотеки DevExpress 15.1.4", 5),
+            new Profile("22.1.4", "DevExpress 22.1.4", "Библиотеки DevExpress 22.1.4", 6)
         };
 
         private static readonly Regex ArchiveName = new Regex(
@@ -92,13 +92,14 @@ namespace ServiceTool
 
         internal static IEnumerable<LibraryPackage> DescribeArchives(string path)
         {
-            if (Combined(path)) return Profiles.Where(p => p.Order >= 11).Select(p => p.Package(path));
+            if (Combined(path)) return Profiles.Where(p => p.Version == "15.1.4" || p.Version == "22.1.4").Select(p => p.Package(path));
             var profile = ProfileForArchive(path);
             return profile == null ? Enumerable.Empty<LibraryPackage>() : new[] { profile.Package(path) };
         }
 
         internal static IEnumerable<LibraryPackage> DefaultPackages()
-        { return Profiles.Select(p => p.Package(p.Archive)); }
+        { return Profiles.Where(p => p.Version == "15.1.4" || p.Version == "22.1.4")
+            .Select(p => p.Package((p.Order + 1) + "." + p.Archive)); }
 
         internal static bool IsPackage(LibraryPackage package)
         {
@@ -106,6 +107,9 @@ namespace ServiceTool
             var profile = ForVersion(package.Version);
             return profile != null && package.Id == LibraryDiscovery.Id(package) && package.UninstallKey == profile.UninstallKey;
         }
+
+        internal static bool IsOptionalLegacy(LibraryPackage package)
+        { return IsPackage(package) && (ForVersion(package.Version).LegacyRuntime || ForVersion(package.Version).InventoryVersion == "13.2.7"); }
 
         internal static bool IsArchive(LibraryPackage package)
         {

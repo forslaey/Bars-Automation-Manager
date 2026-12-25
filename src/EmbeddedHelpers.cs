@@ -42,11 +42,50 @@ namespace ServiceTool
             }
         }
 
+        internal static string PrepareLegacyGac(bool modern = false)
+        {
+            lock (Gate)
+            {
+                EnsureSession();
+                string resourceName = modern ? "BARS.DevExpressModernGac" : "BARS.DevExpressLegacyGac";
+                string file = Path.Combine(session, modern ? "DevExpressModernGac.exe" : "DevExpressLegacyGac.exe");
+                using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
+                {
+                    if (resource == null) throw new InvalidDataException("Отсутствует встроенный модуль регистрации DevExpress.");
+                    using (var memory = new MemoryStream())
+                    { resource.CopyTo(memory); EnsureBytes(file, memory.ToArray()); }
+                }
+                if (modern)
+                {
+                    using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("BARS.DevExpressGacResources"))
+                    using (var memory = new MemoryStream())
+                    { if (resource == null) throw new InvalidDataException("Отсутствуют ресурсы регистрации DevExpress"); resource.CopyTo(memory); EnsureBytes(Path.Combine(session, "gacutlrc.dll"), memory.ToArray()); }
+                    using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("BARS.DevExpressModernGacConfig"))
+                    using (var memory = new MemoryStream())
+                    { if (resource == null) throw new InvalidDataException("Отсутствует конфигурация регистрации DevExpress"); resource.CopyTo(memory); EnsureBytes(file + ".config", memory.ToArray()); }
+                }
+                else EnsureBytes(file + ".config", new System.Text.UTF8Encoding(false).GetBytes(
+                    "<configuration><startup><supportedRuntime version=\"v2.0.50727\"/></startup></configuration>"));
+                return file;
+            }
+        }
+
+        internal static void VerifyGacResource(Stream file, string name)
+        {
+            using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+            using (var hash = SHA256.Create())
+            {
+                if (resource == null || !Equal(hash.ComputeHash(file), hash.ComputeHash(resource)))
+                    throw new SecurityException("Модуль регистрации DevExpress изменён; запуск остановлен");
+                file.Position = 0;
+            }
+        }
+
         private static void EnsureSession()
         {
             if (session == null)
             {
-                CleanupStale();
+                CleanupBeforeUse();
                 Directory.CreateDirectory(Root);
                 RejectLink(Root);
                 string directory = Path.Combine(Root, "session-" + Guid.NewGuid().ToString("N"));
@@ -209,6 +248,18 @@ namespace ServiceTool
             }
             TryRemoveRoot();
             return Directory.Exists(directory) ? 1460 : 0;
+        }
+
+        private static bool startupSweepDone;
+
+        internal static void CleanupBeforeUse()
+        {
+            lock (Gate)
+            {
+                if (startupSweepDone || session != null) return;
+                CleanupStale();
+                startupSweepDone = true;
+            }
         }
 
         internal static void CleanupStale()

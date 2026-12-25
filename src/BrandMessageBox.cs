@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
@@ -67,7 +67,7 @@ namespace ServiceTool
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.Absolute,54));
             var content=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=new Padding(0,0,0,10)};
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,44));content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));content.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-            var symbol=new Label{Text=icon==MessageBoxIcon.Warning?"!":icon==MessageBoxIcon.Error?"×":icon==MessageBoxIcon.Question?"?":"i",Font=new Font("Segoe UI",20F,FontStyle.Bold),ForeColor=icon==MessageBoxIcon.Warning?Color.FromArgb(210,153,15):colors.Accent,Dock=DockStyle.Fill,TextAlign=compact?ContentAlignment.MiddleCenter:ContentAlignment.TopCenter,Margin=Padding.Empty,AccessibleName=icon.ToString()};
+            var symbol=new HoverFreeLabel{Text=icon==MessageBoxIcon.Warning?"!":icon==MessageBoxIcon.Error?"×":icon==MessageBoxIcon.Question?"?":"i",Font=new Font("Segoe UI",20F,FontStyle.Bold),ForeColor=icon==MessageBoxIcon.Warning?Color.FromArgb(210,153,15):colors.Accent,Dock=DockStyle.Fill,TextAlign=compact?ContentAlignment.MiddleCenter:ContentAlignment.TopCenter,Margin=Padding.Empty,AccessibleName=icon.ToString()};
             var message=new JournalTextBox{Text=text,Dock=DockStyle.Fill,BackColor=colors.Canvas,ForeColor=colors.Text,Font=Font,TabStop=false};
             var viewport=new Panel{Dock=DockStyle.Fill,Margin=Padding.Empty};var scroll=new JournalScrollBar{AlwaysVisible=false,Dock=DockStyle.Right,Width=14,Palette=colors};scroll.Bind(message);viewport.Controls.Add(message);viewport.Controls.Add(scroll);
             if(compact){symbol.Font=new Font("Segoe UI",16F,FontStyle.Bold);message.Multiline=true;message.ScrollBars=ScrollBars.None;message.Dock=DockStyle.None;message.Anchor=AnchorStyles.Left|AnchorStyles.Right;message.Height=measured.Height+6;viewport.SizeChanged+=delegate{message.Width=Math.Max(1,viewport.ClientSize.Width-scroll.Width);message.Top=Math.Max(0,(viewport.ClientSize.Height-message.Height)/2);};}

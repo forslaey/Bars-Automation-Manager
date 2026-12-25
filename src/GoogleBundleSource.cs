@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -96,7 +96,7 @@ namespace ServiceTool
   }
 
   internal static object[] CompletePublicPage(object[] rows, string html, string path,
-      IDictionary<string,BundleRemoteFile> expected)
+      IDictionary<string,BundleRemoteFile> expected, bool selectedOnly = false)
   {
    var result = rows.ToList();
    var existing = new HashSet<string>(rows.OfType<object[]>().Select(row => row[0] as string), StringComparer.Ordinal);
@@ -108,6 +108,7 @@ namespace ServiceTool
     if (String.IsNullOrEmpty(name) || name.Contains("/")) throw new InvalidDataException("Некорректное имя Google");
     string relative = path + "/" + name;
     BundleRemoteFile known;
+    if (selectedOnly && !expected.ContainsKey(relative)) continue;
     if (!expected.TryGetValue(relative, out known) || String.IsNullOrEmpty(known.Sha256))
      throw new InvalidDataException("Нет проверенных метаданных Google для " + relative + ". Для полного каталога используй Google Drive API.");
     var row = new object[16];
@@ -120,23 +121,28 @@ namespace ServiceTool
    return result.ToArray();
   }
 
-  static object[] PublicPage(string id, string path, IDictionary<string,BundleRemoteFile> expected, CancellationToken token)
+  static object[] PublicPage(string id, string path, IDictionary<string,BundleRemoteFile> expected, CancellationToken token, bool selectedOnly)
   {
    var rows = Parse(ReadText("https://drive.google.com/drive/folders/" + id, token));
    // The public folder page can stop at 50 entries without a continuation token.
    if (rows.Length < 50) return rows;
-   return CompletePublicPage(rows, ReadText("https://drive.google.com/embeddedfolderview?id=" + id, token), path, expected);
+   return CompletePublicPage(rows, ReadText("https://drive.google.com/embeddedfolderview?id=" + id, token), path, expected, selectedOnly);
   }
 
-  internal List<BundleRemoteFile> Scan(IEnumerable<BundleRemoteFile> manifest,CancellationToken token,Action<string> log,bool independentTools=false,bool toolsOnly=false)
+  internal List<BundleRemoteFile> Scan(IEnumerable<BundleRemoteFile> manifest,CancellationToken token,Action<string> log,bool independentTools=false,bool toolsOnly=false,bool selectedOnly=false)
   {
    var nextIds = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
    string apiKey = Environment.GetEnvironmentVariable("BARS_GOOGLE_DRIVE_API_KEY");
    var expected=manifest.ToDictionary(f=>f.Path,StringComparer.OrdinalIgnoreCase);var result=new List<BundleRemoteFile>();
+   var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   if (selectedOnly)
+    foreach (string file in expected.Keys)
+     for (int i=file.LastIndexOf('/'); i>0; i=file.LastIndexOf('/',i-1))
+      directories.Add(file.Substring(0,i));
    var pending=new Queue<string[]>();pending.Enqueue(new[]{FolderId,""});var seen=new HashSet<string>();var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);int count=0;
    while(pending.Count>0){token.ThrowIfCancellationRequested();var batch=new List<string[]>();while(batch.Count<4&&pending.Count>0)batch.Add(pending.Dequeue());
     var pages = batch.Select(directory => System.Threading.Tasks.Task.Run(() => String.IsNullOrWhiteSpace(apiKey)
-        ? PublicPage(directory[0], directory[1], expected, token)
+        ? PublicPage(directory[0], directory[1], expected, token, selectedOnly)
         : DrivePages(directory[0], url => ReadText(url, token, apiKey), token).Cast<object>().ToArray(), token)).ToArray();
     try { System.Threading.Tasks.Task.WaitAll(pages); }
     catch (AggregateException)
@@ -153,7 +159,9 @@ namespace ServiceTool
     foreach(object value in rows){
      var row=value as object[];if(row==null||row.Length<14)throw new InvalidDataException("Неизвестный формат каталога Google");
      string id=row[0] as string,name=row[2] as string,type=row[3] as string;if(id==null||!Regex.IsMatch(id,@"^[a-zA-Z0-9_-]+$")||String.IsNullOrEmpty(name)||name.Contains("/"))throw new InvalidDataException("Некорректное имя Google");
-     string path=directory[1]+"/"+name;YandexBundleSource.LocalPath(Path.Combine(Path.GetTempPath(),"bars-google-check"),path);
+     string path=directory[1]+"/"+name;
+     if(selectedOnly && !directories.Contains(path) && !expected.ContainsKey(path))continue;
+     YandexBundleSource.LocalPath(Path.Combine(Path.GetTempPath(),"bars-google-check"),path);
      if(!paths.Add(path)||++count>20000)throw new InvalidDataException("Повтор или слишком большой каталог Google");
      if(path.Equals("/.bars-download",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Источник использует служебную папку");
      if(type=="application/vnd.google-apps.folder"){if(toolsOnly&&!(directory[1].Length==0&&name.Equals("_tools",StringComparison.OrdinalIgnoreCase)))continue;if(!path.Equals("/Журнал установки библиотек",StringComparison.OrdinalIgnoreCase))pending.Enqueue(new[]{id,path});continue;}
@@ -233,6 +241,23 @@ namespace ServiceTool
  internal sealed class BundleCloudSource
  {
   readonly GoogleBundleSource google=new GoogleBundleSource();readonly YandexBundleSource yandex=new YandexBundleSource();
+  internal static List<BundleRemoteFile> CurrentLibraries(IEnumerable<BundleRemoteFile> files)
+  {
+   var selected = new List<BundleRemoteFile>();
+   var positions = new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+   foreach (var file in files)
+   {
+    if(!LibraryCatalog.CurrentBundlePath(file.Path)) continue;
+    string key,version;
+    if(!BundleMaintenance.CloudVersion(file,out key,out version)) { selected.Add(file); continue; }
+    int index;
+    if (!positions.TryGetValue(key,out index)) { positions.Add(key,selected.Count); selected.Add(file); continue; }
+    string oldKey,oldVersion;
+    BundleMaintenance.CloudVersion(selected[index],out oldKey,out oldVersion);
+    if(LibraryVersions.Compare(version,oldVersion)>0) selected[index]=file;
+   }
+   return selected;
+  }
   internal List<BundleRemoteFile> YandexFiles,GoogleFiles;
   internal static List<BundleRemoteFile> Baseline()
   {
@@ -246,13 +271,13 @@ namespace ServiceTool
   internal List<BundleRemoteFile> Scan(BundleCloud cloud,CancellationToken token,Action<string> log,IEnumerable<BundleRemoteFile> expected=null,bool includeSoft=false)
   {
    includeSoft=includeSoft || (expected!=null && expected.Any(file=>BundleRemoteFile.IsBarsPackage(file.Path)));
-   if(cloud!=BundleCloud.Google)YandexFiles=yandex.Scan(token,"/",path=>includeSoft||!BundleRemoteFile.IsBarsPackage(path));
+   if(cloud!=BundleCloud.Google)YandexFiles=CurrentLibraries(yandex.Scan(token,"/",path=>includeSoft||!BundleRemoteFile.IsBarsPackage(path)));
    if(cloud!=BundleCloud.Yandex)
    {
     bool independent = expected == null && cloud == BundleCloud.Google;
     var reference = (cloud == BundleCloud.Both ? YandexFiles :
         expected ?? ReadGoogleReference(token, log, includeSoft)).ToList();
-    GoogleFiles = google.Scan(reference, token, log, independent);
+    GoogleFiles = CurrentLibraries(google.Scan(reference, token, log, independent, selectedOnly:expected!=null && cloud==BundleCloud.Google));
     if(cloud==BundleCloud.Google)
     {
      var confirmed=new HashSet<string>(GoogleFiles.Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
@@ -268,7 +293,7 @@ namespace ServiceTool
   {
    return ReferenceOrBaseline(() =>
    {
-    YandexFiles = yandex.Scan(token, "/", path => includeSoft || !BundleRemoteFile.IsBarsPackage(path));
+    YandexFiles = CurrentLibraries(yandex.Scan(token, "/", path => includeSoft || !BundleRemoteFile.IsBarsPackage(path)));
     return YandexFiles;
    }, token, log);
   }
@@ -290,7 +315,7 @@ namespace ServiceTool
   internal List<BundleRemoteFile> ScanGoogleSql(CancellationToken token,Action<string> log,bool includeSoft=false)
   {
    var reference = ReadGoogleReference(token, log, includeSoft);
-   GoogleFiles=google.Scan(reference,token,log,independentTools:true);
+   GoogleFiles=CurrentLibraries(google.Scan(reference,token,log,independentTools:true));
    if(includeSoft)
     return reference.Where(file=>file.Group!="Утилиты"&&!BundleRemoteFile.IsSoftContent(file.Path))
         .Concat(GoogleFiles.Where(file=>file.Group=="Утилиты"||BundleRemoteFile.IsSoftContent(file.Path))).ToList();

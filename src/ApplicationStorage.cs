@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Security;
 
@@ -51,7 +51,11 @@ namespace ServiceTool
 
     internal static class ApplicationStorage
     {
+#if BARS_TEST
+        private static readonly string Parent = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "test-profile", Guid.NewGuid().ToString("N").Substring(0, 12));
+#else
         private static readonly string Parent = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BARS");
+#endif
         internal static readonly string DirectoryPath = Path.Combine(Parent, "Менеджер автоматизации Барс");
         private static readonly string Legacy = Path.Combine(Parent, "ServiceManager3000");
         internal static string MigrationWarning;

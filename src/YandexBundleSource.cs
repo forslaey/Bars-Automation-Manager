@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -34,6 +34,7 @@ namespace ServiceTool
             get
             {
                 if (IsSqlPath(Path)) return "SQL";
+                if (IsBranch(Path, DualConnector.Branch)) return DualConnector.BankGroup;
                 if (IsBranch(Path, "/_soft/_Drivers")) return "Драйверы ККТ";
                 const string softwareRoot = "/_soft/";
                 if (Path.StartsWith(softwareRoot, StringComparison.OrdinalIgnoreCase))
@@ -112,7 +113,9 @@ namespace ServiceTool
                 {
                     var text=new StringBuilder();var buffer=new char[4096];int count;
                     while((count=reader.Read(buffer,0,buffer.Length))>0){token.ThrowIfCancellationRequested();if(text.Length+count>8*1024*1024)throw new InvalidDataException("Слишком большой ответ Яндекс Диска");text.Append(buffer,0,count);}
-                    return json.Deserialize<Dictionary<string,object>>(text.ToString());
+                    string body = text.ToString();
+                    if (suffix.Length == 0) body = RustArchiveProjection.BundlePage(body);
+                    return json.Deserialize<Dictionary<string,object>>(body);
                 }
             }
         }

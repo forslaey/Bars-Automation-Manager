@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -77,6 +77,7 @@ namespace ServiceTool
                         var table = Find(form).OfType<ServiceGrid>().Single();
                         Wait(() => table.Rows.Count > 0, "services");
                         ClickPackageGroup(table, table.Rows[0]);
+                        ClickPackageGroup(table, table.Rows.Cast<DataGridViewRow>().Single(r => Equals(r.Cells[1].Value, "Services")));
                         Check(table.Rows.Cast<DataGridViewRow>().Count(row => row.Cells[4].Value != null) == 2, "Service rows appear on expansion");
                         var rows = table.Rows.Cast<DataGridViewRow>().ToDictionary(row => (string)row.Cells[1].Value);
                         Check((string)rows["BrokenService.zip"].Cells[4].Value == "Архив повреждён", "Corrupt archive marked ready.");
@@ -117,7 +118,8 @@ namespace ServiceTool
                         System.Reflection.BindingFlags.Instance).SetValue(programs, server);
                     programs.Show();
                     var table = Find(programs).OfType<ServiceGrid>().Single();
-                    Wait(() => table.Rows.Cast<DataGridViewRow>().Any(row => Equals(row.Cells[1].Value, "Выпуск 0")), "merged programs");
+                    Wait(() => table.Rows.Count == 2 && Equals(table.Rows[0].Cells[1].Value, "Приложения для Windows"), "merged programs");
+                    ClickPackageGroup(table, table.Rows[0]);
                     ClickPackageGroup(table, table.Rows.Cast<DataGridViewRow>().Single(row => Equals(row.Cells[1].Value, "Выпуск 0")));
                     ClickPackageGroup(table, table.Rows.Cast<DataGridViewRow>().Single(row => Equals(row.Cells[1].Value, "Версия 90.0.0")));
                     Check(table.Rows.Cast<DataGridViewRow>().Count(row => row.Cells[4].Value != null) == 1, "Merged program appears once");
@@ -236,7 +238,7 @@ namespace ServiceTool
                 File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(path,"_libraries")).FullName,"fixture.msi"),"metadata");
                 File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(path,"_tools")).FullName,"fixture.zip"),"metadata");
             }
-            string programs = Directory.CreateDirectory(Path.Combine(partial,"_soft","_Bars","_Soft","2.12.xx.168","168.2")).FullName;
+            string programs = Directory.CreateDirectory(Path.Combine(partial,"_soft","_Bars","Soft","2.12.xx.168","168.2")).FullName;
             using (var stub = File.Create(Path.Combine(programs,"Bars.Administrator_v2.12.2.168.exe")))
                 stub.SetLength(BarsReleaseCatalog.MinimumProgramBytes);
             string empty = Directory.CreateDirectory(Path.Combine(space,"empty","_libraries")).FullName;
@@ -336,15 +338,22 @@ namespace ServiceTool
                 if (services)
                 {
                     var visible = table.Rows.Cast<DataGridViewRow>().ToArray();
-                    Check(visible.Length == 2 && (string)visible[0].Cells[1].Value == "_Services" &&
-                        (string)visible[1].Cells[1].Value == "_bin", "Standalone service packages precede the collapsed release directory");
+                    Check(visible.Length == 2 && Equals(visible[0].Cells[1].Value, "Службы") &&
+                        Equals(visible[1].Cells[1].Value, "Агенты"), "Two service catalog roots");
                     ClickPackageGroup(table, visible[1]);
+                    Check(table.Rows.Count == 2, "Agents stays empty");
+                    ClickPackageGroup(table, visible[0]);
+                    Check(table.Rows.Count == 4 && Equals(table.Rows[1].Cells[1].Value, "Services") &&
+                        Equals(table.Rows[2].Cells[1].Value, "_bin"), "Both directories are under Services");
+                    ClickPackageGroup(table, table.Rows[2]);
                     Check(rowNamed("Выпуск 168") != null, "Release header appears under _bin");
                 }
                 else
-                    Check(Equals(table.Rows[0].Cells[1].Value, "Android приложения") &&
-                        table.Rows.Cast<DataGridViewRow>().Skip(1).All(row => ((string)row.Cells[1].Value).StartsWith("Выпуск ") ||
-                            (string)row.Cells[1].Value == "Без версии"), "Android and collapsed release headers are allocated on first open");
+                {
+                    Check(table.Rows.Count == 2 && Equals(table.Rows[0].Cells[1].Value, "Приложения для Windows") &&
+                        Equals(table.Rows[1].Cells[1].Value, "Приложения для Android"), "Two collapsed platform roots on first open");
+                    ClickPackageGroup(table, table.Rows[0]);
+                }
                 var newest = rowNamed("Выпуск 169");
                 var major = rowNamed("Выпуск 168");
                 Check(newest.Index < major.Index, "Newest major group first");

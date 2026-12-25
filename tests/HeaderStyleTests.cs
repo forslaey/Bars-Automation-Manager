@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -56,7 +56,7 @@ namespace ServiceTool
                 foreach(bool dark in new[]{false,true})
                 {
                     Rectangle? expected=null;
-                    string[] names={"Менеджер служб","Менеджер системных библиотек Windows","Программы для рабочего места пользователя","Первичные системные настройки"};
+                    string[] names={"Менеджер служб","Менеджер библиотек","Программы для рабочего места пользователя","Первичные системные настройки"};
                     Form[] modules={new MainForm(null,true),new LibraryManagerForm(true),new SoftwareManagerForm(true),new InitialSystemSettingsForm(true),new ManagerHub(),new ToolsDeploymentForm(true),new WindowsFeaturesForm(true,true),new UserGuideForm()};
                     for(int i=0;i<modules.Length;i++)using(var form=modules[i])
                     {

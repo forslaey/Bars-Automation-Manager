@@ -17,7 +17,7 @@ namespace ServiceTool
   {
    try
    {
-    foreach(string mode in new[]{"full","range","ignore","retry","short","malformed","bad"})Run(mode);
+    foreach(string mode in new[]{"full","range","ignore","retry","short","malformed","bad","bars"})Run(mode);
     CheckLocalLock();
     Console.WriteLine("PASS: "+count+" loopback transport checks (full, resume, ignored Range, retry, bad hash). No installers.");return 0;
    }catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
@@ -47,7 +47,15 @@ namespace ServiceTool
   {
    byte[] data=Enumerable.Range(0,65536).Select(i=>(byte)(i%251)).ToArray();
    string root=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"transport-"+mode+"-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);
-   var file=new BundleRemoteFile {Path="/fixture.bin",Size=data.Length,Sha256=Hash(data)};
+   var file=new BundleRemoteFile {Path=mode=="bars"?"/_soft/_Bars/Agents/fixture.bin":"/fixture.bin",Size=data.Length,Sha256=Hash(data)};
+   string previousHash=null;
+   if(mode=="bars")
+   {
+    string original=BundleFolders.PackageDestination(root,file.Path);
+    Directory.CreateDirectory(Path.GetDirectoryName(original));
+    File.WriteAllText(original,"old agent");
+    previousHash=YandexBundleSource.Hash(original,CancellationToken.None);
+   }
    var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((IPEndPoint)listener.LocalEndpoint).Port;int requests=0;
    var server=Task.Run(()=>{
     int needed=mode=="bad"?4:mode=="retry"||mode=="short"||mode=="malformed"?2:1;
@@ -65,12 +73,14 @@ namespace ServiceTool
    {
     if(mode=="range"||mode=="ignore"||mode=="malformed"){string part=BundleTransfer.PartPath(root,file);Directory.CreateDirectory(Path.GetDirectoryName(part));File.WriteAllBytes(part,data.Take(12000).ToArray());}
     bool failed=false;long network=0,lastProgress=0;bool earlyComplete=false;
-    try{new BundleTransfer((f,t)=>new Uri("http://127.0.0.1:"+port+"/fixture")).Download(file,root,null,x=>{lastProgress=x;if(x==file.Size&&!File.Exists(BundleFolders.PackageDestination(root,file.Path)))earlyComplete=true;},CancellationToken.None,n=>network+=n,null);}catch(IOException){failed=true;}
+    try{new BundleTransfer((f,t)=>new Uri("http://127.0.0.1:"+port+"/fixture")).Download(file,root,previousHash,x=>{lastProgress=x;if(x==file.Size&&!File.Exists(BundleFolders.PackageDestination(root,file.Path)))earlyComplete=true;},CancellationToken.None,n=>network+=n,null);}catch(IOException){failed=true;}
     Check(server.Wait(10000),"Server completed");
     string target=BundleFolders.PackageDestination(root,file.Path);
     if(mode=="bad")Check(failed&&!File.Exists(target),"Invalid content not published");
-    else{Check(!failed&&File.Exists(target),"Published "+mode);Check(Path.GetDirectoryName(target)==Path.Combine(root,"_libraries")&&BundlePublication.Matches(root,file,CancellationToken.None),"Saves and validates the same local package path");Check(YandexBundleSource.Hash(target,CancellationToken.None)==file.Sha256,"Verified "+mode);}
+    else{Check(!failed&&File.Exists(target),"Published "+mode);Check((mode=="bars" || Path.GetDirectoryName(target)==Path.Combine(root,"_libraries"))&&BundlePublication.Matches(root,file,CancellationToken.None),"Saves and validates the same local package path");Check(YandexBundleSource.Hash(target,CancellationToken.None)==file.Sha256,"Verified "+mode);}
     Check(!earlyComplete,"No completion before verified publication");if(!failed){Check(lastProgress==file.Size,"Final progress complete");Check(network==data.Length-(mode=="range"?12000:0),"Network bytes exclude resumed prefix");}
+    if(mode=="bars")
+      Check(File.ReadAllText(Path.Combine(root,"_история Барс",previousHash.ToUpperInvariant(),"fixture.bin"))=="old agent","Cloud download keeps the previous same-name Bars agent");
     if(mode=="short")Check(requests==2,"Short response resumed automatically");
     if(mode=="malformed")Check(requests==2,"A malformed range triggers a clean request from zero");
     if(mode=="retry")Check(requests==2,"Retry count");

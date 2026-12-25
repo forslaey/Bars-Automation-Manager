@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
@@ -15,7 +15,7 @@ namespace ServiceTool
         private readonly ComboBox scope = new BrandComboBox { UseManagedPopup = true };
         private readonly TableLayoutPanel dates = new BufferedLayoutPanel();
         private readonly FlushLabel summary = new FlushLabel {InkLeft=g=>0};
-        private readonly Label pageLabel = new Label();
+        private readonly Label pageLabel = new HoverFreeLabel();
         private readonly Button previous, next;
         private readonly DateTime today;
         private int page;

@@ -12,6 +12,7 @@ namespace ServiceTool
     {
         public string Name, DisplayName, BinaryPath, State, StartMode;
         public uint ProcessId;
+        internal bool ConfigurationAccessDenied;
         public bool DelayedAutoStart;
         public bool CanStop;
         // Preserve synthetic/previous callers; live entries explicitly start unknown below.
@@ -144,7 +145,11 @@ namespace ServiceTool
         private static bool ReadConfiguration(IntPtr scm, ServiceEntry entry)
         {
             IntPtr service = OpenService(scm, entry.Name, 0x0001);
-            if (service == IntPtr.Zero) return false;
+            if (service == IntPtr.Zero)
+            {
+                entry.ConfigurationAccessDenied = Marshal.GetLastWin32Error() == 5;
+                return false;
+            }
             IntPtr buffer = IntPtr.Zero;
             try
             {

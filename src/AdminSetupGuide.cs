@@ -31,7 +31,7 @@ namespace ServiceTool
                 string[] fields = File.ReadAllText(path).Split('|');
                 if (fields.Length == 2 && Int64.TryParse(fields[0], NumberStyles.None, CultureInfo.InvariantCulture, out pendingBoot) &&
                     pendingBoot > 0 && pendingBoot <= DateTime.MaxValue.Ticks)
-                    pendingReward = fields[1] == "1";
+                    pendingReward = false; // A prior session must never display a success splash on startup.
                 else pendingBoot = 0;
             }
             catch (IOException) { }

@@ -116,9 +116,18 @@ namespace ServiceTool
             }
         }
 
+        private static System.Collections.Generic.IEnumerable<Control> Descendants(Control root)
+        {
+            foreach (Control child in root.Controls)
+            {
+                yield return child;
+                foreach (Control nested in Descendants(child)) yield return nested;
+            }
+        }
+
         private static void CheckPortrait(Form form, bool dark)
         {
-            var picture = form.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<PictureBox>().Single();
+            var picture = Descendants(form).OfType<PictureBox>().Single(p => p.AccessibleName == "Портрет Полины");
             var portrait = (Bitmap)picture.Image;
             const int headroom = 35;
             Check(portrait.Height < 1.45 * portrait.Width &&

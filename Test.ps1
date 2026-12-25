@@ -1,4 +1,4 @@
-param([string] $BuildDirectory, [switch] $Sign, [string] $ReferenceAssemblies, [switch] $UtilitySmoke, [switch] $SoftwareSmoke, [switch] $Audit, [switch] $LayoutAudit, [switch] $FindingsAudit, [switch] $BundleWorkflow, [switch] $BarsSql, [switch] $ProfileReset, [switch] $DevExpress, [string[]] $UiSuites, [switch] $ServiceInstallation, [switch] $Interactive, [string] $ZipCrcLibrary)
+﻿param([string] $BuildDirectory, [switch] $Sign, [string] $ReferenceAssemblies, [switch] $UtilitySmoke, [switch] $SoftwareSmoke, [switch] $Audit, [switch] $LayoutAudit, [switch] $FindingsAudit, [switch] $BundleWorkflow, [switch] $BarsSql, [switch] $ProfileReset, [switch] $DevExpress, [string[]] $UiSuites, [switch] $ServiceInstallation, [switch] $Interactive, [string] $ZipCrcLibrary)
 $ErrorActionPreference = 'Stop'
 $taskCompiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $taskCompiler)) {
@@ -17,6 +17,8 @@ New-Item -ItemType Directory -Path $taskBuild -Force | Out-Null
 if ([String]::IsNullOrWhiteSpace($ReferenceAssemblies)) {
     $ReferenceAssemblies = & (Join-Path $PSScriptRoot 'tools\Prepare-References.ps1')
 }
+$taskDialogIcon = Join-Path $taskBuild 'Bars-window.ico'
+& (Join-Path $PSScriptRoot 'tools\New-WindowIcon.ps1') -Source (Join-Path $taskAssets 'Bars.ico') -Destination $taskDialogIcon
 $taskPackage = Join-Path $taskBuild 'package'
 & (Join-Path $PSScriptRoot 'Build.ps1') -OutputDirectory $taskPackage -Sign:$Sign -ReferenceAssemblies $ReferenceAssemblies -ZipCrcLibrary $ZipCrcLibrary
 $taskVersionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $taskSource 'AssemblyInfo.cs') -Raw), 'AssemblyFileVersion\("([0-9.]+)"\)')
@@ -37,9 +39,16 @@ if (!$Interactive) {
 $taskFailures = New-Object 'System.Collections.Generic.List[string]'
 function Invoke-TaskTests([string] $taskName, [string] $taskMain, [string[]] $taskInputs) {
     $taskOutput = Join-Path $taskBuild ($taskName + '.exe')
-    $taskArguments = @('/nologo', '/target:exe', '/platform:anycpu', '/utf8output', '/codepage:65001', "/out:$taskOutput", "/main:$taskMain", '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Xml.dll', '/reference:System.Data.dll', '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll', '/reference:System.IO.Compression.dll',  '/reference:System.Configuration.Install.dll', '/reference:System.ServiceProcess.dll', '/reference:System.Security.dll', '/reference:System.Web.Extensions.dll', "/win32manifest:$(Join-Path $taskSource 'app.manifest')", "/resource:$(Join-Path $taskAssets 'BarsHeader.png'),BARS.Logo.png", "/resource:$(Join-Path $taskAssets 'BarsHeaderDark.png'),BARS.Logo.Dark.png", "/resource:$(Join-Path $taskAssets '12-novyy-god-300dpi.png'),BARS.NewYear.png", "/resource:$(Join-Path $taskAssets 'Bars.ico'),BARS.Icon.ico", "/resource:$(Join-Path $taskAssets 'AnyDesk.png'),BARS.AnyDesk.png", "/resource:$(Join-Path $taskAssets 'RuDesktop.png'),BARS.RuDesktop.png", "/resource:$(Join-Path $taskAssets 'BundleManifest.json'),BARS.BundleManifest.json")
-    $taskArguments += "/resource:$(Join-Path $taskAssets 'PolinaPortrait.png'),BARS.PolinaPortrait.png"
+    $taskArguments = @('/nologo', '/target:exe', '/platform:anycpu', '/utf8output', '/codepage:65001', "/out:$taskOutput", "/main:$taskMain", '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Xml.dll', '/reference:System.Data.dll', '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll', '/reference:System.IO.Compression.dll',  '/reference:System.Configuration.Install.dll', '/reference:System.ServiceProcess.dll', '/reference:System.Security.dll', '/reference:System.Web.Extensions.dll','/reference:System.Management.dll', "/win32manifest:$(Join-Path $taskSource 'app.manifest')", "/resource:$(Join-Path $taskAssets 'BarsHeader.png'),BARS.Logo.png", "/resource:$(Join-Path $taskAssets 'BarsHeaderDark.png'),BARS.Logo.Dark.png", "/resource:$(Join-Path $taskAssets '12-novyy-god-300dpi.png'),BARS.NewYear.png", "/resource:$taskDialogIcon,BARS.Icon.ico", "/resource:$(Join-Path $taskAssets 'AnyDesk.png'),BARS.AnyDesk.png", "/resource:$(Join-Path $taskAssets 'RuDesktop.png'),BARS.RuDesktop.png", "/resource:$(Join-Path $taskAssets 'BundleManifest.json'),BARS.BundleManifest.json")
+    # This VM fixture invokes the x86 vendor AssemblyInstaller in-process.
+    if ($taskName -in @('WorkstationAccessPreview', 'JournalDesignPreview')) { $taskArguments += '/target:winexe' }
+    if ($taskName -eq 'ServiceProfileCompatibilityVmTests') { $taskArguments += '/platform:x86' }
+    $taskArguments += "/resource:$(Join-Path $taskAssets 'Polina.jpg'),BARS.PolinaPortrait.jpg"
     $taskArguments += "/resource:$(Join-Path $taskAssets 'FerrisHappy.png'),BARS.FerrisHappy.png"
+    $taskArguments += "/resource:$(Join-Path $taskAssets 'DevExpressLegacyGac.bin'),BARS.DevExpressLegacyGac"
+    $taskArguments += "/resource:$(Join-Path $taskAssets 'DevExpressModernGac.bin'),BARS.DevExpressModernGac"
+    $taskArguments += "/resource:$(Join-Path $taskAssets 'DevExpressModernGac.config'),BARS.DevExpressModernGacConfig"
+    $taskArguments += "/resource:$(Join-Path $taskAssets 'DevExpressGacResources.bin'),BARS.DevExpressGacResources"
     $taskArguments += "/resource:$(Join-Path $PSScriptRoot 'CHANGELOG.md'),BARS.Changelog.md"
     foreach ($asset in Get-ChildItem -LiteralPath (Join-Path $taskAssets "About") -Filter "*.png" -File) {
         $taskArguments += "/resource:$($asset.FullName),BARS.About.$($asset.Name)"
@@ -52,7 +61,6 @@ function Invoke-TaskTests([string] $taskName, [string] $taskMain, [string[]] $ta
     foreach ($event in @('Completed', 'Error', 'Attention')) {
         $taskArguments += "/resource:$(Join-Path $taskAssets ('notification-' + $event.ToLowerInvariant() + '.wav')),BARS.Sound.$event.wav"
     }
-    $taskArguments += "/resource:$(Join-Path $taskAssets 'WinacDiamond.png'),BARS.WinacDiamond.png"
     $taskArguments += "/resource:$(Join-Path $taskAssets 'ResetUserProfile.cmd'),BARS.ResetUserProfile"
     $taskArguments += "/resource:$(Join-Path $taskAssets 'VcArchive7za.bin'),BARS.VcArchive7za"
     if ($ZipCrcLibrary) { $taskArguments += "/resource:$((Get-Item -LiteralPath $ZipCrcLibrary).FullName),BARS.ZipCrc" }
@@ -61,13 +69,14 @@ function Invoke-TaskTests([string] $taskName, [string] $taskMain, [string[]] $ta
         if ($_.StartsWith('/reference:')) { "/reference:$(Join-Path $ReferenceAssemblies $_.Substring(11))" } else { $_ }
     })
     foreach ($taskArchitecture in @('x86','x64')) { $taskArguments += "/resource:$(Join-Path $taskBuild "Installer.$taskArchitecture.exe"),BARS.Helper.$taskArchitecture" }
+    $taskArguments += '/define:BARS_TEST'
     & $taskCompiler @taskArguments @taskInputs
     if ($LASTEXITCODE -ne 0) { $taskFailures.Add($taskName); Write-Warning "Не удалось собрать $taskName"; return }
     # Surface UI-thread exceptions in stderr instead of leaving a modal dialog on the desktop.
     [IO.File]::WriteAllText(($taskOutput + '.config'), '<configuration><system.windows.forms jitDebugging="true"/></configuration>')
     $stdout = Join-Path $taskBuild ($taskName + '.out.txt')
     $stderr = Join-Path $taskBuild ($taskName + '.err.txt')
-    $timeout = if ($taskName -eq 'PhysicalViewportAudit') { 420000 } elseif ($taskName -in @('LayoutFitTests','ResponsiveLayoutTests','DownloadProgressTests','InkAlignmentTests') -or ($taskName -eq 'DevExpressArchiveTests' -and $env:BARS_DEVEXPRESS_TEST_ARCHIVES)) { 240000 } else { 90000 }
+    $timeout = if ($taskName -eq 'KitRuntimeCloudTests') { 1020000 } elseif ($taskName -in @('PhysicalViewportAudit','ToolsLongLifetimeTests')) { 900000 } elseif ($taskName -eq 'LayoutFitTests') { 360000 } elseif ($taskName -in @('ResponsiveLayoutTests','DownloadProgressTests','InkAlignmentTests','FooterUniformityTests','WorkstationPasswordTests') -or ($taskName -eq 'DevExpressArchiveTests' -and $env:BARS_DEVEXPRESS_TEST_ARCHIVES)) { 240000 } else { 90000 }
     $start = @{
         FilePath = $taskOutput
         WindowStyle = 'Hidden'
@@ -120,6 +129,7 @@ if ($UiSuites) {
         if ($name -notmatch '^[A-Za-z][A-Za-z0-9]+$') { throw "Недопустимое имя набора UI: $name" }
         $test = Join-Path $taskTests ($name + '.cs')
         if (!(Test-Path -LiteralPath $test -PathType Leaf)) { throw "Набор UI не найден: $name" }
+        if ($name -eq 'BundleUpdateTests') { & (Join-Path $taskTests 'New-BundleFixtures.ps1') -OutputDirectory (Join-Path $taskBuild 'package-fixtures') }
         Invoke-TaskTests $name ("ServiceTool." + $name) ($taskUiSources + $test)
     }
     if ($taskFailures.Count) { throw ("Не пройдены проверки: " + ($taskFailures -join ", ")) }
@@ -153,7 +163,7 @@ if ($FindingsAudit) {
     return
 }
 if ($BundleWorkflow) {
-    foreach ($name in @('Audit2393Tests','BundleUiRevisionTests','BundleTests','BundleTransportTests','BundleMirrorTests','BundleFailureTests','SqlManagerTests','GuideDpiTests','UserGuideTests')) {
+    foreach ($name in @('ReleaseNotesTests','ReleaseAuditTests','Audit2393Tests','BundleUiRevisionTests','BundleTests','BundleTransportTests','BundleMirrorTests','BundleFailureTests','SqlManagerTests','GuideDpiTests','UserGuideTests')) {
         Invoke-TaskTests $name ("ServiceTool." + $name) ($taskUiSources + (Join-Path $taskTests ($name + '.cs')))
     }
     if ($taskFailures.Count) { throw ("Не пройдены проверки: " + ($taskFailures -join ", ")) }
@@ -243,7 +253,7 @@ Invoke-TaskTests 'AdminSetupGuideTests' 'ServiceTool.AdminSetupGuideTests' ($tas
 Invoke-TaskTests 'BundleTests' 'ServiceTool.BundleTests' ($taskUiSources + (Join-Path $taskTests 'BundleTests.cs'))
 Invoke-TaskTests 'OpeningProgressTests' 'ServiceTool.OpeningProgressTests' ($taskUiSources + (Join-Path $taskTests 'OpeningProgressTests.cs'))
 Invoke-TaskTests 'DownloadProgressTests' 'ServiceTool.DownloadProgressTests' ($taskUiSources + (Join-Path $taskTests 'DownloadProgressTests.cs'))
-foreach ($name in @('BundleResultsTests','ServiceRemovalRecoveryTests','ServiceRemovalCancellationTests','FooterLiveTests','LauncherFooterVisualTests','UserScreenshotRegressionTests','ServiceEndpointTests')) {
+foreach ($name in @('BundleResultsTests','ServiceRemovalRecoveryTests','ServiceRemovalCancellationTests','FooterLiveTests','LauncherFooterVisualTests','UserScreenshotRegressionTests','ServiceEndpointTests','LocalServiceAddressTests','AuditFixRegressionTests')) {
     Invoke-TaskTests $name ("ServiceTool." + $name) ($taskUiSources + (Join-Path $taskTests ($name + '.cs')))
 }
 Invoke-TaskTests 'BundleTransportTests' 'ServiceTool.BundleTransportTests' ($taskUiSources + (Join-Path $taskTests 'BundleTransportTests.cs'))
@@ -279,5 +289,8 @@ Invoke-TaskTests 'ServiceToolsWindowTests' 'ServiceTool.ServiceToolsWindowTests'
 Invoke-TaskTests 'InkAlignmentTests' 'ServiceTool.InkAlignmentTests' ($taskUiSources + (Join-Path $taskTests 'InkAlignmentTests.cs'))
 
 Invoke-TaskTests 'RuntimeFeatureTests' 'ServiceTool.RuntimeFeatureTests' ($taskUiSources + (Join-Path $taskTests 'RuntimeFeatureTests.cs'))
+foreach ($name in @('JournalRetentionTests','SqlIsoCancellationTests','LibraryLogPresentationTests','OptimizationParityTests')) {
+    Invoke-TaskTests $name ("ServiceTool." + $name) ($taskUiSources + (Join-Path $taskTests ($name + '.cs')))
+}
 if ($taskFailures.Count) { throw ("Не пройдены проверки: " + ($taskFailures -join ", ")) }
 Write-Output "Все проверки пройдены. Временные сборки: $taskBuild"

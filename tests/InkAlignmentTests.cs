@@ -82,7 +82,7 @@ namespace ServiceTool
        Check(status.PointToScreen(new Point(0,status.Height)).Y<=grid.PointToScreen(Point.Empty).Y,id+" status row immediately before list");
        var toggle=Children(form).OfType<RefreshToggle>().Single();Check(toggle.PointToScreen(Point.Empty).Y>=install.PointToScreen(new Point(0,install.Height)).Y,id+" toggle moved with status");
       }else if(form is LibraryManagerForm){
-       var title=labels.Single(l=>l.Text=="Менеджер системных библиотек Windows");var summary=Field<Label>(form,"summary");
+       var title=labels.Single(l=>l.Text=="Менеджер библиотек");var summary=Field<Label>(form,"summary");
        int titleX = InkX(title);
        int summaryX = InkX(summary);
        Check(titleX == summaryX, id + " title ink " + titleX + " vs summary " + summaryX);

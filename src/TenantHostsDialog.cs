@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.ComponentModel;
 using System.Drawing;
 using System.Globalization;
@@ -62,7 +62,7 @@ namespace ServiceTool
                 input.TextChanged += delegate { if (!updating) OnTextChanged(EventArgs.Empty); };
                 if (i == octets.Length - 1) continue;
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 12));
-                layout.Controls.Add(new Label { Text = ".", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
+                layout.Controls.Add(new HoverFreeLabel { Text = ".", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
                     Margin = Padding.Empty, TabStop = false }, i * 2 + 1, 0);
             }
             frame.Controls.Add(layout);

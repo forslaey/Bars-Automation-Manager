@@ -1,4 +1,4 @@
-using Microsoft.Win32;
+﻿using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -30,7 +30,7 @@ namespace ServiceTool
         {
             this.machine = machine;
             ownedIcon = BrandAssets.LoadIcon();
-            var menu = new ContextMenuStrip();
+            var menu = new ContextMenuStrip { ShowItemToolTips = false };
             menu.Items.Add("Открыть", null, delegate { Open(); });
             menu.Items.Add("Проверить обновления", null, async delegate
             {
@@ -71,7 +71,7 @@ namespace ServiceTool
                 }
                 var report = machine ? MonitorHost.Read<MonitorHost.Report>(true, "status.json") :
                     await Task.Run(() => MonitorHost.Scan(false, stop.Token), stop.Token);
-                if (stop.IsCancellationRequested || report == null || report.Items == null ||
+                if (stop.IsCancellationRequested || report == null || report.Items == null || report.Warning != null ||
                     (machine && DateTime.UtcNow - report.Time > TimeSpan.FromSeconds(45))) return;
                 var rules = MonitorHost.ReadRules(machine);
                 var current = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -134,26 +134,64 @@ namespace ServiceTool
     internal sealed class MonitorWindow : BrandWindow
     {
         private readonly ServiceGrid grid = new ServiceGrid();
-        private readonly Label status = new Label();
+        private readonly FlushLabel status = new FlushLabel { Name = "MonitorStatus", WrapLines = true, WrapLongWords = true, Margin = new Padding(0, 5, 0, 5) };
         private readonly Font statusBold;
         private RowStatusTone feedbackTone;
         private bool hasFeedback;
         private readonly BrandCheckBox watch, maintenance, automatic;
         private readonly BrandButton restart, folder, check, journal;
         private readonly Timer timer = new Timer { Interval = 10000 };
-        private readonly JournalTextBox journalText = new JournalTextBox { Font = new Font("Consolas", 9F) };
+        private readonly JournalTextBox journalText = new JournalTextBox { FollowUpdates = true, Font = new Font("Consolas", 9F) };
         private readonly ModuleJournalPopup journalPopup;
         private bool readingJournal;
+        private string backgroundJournal;
+        private readonly System.Text.StringBuilder sessionJournal = new System.Text.StringBuilder();
+        private readonly Dictionary<string,string> loggedResults = new Dictionary<string,string>();
+        private void RecordDiagnostic(string message, string detail = null)
+        {
+            string error = ServiceDiagnosticJournal.Append("Мониторинг", message, detail);
+            AppendSessionJournal(error == null ? message : message + Environment.NewLine + error);
+        }
+
+        private void AppendSessionJournal(string message)
+        {
+            if (IsDisposed || Disposing) return;
+            if (sessionJournal.Length > 120000) sessionJournal.Remove(0, sessionJournal.Length - 80000);
+            sessionJournal.AppendLine(DateTime.Now.ToString("HH:mm:ss") + "  " + ApplicationJournal.SafeText(message));
+            RenderJournal();
+        }
+
+        private void RenderJournal()
+        {
+            string background = backgroundJournal == null ? "" : "События фонового мониторинга" +
+                Environment.NewLine + backgroundJournal.TrimEnd() + Environment.NewLine + Environment.NewLine;
+            string current = sessionJournal.Length == 0 ? "" : "Текущий сеанс" + Environment.NewLine + sessionJournal;
+            string text = background + current;
+            if (journalText.Text == text) return;
+            if (text.StartsWith(journalText.Text, StringComparison.Ordinal))
+            {
+                int start = journalText.SelectionStart;
+                int length = journalText.SelectionLength;
+                journalText.AppendText(text.Substring(journalText.TextLength));
+                journalText.Select(start, length);
+            }
+            else journalText.Text = text;
+        }
+
         private readonly CancellationTokenSource stop = new CancellationTokenSource();
         private ThemePalette colors;
         private readonly bool machine;
-        private bool busy;
+        private readonly bool preview;
+        private readonly Func<string, Task<string>> previewLaunchOperation;
+        private bool busy, elevationRequested;
         private bool useService, updatingSelection, loadingRule, dirty, restarting;
         private Dictionary<string, MonitorRule> rules = new Dictionary<string, MonitorRule>(StringComparer.OrdinalIgnoreCase);
 
-        internal MonitorWindow(bool dark, bool machine = false)
+        internal MonitorWindow(bool dark, bool machine = false, bool preview = false, Func<string, Task<string>> previewLaunchOperation = null)
         {
             this.machine = machine;
+            this.preview = preview;
+            this.previewLaunchOperation = preview ? previewLaunchOperation : null;
             colors = ThemePalette.Create(dark);
             Text = MonitorHost.Caption;
             BackColor = colors.Canvas;
@@ -167,9 +205,12 @@ namespace ServiceTool
             StartPosition = FormStartPosition.CenterParent;
             Font = new Font("Segoe UI", 10F);
             statusBold = new Font(Font, FontStyle.Bold);
-            var root = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Padding = new Padding(18) };
-            foreach (int height in new[] { 45, 58, 0, -1, 72, 42, 58 })
-                root.RowStyles.Add(new RowStyle(height < 0 ? SizeType.Percent : SizeType.Absolute, height < 0 ? 100 : height));
+            var root = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(18) };
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+            var body = new BufferedLayoutPanel { ColumnCount = 1, RowCount = 5, Margin = Padding.Empty };
+            foreach (int height in new[] { 45, 58, -1, 72, 42 })
+                body.RowStyles.Add(new RowStyle(height < 0 ? SizeType.Percent : SizeType.Absolute, height < 0 ? 100 : height));
             var heading = new InputCaptionLabel { Text = MonitorHost.Caption, Margin = Padding.Empty, Font = new Font(Font.FontFamily, 16F, FontStyle.Bold),
                 ForeColor = colors.Text, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
             var header = new BufferedLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
@@ -180,18 +221,18 @@ namespace ServiceTool
             theme.Click += delegate { SetMonitorTheme(!colors.Dark, theme); };
             header.Controls.Add(heading, 0, 0);
             header.Controls.Add(theme, 1, 0);
-            root.Controls.Add(header, 0, 0);
+            body.Controls.Add(header, 0, 0);
             var actionsRow = Bar(Button("Управление запуском", OpenLaunchOptions),
                 Button("Отслеживать всё", () => SetTrackingForAll(true)),
                 Button("Отключить отслеживание", () => SetTrackingForAll(false)), Button("Обновить список", RefreshList));
-            root.Controls.Add(actionsRow, 0, 1);
+            body.Controls.Add(actionsRow, 0, 1);
             ConfigureGrid();
             var scroll = new LibraryGridScrollBar { Dock = DockStyle.Right, Width = 16, Palette = colors };
             scroll.Bind(grid);
             var area = new BufferedPanel { Dock = DockStyle.Fill, BackColor = colors.Canvas, Margin = new Padding(0, 4, 0, 6) };
             area.Controls.Add(grid);
             area.Controls.Add(scroll);
-            root.Controls.Add(area, 0, 3);
+            body.Controls.Add(area, 0, 2);
             watch = Choice("Отслеживать выбранную службу");
             maintenance = Choice("Отключить принудительный запуск при старте Windows и постоянное отслеживание");
             automatic = Choice("Принудительный запуск службы при старте Windows");
@@ -207,7 +248,7 @@ namespace ServiceTool
             rulesRow.Controls.Add(watch, 0, 0);
             rulesRow.Controls.Add(maintenance, 2, 0);
             rulesRow.Controls.Add(automatic, 4, 0);
-            root.Controls.Add(rulesRow, 0, 4);
+            body.Controls.Add(rulesRow, 0, 3);
             bool fitPending = false;
             Action fitRuleCaptions = delegate
             {
@@ -219,12 +260,11 @@ namespace ServiceTool
                     if (IsDisposed || Disposing || automatic.Width <= 20) return;
                     using (var graphics = rulesRow.CreateGraphics())
                     {
-                        int actionsHeight = actionsRow.Controls.OfType<BrandButton>().Max(button => button.MeasureCaptionHeight(graphics));
-                        int actionsRequired = Math.Max((int)Math.Round(48 * graphics.DpiY / 96F), actionsHeight + actionsRow.Padding.Vertical);
-                        if (root.RowStyles[1].Height != actionsRequired) root.RowStyles[1].Height = actionsRequired;
+                        int actionsRequired = ModuleNavigation.PreferredFooterHeight(actionsRow);
+                        if (body.RowStyles[1].Height != actionsRequired) body.RowStyles[1].Height = actionsRequired;
                         int textHeight = rulesRow.Controls.OfType<BrandCheckBox>().Max(flag => ChoiceMark.MeasureWrappedCaption(graphics, flag));
                         int required = Math.Max((int)Math.Round(56 * graphics.DpiY / 96F), textHeight + rulesRow.Padding.Vertical + 6);
-                        if (root.RowStyles[4].Height != required) root.RowStyles[4].Height = required;
+                        if (body.RowStyles[3].Height != required) body.RowStyles[3].Height = required;
                     }
                 });
             };
@@ -237,15 +277,43 @@ namespace ServiceTool
             status.Dock = DockStyle.Fill;
             status.TextAlign = ContentAlignment.MiddleLeft;
             status.ForeColor = colors.Text;
-            root.Controls.Add(status, 0, 5);
+            body.Controls.Add(status, 0, 4);
+            WrappedStatusLayout.Bind(body, 4, status, 32);
             restart = Button("Перезапустить", Restart);
             folder = Button("Папка службы", OpenFolder);
             var close = Button("Закрыть", () => { Close(); return Task.FromResult(0); });
             check = Button("Проверить отклик", CheckSelected);
             journal = Button("Журнал", OpenJournal);
-            root.Controls.Add(Bar(check, restart, folder, journal, close), 0, 6);
+            var footer = new BufferedLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty,
+                Padding = new Padding(0, 5, 0, 5) };
+            var footerButtons = new[] { check, restart, folder, journal, close };
+            ModuleNavigation.StandardFooterWithLastPair(footer, footerButtons);
+            var viewport = TableWorkspace.Scroll(body, grid, 3);
+            viewport.BackColor = colors.Canvas;
+            body.Layout += delegate { viewport.PerformLayout(); };
+            root.Controls.Add(viewport, 0, 0);
+            root.Controls.Add(footer, 0, 1);
             Controls.Add(root);
-            journalPopup = new ModuleJournalPopup(this, journalText, () => colors, "Журнал мониторинга");
+            Load += delegate
+            {
+                using (var graphics = footer.CreateGraphics())
+                {
+                    float scale = graphics.DpiX / 96F;
+                    int buttonWidth = (int)Math.Round(ModuleNavigation.FooterButtonWidth * scale);
+                    int required = footerButtons.Length * buttonWidth +
+                        (footerButtons.Length - 1) * ModuleNavigation.ScaleGap(scale);
+                    var workArea = Screen.FromControl(Owner ?? this).WorkingArea;
+                    int available = ClientSize.Width - root.Padding.Horizontal;
+                    int width = Math.Min(workArea.Width, Width + Math.Max(0, required - available));
+                    if (width > Width) Bounds = WindowPlacement.Fit(
+                        new Rectangle(Left - (width - Width) / 2, Top, width, Height), workArea);
+                }
+            };
+            journalPopup = new ModuleJournalPopup(this, journalText, () => colors, "Журнал мониторинга", owner =>
+            {
+                Directory.CreateDirectory(ServiceDiagnosticJournal.Folder);
+                Process.Start(new ProcessStartInfo(ServiceDiagnosticJournal.Folder) { UseShellExecute = true });
+            });
             CancelButton = close;
             grid.SelectionChanged += delegate { if (!updatingSelection && !dirty) LoadRule(); };
             foreach (var choice in new[] { watch, maintenance, automatic })
@@ -258,14 +326,14 @@ namespace ServiceTool
                     finally { dirty = false; if (!IsDisposed) LoadRule(); }
                 };
             LoadRule();
-            Shown += async delegate { await RefreshList(); };
+            Shown += async delegate { if (!preview) await RefreshList(); };
             timer.Tick += async delegate
             {
                 var refresh = RefreshList();
                 if (journalPopup.IsOpen) await RefreshJournalAsync();
                 await refresh;
             };
-            timer.Start();
+            if (!preview) timer.Start();
             FormClosed += delegate { stop.Cancel(); timer.Dispose(); statusBold.Dispose(); heading.Font.Dispose(); };
         }
 
@@ -326,24 +394,29 @@ namespace ServiceTool
 
         private async Task OpenLaunchOptions()
         {
+            bool refreshNeeded = false;
             using (var icon = BrandAssets.LoadIcon())
             using (var bold = new Font(Font, FontStyle.Bold))
             using (var options = new MonitorJournal { Text = "Управление запуском мониторинга", Icon = icon,
                 StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(544, 306),
                 FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
-                BackColor = colors.Canvas, ForeColor = colors.Text, Padding = new Padding(12, 12, 12, 18),
-                AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi })
+                BackColor = colors.Canvas, ForeColor = colors.Text, Padding = new Padding(12, 12, 12, 18), Font = Font,
+                AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.None })
             {
+                options.SuspendLayout();
                 NativeWindowTheme.Bind(options, () => colors.Dark);
                 int actionRowHeight = ModuleNavigation.FooterButtonHeight + ModuleNavigation.ActionGap;
                 var layout = new BufferedLayoutPanel { RowCount = 5, ColumnCount = 1,
                     MinimumSize = new Size(0, 4 * actionRowHeight + 36) };
+                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                 for (int i = 0; i < 4; i++) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, actionRowHeight));
-                layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-                var feedback = new Label { Name = "LaunchFeedback", Text = "Выбери действие.",
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+                var feedback = new FlushLabel { Name = "LaunchFeedback", Text = "Выбери действие.", WrapLines = true,
+                    WrapLongWords = true,
                     Dock = DockStyle.Fill, Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft, ForeColor = colors.Text };
-                bool running = false;
+                bool running = false, trayOnly = false;
                 var back = new BrandButton { Text = "Назад", Palette = colors, DialogResult = DialogResult.Cancel };
+                back.Click += delegate { if (!running || trayOnly) options.Close(); };
                 Func<string, Func<Task<string>>, BrandButton> action = (caption, operation) =>
                 {
                     var button = new BrandButton { Text = caption, Palette = colors, Dock = DockStyle.Fill };
@@ -351,31 +424,36 @@ namespace ServiceTool
                     {
                         if (running) return;
                         running = true;
-                        options.ControlBox = false;
-                        layout.Enabled = false;
-                        back.Enabled = false;
-                        feedback.ForeColor = colors.Text;
-                        feedback.Font = Font;
-                        feedback.Text = caption + "…";
-                        try
+                        trayOnly = caption == "Показать в трее";
+                        refreshNeeded |= !trayOnly;
+                        using (new DelayedOperationFeedback(() =>
                         {
-                            var message = await operation();
-                            feedback.Text = StatusCaption(message);
-                            feedback.ForeColor = colors.Good;
-                            feedback.Font = bold;
-                        }
-                        catch (Exception error)
+                            if (options.IsDisposed || options.Disposing) return;
+                            feedback.ForeColor = colors.Muted;
+                            feedback.Font = Font;
+                            feedback.Text = caption + "…";
+                        }))
                         {
-                            feedback.Text = StatusCaption(error.Message);
-                            feedback.ForeColor = colors.Danger;
-                            feedback.Font = bold;
-                        }
-                        finally
-                        {
-                            running = false;
-                            options.ControlBox = true;
-                            layout.Enabled = true;
-                            back.Enabled = true;
+                            try
+                            {
+                                var message = await RunLaunchOperation(caption,
+                                    () => previewLaunchOperation == null ? operation() : previewLaunchOperation(caption));
+                                if (options.IsDisposed || options.Disposing) return;
+                                feedback.Text = StatusCaption(message);
+                                feedback.ForeColor = colors.Good;
+                                feedback.Font = bold;
+                            }
+                            catch (Exception error)
+                            {
+                                if (options.IsDisposed || options.Disposing) return;
+                                feedback.Text = StatusCaption(error.Message);
+                                feedback.ForeColor = colors.Danger;
+                                feedback.Font = bold;
+                            }
+                            finally
+                            {
+                                running = false;
+                            }
                         }
                     };
                     return button;
@@ -387,72 +465,125 @@ namespace ServiceTool
                     ModuleNavigation.StandardFooter(row, buttons);
                     layout.Controls.Add(row, 0, index);
                 };
-                addActions(0, new[] { action("Установить службу", () => ChangeService("install", options)),
-                    action("Удалить службу", () => ChangeService("remove", options)) });
-                addActions(1, new[] { action("Запустить службу", () => ChangeService("start", options)),
-                    action("Остановить службу", () => ChangeService("stop", options)) });
+                addActions(0, new[] { action("Установить службу", () => ChangeService("install")),
+                    action("Удалить службу", () => ConfirmRemoveService(options)) });
+                addActions(1, new[] { action("Запустить службу", () => ChangeService("start")),
+                    action("Остановить службу", () => ChangeService("stop")) });
                 addActions(2, new[] { action("Запустить процесс", () => ChangeProcess(true)),
                     action("Завершить процесс", () => ChangeProcess(false)) });
                 addActions(3, new[] { action("Показать в трее", ShowExistingTray) });
                 layout.Controls.Add(feedback, 0, 4);
+                WrappedStatusLayout.Bind(layout, 4, feedback, 36);
                 var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty,
                     Padding = new Padding(0, ModuleNavigation.ActionGap, 0, 0) };
                 ModuleNavigation.RightAlignedFooter(footer, back);
                 var viewport = new FillContentPanel(layout) { BackColor = colors.Canvas, Margin = Padding.Empty };
                 options.CancelButton = back;
                 options.Controls.Add(TableWorkspace.PinActions(viewport, footer, actionRowHeight));
-                options.Load += delegate
+                bool fitting = false;
+                int lastAutoHeight = 0;
+                Action fitContent = delegate
                 {
-                    int rowsHeight = layout.RowStyles.Cast<RowStyle>().Where(row => row.SizeType == SizeType.Absolute)
-                        .Sum(row => (int)Math.Ceiling(row.Height));
-                    int statusHeight = Math.Max(layout.MinimumSize.Height - rowsHeight, 2 * (feedback.Font.Height + 2));
-                    options.ClientSize = new Size(options.ClientSize.Width,
-                        rowsHeight + statusHeight + footer.Height + options.Padding.Vertical);
+                    if (fitting || !options.IsHandleCreated || options.IsDisposed) return;
+                    fitting = true;
+                    try
+                    {
+                        int height = layout.RowStyles.Cast<RowStyle>().Sum(row => (int)Math.Ceiling(row.Height));
+                        if (layout.MinimumSize.Height != height) layout.MinimumSize = new Size(0, height);
+                        int required = height + footer.Height + options.Padding.Vertical;
+                        int available = Screen.FromControl(options).WorkingArea.Height - (options.Height - options.ClientSize.Height);
+                        int target = Math.Min(required, available);
+                        if (!options.Visible || lastAutoHeight == 0 || options.ClientSize.Height == lastAutoHeight)
+                        {
+                            lastAutoHeight = target;
+                            if (options.ClientSize.Height != target) options.ClientSize = new Size(options.ClientSize.Width, target);
+                        }
+                    }
+                    finally { fitting = false; }
                 };
-                options.FormClosing += delegate(object sender, FormClosingEventArgs args) { if (running) args.Cancel = true; };
+                options.Load += delegate { fitContent(); };
+                options.Shown += delegate { fitContent(); };
+                layout.Layout += delegate { fitContent(); };
+                footer.SizeChanged += delegate { fitContent(); };
+                options.FormClosing += delegate(object sender, FormClosingEventArgs args) { if (running && !trayOnly) args.Cancel = true; };
+                options.AutoScaleMode = AutoScaleMode.Dpi;
+                options.AutoScaleDimensions = new SizeF(96, 96);
+                options.PerformAutoScale();
+                options.ResumeLayout(true);
                 ScopedDialogs.Show(this, options);
             }
-            await RefreshList();
+            if (!preview && refreshNeeded) await RefreshList();
         }
 
-        private static async Task<string> ShowExistingTray()
+        internal async Task<string> RunLaunchOperation(string caption, Func<Task<string>> operation)
         {
-            bool serviceRunning = await Task.Run(() => MonitorHost.IsInstalled() && MonitorHost.IsRunning());
-            if (!serviceRunning)
+            const string module = "Мониторинг служб";
+            string started = "Нажата кнопка «" + caption + "». Начинаем действие.";
+            ApplicationJournal.Event(module, "monitor.action.start", started);
+            AppendSessionJournal(started);
+            try
             {
-                if (MonitorHost.ProcessTrayRunning()) return "Значок мониторинга уже в трее.";
-                throw new InvalidOperationException("Мониторинг не запущен. Сначала запусти службу или процесс.");
+                string message = await operation();
+                string completed = "«" + caption + "». " + OperationMessage.FinishSentence(message);
+                ApplicationJournal.Event(module, "monitor.action.complete", completed);
+                AppendSessionJournal(completed);
+                return message;
             }
+            catch (Exception error)
+            {
+                string outcome = error is OperationCanceledException ? "Действие отменено." :
+                    "Не удалось выполнить действие. " + OperationMessage.FinishSentence(error.Message);
+                AppendSessionJournal("«" + caption + "». " + outcome);
+                ApplicationJournal.Failure(module, "monitor.action.failure", error, caption);
+                throw;
+            }
+        }
+
+        internal static async Task<string> ShowExistingTray()
+        {
+            bool serviceRunning = await Task.Run(() =>
+            {
+                if (MonitorHost.IsRunning() && MonitorHost.IsInstalled()) return true;
+                if (MonitorHost.ProcessTrayRunning()) return false;
+                throw new InvalidOperationException("Мониторинг не запущен. Сначала запусти службу или процесс.");
+            });
+            if (!serviceRunning) return "Значок мониторинга уже в трее.";
 
             await Task.Run(() => MonitorHost.StartTray(true));
             for (int i = 0; i < 20; i++)
             {
-                if (MonitorHost.ServiceTrayRunning()) return "Значок мониторинга показан в трее.";
+                if (await Task.Run((Func<bool>)MonitorHost.ServiceTrayRunning)) return "Значок мониторинга показан в трее.";
                 await Task.Delay(250);
             }
             throw new IOException("Не удалось показать значок мониторинга.");
         }
 
-        private static async Task<string> ChangeProcess(bool start)
+        internal static async Task<string> ChangeProcess(bool start)
         {
-            if (!start && !MonitorHost.ProcessTrayRunning())
-                throw new InvalidOperationException("Процесс мониторинга не запущен.");
-            if (start) await Task.Run(() => MonitorHost.InstallProcess());
-            else await Task.Run(() => MonitorHost.CloseProcess());
+            if (!start) return await Task.Run(() => MonitorHost.CloseProcess());
+            await Task.Run((Action)MonitorHost.InstallProcess);
             for (int i = 0; i < 48; i++)
             {
-                if (MonitorHost.ProcessTrayRunning() == start)
-                    return start ? "Процесс мониторинга запущен." : "Процесс мониторинга завершён.";
+                if (MonitorHost.ProcessTrayRunning()) return "Процесс мониторинга запущен.";
                 await Task.Delay(250);
             }
-            throw new IOException(start ? "Не удалось подтвердить запуск процесса." : "Процесс ещё завершает проверку.");
+            throw new IOException("Не удалось подтвердить запуск процесса.");
         }
 
-        private static async Task<string> ChangeService(string command, Form owner)
+        private static Task<string> ConfirmRemoveService(Form owner)
         {
-            if (command == "remove" && BrandMessageBox.Show(owner, "Удалить службу мониторинга?", MonitorHost.Caption,
+            MonitorHost.RequireSeparateManagerForCleanup();
+            if (BrandMessageBox.Show(owner, "Удалить службу мониторинга?", MonitorHost.Caption,
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 throw new OperationCanceledException("Удаление службы отменено.");
+            return ChangeService("remove");
+        }
+
+        internal static async Task<string> ChangeService(string command)
+        {
+            bool remove = command == "remove";
+            if (remove) MonitorHost.RequireSeparateManagerForCleanup();
+            bool wasAbsent = remove && await Task.Run(() => MonitorHost.CanRunProcess());
             bool resumeProcess = command == "install" && MonitorHost.ProcessTrayRunning();
             if (resumeProcess) await Task.Run(() => MonitorHost.StopTrayAndWait(false));
             int code;
@@ -461,7 +592,21 @@ namespace ServiceTool
             {
                 if (resumeProcess && MonitorHost.CanRunProcess()) MonitorHost.StartTray(false);
             }
-            if (code != 0) throw new IOException(MonitorHost.CommandError(code));
+            if (remove && (code == 0 || code == MonitorHost.RemovalIncomplete) && await Task.Run(() => MonitorHost.CanRunProcess()))
+            {
+                string state = wasAbsent ? "Служба мониторинга уже отсутствовала." : "Служба мониторинга удалена.";
+                try { await Task.Run((Action)MonitorHost.DisableServiceTray); }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is UnauthorizedAccessException)) throw;
+                    throw new IOException(state + " Очистка в текущем профиле не завершена.\r\n" + error.Message, error);
+                }
+                if (code != 0) throw new System.ComponentModel.Win32Exception(code, MonitorHost.CommandError(code));
+                return state + " Процессы и автозапуск текущего профиля очищены. Файлы мониторинга удалены.";
+            }
+            if (code == 1223) throw new OperationCanceledException(MonitorHost.CommandError(code),
+                new System.ComponentModel.Win32Exception(code));
+            if (code != 0) throw new System.ComponentModel.Win32Exception(code, MonitorHost.CommandError(code));
             if (command == "install" || command == "start")
             {
                 if (!MonitorHost.IsInstalled() || !MonitorHost.IsRunning())
@@ -469,13 +614,7 @@ namespace ServiceTool
                 await Task.Run((Action)MonitorHost.EnableServiceTray);
                 return command == "install" ? "Служба мониторинга установлена и запущена." : "Служба мониторинга запущена.";
             }
-            if (command == "remove")
-            {
-                MonitorHost.DisableServiceTray();
-                for (int i = 0; i < 20 && MonitorHost.IsInstalled(); i++) await Task.Delay(250);
-                if (MonitorHost.IsInstalled()) throw new IOException(MonitorHost.CommandError(1072));
-                return "Служба мониторинга удалена.";
-            }
+            if (remove) throw new IOException("Windows не подтвердила отсутствие службы мониторинга. Повтори проверку через несколько секунд.");
             if (MonitorHost.IsRunning()) throw new IOException("Windows ещё завершает остановку службы.");
             return "Служба мониторинга остановлена. Автозапуск сохранён.";
         }
@@ -519,12 +658,31 @@ namespace ServiceTool
             grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = colors.SurfaceAlt;
             grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = colors.Text;
             grid.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            grid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            grid.RowTemplate.MinimumHeight = 32;
             grid.RowTemplate.Height = 32;
-            grid.ColumnHeadersHeight = 34;
+            grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
+            grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
             foreach (var column in new[] { "Служба или процесс", "Тип", "PID", "Состояние", "Реальное состояние" })
                 grid.Columns.Add(column, column);
             grid.Columns[0].FillWeight = 175;
-            grid.Columns[2].FillWeight = 45;
+            var pid = grid.Columns[2];
+            pid.AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
+            pid.DefaultCellStyle.WrapMode = DataGridViewTriState.False;
+            EventHandler fitPid = delegate
+            {
+                if (!grid.IsHandleCreated || grid.IsDisposed) return;
+                using (var graphics = grid.CreateGraphics())
+                {
+                    int width = TextRenderer.MeasureText(graphics, UInt32.MaxValue.ToString(), grid.Font).Width +
+                        grid.DefaultCellStyle.Padding.Horizontal + 2;
+                    if (pid.Width != width) pid.Width = width;
+                }
+            };
+            grid.HandleCreated += fitPid;
+            grid.FontChanged += fitPid;
+            DpiChanged += (sender, args) => fitPid(sender, args);
         }
 
         private BrandButton Button(string caption, Func<Task> action)
@@ -554,6 +712,8 @@ namespace ServiceTool
                 controls[i].Margin = new Padding(0, 0, i == controls.Length - 1 ? 0 : ModuleNavigation.ActionGap, 0);
                 row.Controls.Add(controls[i], i, 0);
             }
+            if (controls.All(control => control is Button))
+                ModuleNavigation.StandardFooter(row, controls.Cast<Button>().ToArray());
             return row;
         }
 
@@ -582,6 +742,31 @@ namespace ServiceTool
 
         }
 
+        private bool TryElevateMonitoring(bool serviceMode)
+        {
+            if (elevationRequested || Program.StartupElevationDeclined || ServiceProbeForm.IsAdministrator()) return false;
+            elevationRequested = true;
+            try
+            {
+                string arguments = "--open-monitor-elevated " + (colors.Dark ? "dark" : "light") +
+                    (serviceMode ? " service" : " process");
+                using (var process = Process.Start(new ProcessStartInfo(Application.ExecutablePath, arguments)
+                    { UseShellExecute = true, Verb = "runas" }))
+                {
+                    if (process == null) throw new InvalidOperationException("Windows не запустила мониторинг.");
+                }
+                Close();
+                return true;
+            }
+            catch (Exception error)
+            {
+                var native = error as System.ComponentModel.Win32Exception;
+                SetFeedback(native != null && native.NativeErrorCode == 1223 ?
+                    "Повышение прав отменено" : "Не удалось повысить права. " + error.Message, RowStatusTone.Unavailable);
+                return false;
+            }
+        }
+
         private async Task RefreshList()
         {
             if (busy || dirty || restarting || IsDisposed) return;
@@ -597,46 +782,61 @@ namespace ServiceTool
                     if (currentMode)
                     {
                         var cached = MonitorHost.Read<MonitorHost.Report>(true, "status.json");
-                        if (MonitorHost.IsRunning() && cached != null && DateTime.UtcNow - cached.Time < TimeSpan.FromSeconds(45))
+                        if (MonitorHost.IsRunning() && cached != null && !cached.AccessDenied && DateTime.UtcNow - cached.Time < TimeSpan.FromSeconds(45))
                             return cached;
                     }
                     return MonitorHost.Scan(currentMode, stop.Token);
                 }, stop.Token);
                 if (IsDisposed || stop.IsCancellationRequested || dirty) return;
+                if (report.AccessDenied && TryElevateMonitoring(currentMode)) return;
                 if (report.Items == null) { SetFeedback(report.Error, RowStatusTone.Unavailable); return; }
                 useService = currentMode;
                 rules = newRules;
                 var selected = Selected;
                 updatingSelection = true;
-                grid.SuspendLayout();
                 try
                 {
-                    var old = grid.Rows.Cast<DataGridViewRow>().Select(row => row.Tag as MonitorItem).ToArray();
-                    bool same = old.Length == report.Items.Count &&
-                        old.Zip(report.Items, SameIdentity).All(equal => equal);
-                    if (!same) grid.Rows.Clear();
-                    for (int i = 0; i < report.Items.Count; i++)
+                    using (grid.BatchUpdate())
                     {
-                        var item = report.Items[i];
-                        if (!MonitorCatalog.RuleFor(rules, item.Key).Enabled)
+                        var old = grid.Rows.Cast<DataGridViewRow>().Select(row => row.Tag as MonitorItem).ToArray();
+                        bool same = old.Length == report.Items.Count &&
+                            old.Zip(report.Items, SameIdentity).All(equal => equal);
+                        if (!same) grid.Rows.Clear();
+                        for (int i = 0; i < report.Items.Count; i++)
                         {
-                            item.Health = "Не отслеживается";
-                            item.Detail = String.Empty;
+                            var item = report.Items[i];
+                            string diagnostic = item.Name + ": " + item.Kind + (item.Registered ? "; Windows=" : "; процесс=") + item.State + "; PID=" + item.Pid +
+                                "; запуск UTC (ticks)=" + item.Started + "; файл=" + item.Path +
+                                "; результат=" + item.Health + "; " + item.Detail;
+                            string prior;
+                            if (!loggedResults.TryGetValue(item.Key, out prior) || prior != diagnostic)
+                            { RecordDiagnostic(item.Name + " (" + item.Kind + "): " + item.Health + ".", diagnostic); loggedResults[item.Key] = diagnostic; }
+                            if (!MonitorCatalog.RuleFor(rules, item.Key).Enabled)
+                            {
+                                item.Health = "Не отслеживается";
+                                item.Detail = String.Empty;
+                            }
+                            object[] cells = { item.Name, item.Kind,
+                                item.Pid == 0 ? "—" : item.Pid.ToString(), StateLabel(item.State), item.Health };
+                            var row = same ? grid.Rows[i] : grid.Rows[grid.Rows.Add(cells)];
+                            if (same)
+                                for (int col = 0; col < cells.Length; col++)
+                                    if (!Equals(row.Cells[col].Value, cells[col])) row.Cells[col].Value = cells[col];
+                            row.Tag = item;
+                            row.Cells[4].ToolTipText = item.Detail ?? String.Empty;
+                            if (!same || old[i].Health != item.Health) StyleRow(row, item);
+                            if (!same && SameIdentity(selected, item)) grid.CurrentCell = row.Cells[0];
                         }
-                        object[] cells = { item.Name, item.Registered ? "Служба Windows" : "Консоль",
-                            item.Pid == 0 ? "—" : item.Pid.ToString(), StateLabel(item.State), item.Health };
-                        var row = same ? grid.Rows[i] : grid.Rows[grid.Rows.Add(cells)];
-                        if (same)
-                            for (int col = 0; col < cells.Length; col++)
-                                if (!Equals(row.Cells[col].Value, cells[col])) row.Cells[col].Value = cells[col];
-                        row.Tag = item;
-                        if (!same || old[i].Health != item.Health) StyleRow(row, item);
-                        if (!same && SameIdentity(selected, item)) grid.CurrentCell = row.Cells[0];
                     }
                 }
                 finally { grid.ResumeLayout(); updatingSelection = false; }
                 if (selected == null || Selected == null || Selected.Key != selected.Key) dirty = false;
-                if (!hasFeedback) status.Text = (useService ? "Режим службы Windows" : "Режим процесса") +
+                if (report.Warning != null)
+                {
+                    SetFeedback(report.Warning, RowStatusTone.Warning);
+                    hasFeedback = false;
+                }
+                else if (!hasFeedback) status.Text = (useService ? "Режим службы Windows" : "Режим процесса") +
                     ". Проверено в " + report.Time.ToLocalTime().ToString("HH:mm:ss");
                 LoadRule();
             }
@@ -714,8 +914,11 @@ namespace ServiceTool
                 feedbackTone == RowStatusTone.Unavailable ? colors.Danger : colors.Text;
         }
 
-        private void SetFeedback(string message, RowStatusTone tone)
+        private void SetFeedback(string message, RowStatusTone tone, string userMessage = null)
         {
+            if (!String.Equals(status.Text, message, StringComparison.Ordinal))
+                ApplicationJournal.Event("Мониторинг служб", "monitor.status", userMessage ?? message,
+                    "tone=" + tone + (userMessage == null ? "" : " | " + message));
             hasFeedback = true;
             feedbackTone = tone;
             status.Text = tone == RowStatusTone.Ready || tone == RowStatusTone.Unavailable ? StatusCaption(message) : message;
@@ -733,19 +936,24 @@ namespace ServiceTool
             if (item == null) { SetFeedback("Служба исчезла из списка.", RowStatusTone.Unavailable); return; }
             var tone = item.Health == "Отвечает" ? RowStatusTone.Ready : item.Health == "Нет отклика" ||
                 item.Health == "Остановлена" || item.Health == "Проверка недоступна" ? RowStatusTone.Unavailable : RowStatusTone.Neutral;
-            SetFeedback(item.Name + ": " + item.Health + ". " + item.Detail, tone);
+            string summary = item.Name + ": " + item.Health + ".";
+            SetFeedback(summary + " " + item.Detail, tone, summary);
         }
 
         private async Task CheckSelected()
         {
             var item = Selected;
-            if (item == null || item.Pid == 0) return;
+            if (item == null) return;
+            RecordDiagnostic("Проверяем " + item.Name + ".", "PID=" + item.Pid + "; путь=" + item.Path);
             check.Enabled = false;
             try
             {
                 await Task.Run(() => MonitorCatalog.Check(item, new MonitorRule { Enabled = true }, stop.Token), stop.Token);
+                RecordDiagnostic(item.Name + ": " + item.Health + ".", item.Detail);
                 if (!IsDisposed) ShowProbeResult(item);
             }
+            catch (OperationCanceledException) { RecordDiagnostic("Проверка отменена: " + item.Name); }
+            catch (Exception error) { RecordDiagnostic("Ошибка проверки " + item.Name + ": " + error.Message); }
             finally { if (!IsDisposed) check.Enabled = true; }
         }
 
@@ -765,13 +973,9 @@ namespace ServiceTool
             catch (IOException error) { text = "Не удалось прочитать журнал. " + error.Message; }
             catch (UnauthorizedAccessException error) { text = "Не удалось прочитать журнал. " + error.Message; }
             finally { readingJournal = false; }
-            if (!IsDisposed && journalText.Text != text)
-            {
-                journalText.Select(journalText.TextLength, 0);
-                if (text.StartsWith(journalText.Text, StringComparison.Ordinal))
-                    journalText.AppendText(text.Substring(journalText.TextLength));
-                else journalText.Text = text;
-            }
+            if (IsDisposed || Disposing) return;
+            backgroundJournal = text;
+            RenderJournal();
         }
 
         private Task OpenFolder()

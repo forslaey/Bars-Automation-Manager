@@ -72,7 +72,7 @@ namespace ServiceTool
                         var loaded = typeof(BarsPackagesForm).GetField("loadedPackages", fields);
                         Func<bool> isReady = delegate
                         {
-                            var task = (Task)refresh.Invoke(form, new object[] { CancellationToken.None });
+                            var task = (Task)refresh.Invoke(form, new object[] { CancellationToken.None, false });
                             WaitFor(() => task.IsCompleted);
                             task.GetAwaiter().GetResult();
                             object package = ((Array)loaded.GetValue(form)).Cast<object>().Single();

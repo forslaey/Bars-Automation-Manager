@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Security;
 using System.Security.Cryptography;
@@ -10,14 +10,18 @@ namespace ServiceTool
     internal sealed class WorkstationAuthorization
     {
         private static readonly byte[] Header = Encoding.ASCII.GetBytes("BARSLCK1");
+        private static readonly byte[] CatalogHeader = Encoding.ASCII.GetBytes("BARSLCK2");
+        private const string CatalogPurpose = "BARS.ReleaseCatalog.service.v1\0";
+        private readonly byte[] catalog;
         private const string Proof = "BARS Workstation Authorization v1";
         private const string Resource = "BARS.WorkstationControlSigner";
         private const int MaxFileBytes = 8192;
         private readonly byte[] encrypted;
         internal readonly string Path, Fingerprint;
 
-        private WorkstationAuthorization(string path, byte[] encrypted, byte[] signed)
+        private WorkstationAuthorization(string path, byte[] encrypted, byte[] signed, byte[] catalog = null)
         {
+            this.catalog = catalog;
             Path = path;
             this.encrypted = encrypted;
             using (var sha = SHA256.Create()) Fingerprint = Convert.ToBase64String(sha.ComputeHash(signed));
@@ -25,15 +29,27 @@ namespace ServiceTool
 
         internal static string FileIn(string folder)
         {
-            string root = System.IO.Path.GetFullPath(folder).TrimEnd('\\', '/');
-            if (!System.IO.Path.GetFileName(root).Equals("_barsmanager", StringComparison.OrdinalIgnoreCase))
-                root = System.IO.Path.Combine(root + System.IO.Path.DirectorySeparatorChar, "_barsmanager");
-            return System.IO.Path.Combine(root, SqlKeyEnvelope.FileName);
+            string root = System.IO.Path.GetFullPath(folder);
+            string direct = System.IO.Path.Combine(root, SqlKeyEnvelope.FileName);
+            if (File.Exists(direct) || String.Equals(new DirectoryInfo(root).Name, "_barsmanager", StringComparison.OrdinalIgnoreCase))
+                return direct;
+            return System.IO.Path.Combine(root, "_barsmanager", SqlKeyEnvelope.FileName);
+        }
+        internal static bool HasConflict(string folder)
+        {
+            return !String.Equals(new DirectoryInfo(folder).Name, "_barsmanager", StringComparison.OrdinalIgnoreCase)
+                && File.Exists(System.IO.Path.Combine(folder, SqlKeyEnvelope.FileName))
+                && File.Exists(System.IO.Path.Combine(folder, "_barsmanager", SqlKeyEnvelope.FileName));
+        }
+
+        private static string AutomaticPath(string folder)
+        {
+            return HasConflict(folder) ? null : FileIn(folder);
         }
 
         internal static WorkstationAuthorization Find(string storedPath)
         {
-            foreach (string path in new[] { storedPath, FileIn(BundleFolders.ExecutableDirectory), FileIn(BundleFolders.DefaultRoot) })
+            foreach (string path in new[] { storedPath, AutomaticPath(BundleFolders.ExecutableDirectory), AutomaticPath(BundleFolders.DefaultRoot) })
             {
                 if (path == null) continue;
                 try { return Load(path); }
@@ -57,7 +73,8 @@ namespace ServiceTool
                 data = reader.ReadBytes((int)file.Length);
             }
             int headerLength = Header.Length + sizeof(int);
-            if (data.Length <= headerLength || BitConverter.ToUInt64(data, 0) != BitConverter.ToUInt64(Header, 0))
+            bool extended = data.Length > headerLength && BitConverter.ToUInt64(data, 0) == BitConverter.ToUInt64(CatalogHeader, 0);
+            if (data.Length <= headerLength || (!extended && BitConverter.ToUInt64(data, 0) != BitConverter.ToUInt64(Header, 0)))
                 throw new InvalidDataException("Выбранный файл не является контрольным файлом Барса.");
             int count = BitConverter.ToInt32(data, Header.Length);
             if (count < 1 || count >= data.Length - headerLength)
@@ -76,6 +93,22 @@ namespace ServiceTool
                     trusted = key != null && Verify(key, signed, signature);
             }
             if (!trusted) throw new CryptographicException("Подпись контрольного файла недействительна.");
+            if (extended)
+            {
+                // Preserve the original signed payload as the identity of the workstation.
+                if (count <= headerLength || BitConverter.ToUInt64(signed, headerLength) != BitConverter.ToUInt64(Header, 0))
+                    throw new InvalidDataException("Повреждён блок авторизации.");
+                int size = BitConverter.ToInt32(signed, headerLength + Header.Length);
+                if (size <= 0 || size >= count - headerLength)
+                    throw new InvalidDataException("Повреждён блок доступа к каталогу.");
+                byte[] identity = new byte[headerLength + size];
+                byte[] proof = new byte[size];
+                byte[] secret = new byte[count - identity.Length];
+                Buffer.BlockCopy(signed, headerLength, identity, 0, identity.Length);
+                Buffer.BlockCopy(identity, headerLength, proof, 0, size);
+                Buffer.BlockCopy(signed, headerLength + identity.Length, secret, 0, secret.Length);
+                return new WorkstationAuthorization(path, proof, identity, secret);
+            }
             var envelope = new byte[count];
             Buffer.BlockCopy(signed, headerLength, envelope, 0, count);
             return new WorkstationAuthorization(path, envelope, signed);
@@ -107,10 +140,47 @@ namespace ServiceTool
         internal static byte[] Issue(string password, RSA signer)
         {
             byte[] envelope = SqlKeyEnvelope.Seal(Encoding.UTF8.GetBytes(Proof), password);
+            return Sign(Header, envelope, signer);
+        }
+
+        internal string CatalogSecret(string password)
+        {
+            if (catalog == null) return null;
+            string value = SqlKeyEnvelope.Open(catalog, password);
+            if (!value.StartsWith(CatalogPurpose, StringComparison.Ordinal) || value.Length == CatalogPurpose.Length)
+                throw new InvalidDataException("Повреждены данные доступа к каталогу Барс.");
+            return value.Substring(CatalogPurpose.Length);
+        }
+
+        internal byte[] WithCatalog(string master, string password, RSA signer)
+        {
+            if (!Accepts(master)) throw new CryptographicException("Проверь мастер-пароль.");
+            if (String.IsNullOrWhiteSpace(password) || password == master || password.Length > 1024)
+                throw new ArgumentException("Укажи отдельный пароль репозитория.");
+            byte[] plain = Encoding.UTF8.GetBytes(CatalogPurpose + password);
+            try
+            {
+                using (var buffer = new MemoryStream())
+                using (var writer = new BinaryWriter(buffer))
+                {
+                    writer.Write(Header);
+                    writer.Write(encrypted.Length);
+                    writer.Write(encrypted);
+                    writer.Write(SqlKeyEnvelope.Seal(plain, master));
+                    byte[] result = Sign(CatalogHeader, buffer.ToArray(), signer);
+                    if (result.Length > MaxFileBytes) throw new InvalidDataException("Превышен размер service.dtk.");
+                    return result;
+                }
+            }
+            finally { Array.Clear(plain, 0, plain.Length); }
+        }
+
+        private static byte[] Sign(byte[] header, byte[] envelope, RSA signer)
+        {
             using (var file = new MemoryStream())
             using (var writer = new BinaryWriter(file))
             {
-                writer.Write(Header);
+                writer.Write(header);
                 writer.Write(envelope.Length);
                 writer.Write(envelope);
                 writer.Write(signer.SignData(file.ToArray(), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));

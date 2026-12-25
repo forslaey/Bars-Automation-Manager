@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace ServiceTool
@@ -58,13 +60,64 @@ namespace ServiceTool
                 "All seven field captions have an increased gap below the text");
         }
 
-        [STAThread]
-        private static int Main()
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr window);
+
+        private static void NativeBackup(uint dpi)
         {
-            Application.EnableVisualStyles();
+            foreach (bool dark in new[] { false, true })
+            using (var editor = new SqlBackupEditor(dark, sampleDatabases: false, allowScheduling: true))
+            {
+                editor.Show();
+                for (int i = 0; i < 10; i++) Application.DoEvents();
+                Check(GetDpiForWindow(editor.Handle) == dpi, "Unexpected native DPI.");
+                var viewport = Walk(editor).OfType<FillContentPanel>().Single();
+                if (Screen.PrimaryScreen.WorkingArea.Height >= 720 * dpi / 96.0)
+                    Check(!viewport.VerticalScroll.Visible, "Both backup cards must fit without scrolling at native DPI " + dpi +
+                        ", work area " + Screen.PrimaryScreen.WorkingArea.Size + ", form " + editor.Size +
+                        ", viewport " + viewport.ClientSize + ", content " + viewport.AutoScrollMinSize);
+                Console.WriteLine("Normal backup scroll: " + viewport.VerticalScroll.Visible + ", dark=" + dark);
+                var feedback = (Label)typeof(SqlBackupEditor).GetField("feedback", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(editor);
+                feedback.Text = String.Join(" ", Enumerable.Repeat("Не удалось прочитать список баз. Проверь подключение к SQL Server.", 3));
+                for (int i = 0; i < 10; i++) Application.DoEvents();
+                var footer = Walk(editor).OfType<BrandButton>().Where(button => button.Text == "Создать сценарий" ||
+                    button.Text == "Проверить настройки" || button.Text == "Закрыть").ToArray();
+                var bounds = footer.Select(button => button.RectangleToScreen(button.ClientRectangle)).ToArray();
+                var client = editor.RectangleToScreen(editor.ClientRectangle);
+                using (var graphics = feedback.CreateGraphics())
+                {
+                    var desired = TextRenderer.MeasureText(graphics, feedback.Text, feedback.Font, new Size(feedback.Width, Int32.MaxValue),
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                    Check(desired.Height <= feedback.Height && client.Contains(feedback.RectangleToScreen(feedback.ClientRectangle)),
+                        "The complete backup status must be visible at native DPI " + dpi);
+                }
+                Check(footer.Length == 3 && bounds.All(client.Contains) && footer.All(button => button.Height >= 39 * dpi / 96.0),
+                    "The standard footer must be fully visible at native DPI " + dpi);
+                viewport.AutoScrollPosition = new Point(0, viewport.VerticalScroll.Maximum);
+                Application.DoEvents();
+                Check(footer.Select(button => button.RectangleToScreen(button.ClientRectangle)).SequenceEqual(bounds),
+                    "Scrolling the backup form must leave all footer buttons fixed.");
+                using (var bitmap = new Bitmap(editor.Width, editor.Height))
+                {
+                    editor.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+                    bitmap.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                        (Environment.GetEnvironmentVariable("BARS_DPI_LABEL") ?? ("backup-native-" + dpi)) +
+                            (dark ? "-backup-dark.png" : "-backup-light.png")));
+                }
+                editor.Close();
+            }
+            Console.WriteLine("PASS backup pinned feedback and footer at native DPI " + dpi + ", " + Screen.PrimaryScreen.Bounds.Size);
+        }
+
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+                Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             try
             {
+                if (args.Length == 2 && args[0] == "--native-backup") { NativeBackup(UInt32.Parse(args[1])); return 0; }
                 foreach (bool dark in new[] { true, false })
                 using (var editor = new SqlBackupEditor(dark, sampleDatabases: true))
                 {
@@ -80,7 +133,16 @@ namespace ServiceTool
                         "Only the two paths use text fields");
                     Check(choices["Сценарий копирования"].Items.Count == 2 && choices["Права задачи Windows"].Items.Count == 2,
                         "Scenario and Windows rights are independent choices");
-                    choices["База данных"].SelectedIndex = 1;
+                    var database = choices["База данных"];
+                    database.SelectedIndex = 1;
+                    int databaseSelectionChanges = 0, busyFrames = 0;
+                    database.SelectedIndexChanged += delegate { databaseSelectionChanges++; };
+                    database.EnabledChanged += delegate { busyFrames++; };
+                    review.EnabledChanged += delegate { busyFrames++; };
+                    var refresh = typeof(SqlBackupEditor).GetMethod("ReadDatabases", BindingFlags.Instance | BindingFlags.NonPublic);
+                    ((Task)refresh.Invoke(editor, null)).GetAwaiter().GetResult();
+                    Check(database.Items.Count == 2 && database.SelectedIndex == 1 && databaseSelectionChanges == 0 && busyFrames == 0,
+                        "Refreshing the same database list preserves the chosen database without a transient selection");
                     choices["Сценарий копирования"].SelectedIndex = 1;
                     choices["Права задачи Windows"].SelectedIndex = 1;
                     choices["Часы"].SelectedIndex = 5;
@@ -155,7 +217,7 @@ namespace ServiceTool
                     Check(buttons.Select(button => button.Text).SequenceEqual(new[] { "Создать сценарий", "Проверить настройки", "Закрыть" }) &&
                         buttons.Max(button => button.Width) - buttons.Min(button => button.Width) <= 1 &&
                         buttons.Select(button => button.Height).Distinct().Count() == 1 &&
-                        buttons.All(button => button.Height >= 48),
+                        buttons.All(button => button.Height >= (int)Math.Round(ModuleNavigation.FooterButtonHeight * button.DeviceDpi / 96.0) - 2),
                         "Live footer has equal full-height buttons in the expected order");
                     var firstCard = Walk(editor).OfType<Card>().First();
                     int left = firstCard.PointToScreen(Point.Empty).X;
@@ -163,7 +225,9 @@ namespace ServiceTool
                     Check(buttons[0].PointToScreen(Point.Empty).X == left &&
                         buttons[2].PointToScreen(new Point(buttons[2].Width, 0)).X == right &&
                         buttons[1].Left - buttons[0].Right == buttons[2].Left - buttons[1].Right,
-                        "Footer spans the card width with equal gaps");
+                        "Footer spans the card width with equal gaps: card=" + left + "/" + right +
+                        "; buttons=" + String.Join(";",buttons.Select(button=>button.RectangleToScreen(button.ClientRectangle).ToString())) +
+                        "; gaps=" + (buttons[1].Left-buttons[0].Right) + "/" + (buttons[2].Left-buttons[1].Right));
                     var footerBounds = buttons.Select(button =>
                         editor.RectangleToClient(button.RectangleToScreen(button.ClientRectangle))).ToArray();
                     if (dark) darkFooterBounds = footerBounds;
@@ -175,13 +239,26 @@ namespace ServiceTool
                         account.PointToScreen(new Point(0, account.Height)).Y;
                     int below = card.PointToScreen(new Point(0, card.Height)).Y -
                         hint.PointToScreen(Point.Empty).Y - hint.Height / 2;
-                    Check(Math.Abs(above - below) <= 3, "Session explanation is centered below the account field");
+                    Check(Math.Abs(above - below) <= 3, "Session explanation is centered below the account field: " + above + "/" + below);
                     var client = editor.Controls[0];
                     using (var bitmap = new Bitmap(client.Width, client.Height))
                     {
                         client.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
                         bitmap.Save(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
                             dark ? "full-footer-dark.png" : "full-footer-light.png"));
+                    }
+                    editor.ClientSize = new Size(800, 560);
+                    var feedback = (Label)typeof(SqlBackupEditor).GetField("feedback", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(editor);
+                    feedback.Text = String.Join(" ", Enumerable.Repeat("Не удалось прочитать список баз. Проверь подключение к SQL Server.", 3));
+                    for (int pass = 0; pass < 6; pass++) Application.DoEvents();
+                    using (var graphics = feedback.CreateGraphics())
+                    {
+                        var ink = TextRenderer.MeasureText(graphics, feedback.Text, feedback.Font, new Size(feedback.Width, Int32.MaxValue),
+                            TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                        Check(ink.Height <= feedback.Height && editor.ClientRectangle.Contains(editor.RectangleToClient(
+                            feedback.RectangleToScreen(feedback.ClientRectangle))) &&
+                            feedback.PointToScreen(new Point(0, feedback.Height)).Y <= buttons[0].PointToScreen(Point.Empty).Y,
+                            "The wrapped backup status fits outside the scroll area and above the footer");
                     }
                     editor.Close();
                 }
@@ -211,7 +288,7 @@ namespace ServiceTool
                             (label is FlushLabel ? TextFormatFlags.WordBreak : TextFormatFlags.SingleLine);
                         var desired = TextRenderer.MeasureText(graphics, label.Text, label.Font,
                             new Size(label.Width, Int32.MaxValue), flags);
-                        Check(desired.Width <= label.Width && desired.Height <= label.Height, layout + ": " + label.Text + " is clipped");
+                        Check(desired.Width <= label.Width && desired.Height <= label.Height, layout + ": " + label.Text + " is clipped: needs=" + desired + "; bounds=" + label.Bounds);
                     }
                     using (var bitmap = new Bitmap(client.Width, client.Height))
                     {

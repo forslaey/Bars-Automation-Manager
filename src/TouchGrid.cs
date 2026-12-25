@@ -105,6 +105,12 @@ namespace ServiceTool
         }
         protected override void WndProc(ref Message message)
         {
+            if (batchDepth != 0 && (message.Msg == 0x000F || message.Msg == 0x0014))
+            {
+                if (message.Msg == 0x000F) ValidateRect(message.HWnd, IntPtr.Zero);
+                message.Result = (IntPtr)1;
+                return;
+            }
             if(touchEnabled)
             {
                 if(message.Msg==0x20A)ResetTouch();

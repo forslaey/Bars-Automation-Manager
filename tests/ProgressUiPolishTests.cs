@@ -11,7 +11,7 @@ int initialGap=cancel.Left-save.Right;
 if(scale!=1)logs.Scale(new SizeF(scale,scale));Pump();var all=Walk(logs).ToArray();var dates=all.OfType<LogDateCheckBox>().ToArray();Check(dates.All(c=>c.BackColor==palette.Canvas&&c.Parent.BackColor==palette.Canvas),"Date background is Canvas in both themes");
 Check(Math.Abs(save.Width-cancel.Width)<=1&&save.Height==cancel.Height,"Equal log footer actions");
 int gap=cancel.PointToScreen(Point.Empty).X-save.PointToScreen(new Point(save.Width,0)).X;
-Check(initialGap>0&&Math.Abs(gap-Math.Round(initialGap*scale))<=1,"Accept precedes cancel with a scaled standard gap");
+Check(initialGap>0&&Math.Abs(gap-ModuleNavigation.ScaleGap(save))<=1,"Accept precedes cancel with a scaled standard gap");
 foreach(var button in new[]{save,cancel})Check(button.Parent.ClientRectangle.Contains(button.Bounds),"Footer actions fit");
 var combo=all.OfType<BrandComboBox>().Single();Check(!combo.HoverHighlight&&combo.FlatStyle==FlatStyle.Flat,"Logs use shared monolithic combo");
 combo.SelectedIndex=1;dates=Walk(logs).OfType<LogDateCheckBox>().ToArray();dates[0].Checked=true;Check(dates[0].Checked,"Date selection still works");logs.Close();}

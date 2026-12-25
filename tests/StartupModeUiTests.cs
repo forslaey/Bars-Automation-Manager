@@ -9,6 +9,7 @@ namespace ServiceTool
 {
     internal static class StartupModeUiTests
     {
+        private static System.Collections.Generic.IEnumerable<Control> Descendants(Control root){foreach(Control child in root.Controls){yield return child;foreach(var nested in Descendants(child))yield return nested;}}
         private static int count;
         private static void Check(bool ok,string text){if(!ok)throw new Exception(text);count++;}
         private static Bitmap Capture(Control control){var bitmap=new Bitmap(control.Width,control.Height);control.DrawToBitmap(bitmap,control.ClientRectangle);return bitmap;}
@@ -56,7 +57,7 @@ namespace ServiceTool
         {
             var flags = BindingFlags.Instance | BindingFlags.NonPublic;
             var hint = (Label)typeof(MainForm).GetField("fileTitle", flags).GetValue(form);
-            var heading = hint.Parent.Controls.OfType<Label>().Single(label => label != hint);
+            var heading = Descendants(form).OfType<Label>().Single(label => label.Text == "Менеджер служб");
             var input = (Button)typeof(MainForm).GetField("chooseButton", flags).GetValue(form);
             var install = (Button)typeof(MainForm).GetField("installButton", flags).GetValue(form);
             using (var graphics = form.CreateGraphics())
@@ -68,7 +69,7 @@ namespace ServiceTool
                     Check(label.Height >= height && label.Parent.ClientRectangle.Contains(label.Bounds),
                         label.Text + " fits completely in the file card");
                 }
-                Check(heading.Bottom <= hint.Top && hint.Bottom <= input.Parent.Top, "File-card labels and path controls do not overlap");
+                Check(heading.PointToScreen(new Point(0, heading.Height)).Y <= hint.PointToScreen(Point.Empty).Y && hint.PointToScreen(new Point(0, hint.Height)).Y <= input.PointToScreen(Point.Empty).Y, "File-card labels and path controls do not overlap");
                 foreach (var button in install.Parent.Controls.OfType<Button>().Concat(new[] { input }))
                 {
                     int height = TextRenderer.MeasureText(graphics, button.Text, button.Font,
@@ -82,18 +83,18 @@ namespace ServiceTool
         private static void CheckManagementWidth(ComboBox combo)
         {
             var table = (TableLayoutPanel)combo.Parent.Parent;
-            var controls = Enumerable.Range(0, 3).Select(i => table.GetControlFromPosition(i, 1))
+            var controls = Enumerable.Range(0, 4).Select(i => table.GetControlFromPosition(i, 1))
                 .Concat(new Control[] { combo }).ToArray();
             int width = table.ClientSize.Width;
             int[] columns = table.GetColumnWidths();
-            Check(columns.Length == 4 && columns.Sum() == width, "Four columns fill the working width");
-            Check(Math.Abs(columns[0] - width * .18) <= 1 && Math.Abs(columns[1] - width * .18) <= 1 &&
-                Math.Abs(columns[2] - width * .20) <= 1, "Action widths remain proportional");
+            Check(columns.Length == 5 && columns.Sum() == width, "Five columns fill the working width");
+            Check(Math.Abs(columns[0] - width * .16) <= 1 && Math.Abs(columns[1] - width * .16) <= 1 &&
+                Math.Abs(columns[2] - width * .16) <= 1, "Action widths remain proportional");
             Check(combo.Width == combo.Parent.ClientSize.Width && combo.Parent.Right == width, "Startup field fills the last column to the right edge");
             int[] gaps = Enumerable.Range(1, controls.Length - 1).Select(i =>
                 controls[i].PointToScreen(Point.Empty).X - controls[i - 1].PointToScreen(Point.Empty).X - controls[i - 1].Width).ToArray();
             Check(gaps.Min() >= 0 && gaps.Max() - gaps.Min() <= 1, "Gaps stay even at every width");
-            Check(controls.Take(3).All(c => TextRenderer.MeasureText(c.Text, c.Font).Width <= c.Width), "Action captions fit at every width");
+            Check(controls.Take(4).All(c => TextRenderer.MeasureText(c.Text, c.Font, new Size(Math.Max(1,c.Width-16),Int32.MaxValue),TextFormatFlags.WordBreak|TextFormatFlags.NoPadding).Height <= c.Height-6), "Action captions fit at every width");
         }
     }
 }

@@ -39,8 +39,7 @@ namespace ServiceTool
 
         private PerformanceTrace()
         {
-            string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "BARS", "Diagnostics");
+            string folder = Path.Combine(ApplicationJournal.Root, "Debug", "Производительность");
             Directory.CreateDirectory(folder);
             string file = Path.Combine(folder, "profile-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") +
                 "-" + Process.GetCurrentProcess().Id + ".txt");
@@ -64,12 +63,14 @@ namespace ServiceTool
 
         internal static void Mark(string name)
         {
+            ApplicationJournal.Event("Программа", "performance.mark", null, name);
             var trace = active;
             if (trace != null) trace.Record(name, null);
         }
 
         internal static void Duration(string name, long milliseconds)
         {
+            ApplicationJournal.Event("Программа", "performance.duration", null, name + " | ms=" + milliseconds);
             var trace = active;
             if (trace != null) trace.Record(name, milliseconds);
         }
@@ -77,7 +78,7 @@ namespace ServiceTool
         internal static IDisposable Begin(string name)
         {
             var trace = active;
-            return trace == null ? null : new Span(trace, name);
+            return trace == null && ApplicationJournal.Current == null ? null : new Span(name);
         }
 
         internal static T Measure<T>(string name, Func<T> work)
@@ -123,19 +124,17 @@ namespace ServiceTool
 
         private sealed class Span : IDisposable
         {
-            private readonly PerformanceTrace trace;
             private readonly string name;
             private readonly long start;
 
-            internal Span(PerformanceTrace trace, string name)
+            internal Span(string name)
             {
-                this.trace = trace;
                 this.name = name;
-                start = trace.clock.ElapsedMilliseconds;
-                trace.Record(name + ".begin", null);
+                start = Stopwatch.GetTimestamp();
+                Mark(name + ".begin");
             }
 
-            public void Dispose() { trace.Record(name, trace.clock.ElapsedMilliseconds - start); }
+            public void Dispose() { Duration(name, (Stopwatch.GetTimestamp() - start) * 1000 / Stopwatch.Frequency); }
         }
     }
 }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -13,6 +13,44 @@ namespace ServiceTool
     internal sealed class BarsReleaseCatalog
     {
         private const string Endpoint = "https://release.relyxes.crazedns.ru";
+        internal const string Offline = "Официальный репозиторий Барс недоступен. Обратись к Паше или Артёму Пелевину.";
+        internal const string Denied = "Сервер отклонил вход или доступ к файлу. Проверь учётную запись и разрешения.";
+
+        internal sealed class OfflineException : IOException
+        {
+            internal OfflineException(Exception cause) : base(Offline, cause) { }
+        }
+
+        internal static string Failure(WebExceptionStatus status, int http, string fallback)
+        {
+            if (http == 401 || http == 403) return Denied;
+            if (http == 408 || http == 502 || http == 503 || http == 504) return Offline;
+            if (http != 0) return fallback;
+            switch (status)
+            {
+                case WebExceptionStatus.NameResolutionFailure:
+                case WebExceptionStatus.ConnectFailure:
+                case WebExceptionStatus.Timeout:
+                case WebExceptionStatus.ConnectionClosed:
+                case WebExceptionStatus.ReceiveFailure:
+                case WebExceptionStatus.SendFailure:
+                case WebExceptionStatus.ProxyNameResolutionFailure:
+                case WebExceptionStatus.KeepAliveFailure:
+                    return Offline;
+                default: return fallback;
+            }
+        }
+
+        internal static IOException RequestError(WebException error, string fallback)
+        {
+            using (var response = error.Response as HttpWebResponse)
+            {
+                string message = Failure(error.Status, response == null ? 0 : (int)response.StatusCode, fallback);
+                if (message == Offline) return new OfflineException(error);
+                return new IOException(message, error);
+            }
+        }
+
         internal const long MinimumProgramBytes = 2L * 1024 * 1024;
         private readonly CookieContainer cookies = new CookieContainer();
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
@@ -39,7 +77,12 @@ namespace ServiceTool
             token.ThrowIfCancellationRequested();
             string password = BarsWorkstationSettings.Read(BarsWorkstationSettings.CatalogPassword);
             if (String.IsNullOrEmpty(password))
-                throw new InvalidOperationException("Доступ к каталогу Барс не настроен на этом компьютере. Обратись к администратору.");
+                throw new InvalidOperationException("Для входа в официальный репозиторий обнови service.dtk в папке _barsmanager и проверь вход в менеджер.");
+            LoginWithPassword(password, token);
+        }
+
+        internal void LoginWithPassword(string password, CancellationToken token)
+        {
             string body = json.Serialize(new { userName = "service", password = password });
             Read("/api/auth/login", body, token, response => true);
         }
@@ -109,17 +152,19 @@ namespace ServiceTool
                 catch (WebException error)
                 {
                     token.ThrowIfCancellationRequested();
-                    using (var response = error.Response as HttpWebResponse)
-                    {
-                        if (response != null && (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden))
-                            throw new IOException("Сервер отклонил вход или доступ к файлу. Проверь учётную запись и разрешения.");
-                    }
-                    throw new IOException(failureMessage, error);
+                    throw RequestError(error, failureMessage);
+                }
+                catch (IOException error)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (error.GetBaseException() is System.Net.Sockets.SocketException)
+                        throw new OfflineException(error);
+                    throw;
                 }
             }
         }
 
-        internal void Download(Artifact item, string destination, string original, bool services, CancellationToken token, Action<TransferProgress> report)
+        internal void Download(Artifact item, string destination, string original, string kitRoot, bool services, CancellationToken token, Action<TransferProgress> report)
         {
             if (!ValidName(item.fileName, services)) throw new InvalidDataException("Некорректное имя файла.");
             string folder = Path.GetDirectoryName(destination);
@@ -149,8 +194,20 @@ namespace ServiceTool
                 lock (BundlePublication.Gate)
                 {
                     ToolsDeployment.SafePath(destination);
-                    BundlePublication.Publish(staging, destination, original, token, null);
+                    BundlePublication.Publish(staging, destination, original, token, null, kitRoot);
                 }
+            }
+            catch (WebException error)
+            {
+                token.ThrowIfCancellationRequested();
+                throw RequestError(error, "Не удалось скачать файл из официального репозитория Барс.");
+            }
+            catch (IOException error)
+            {
+                token.ThrowIfCancellationRequested();
+                if (error.GetBaseException() is System.Net.Sockets.SocketException)
+                    throw new OfflineException(error);
+                throw;
             }
             finally
             {

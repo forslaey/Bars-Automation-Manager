@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -394,6 +394,8 @@ namespace ServiceTool
                             ((Label)typeof(BrandPathDialog).GetField("status", instance).GetValue(picker)).Text == "Выбранный путь не найден.",
                             "A nonexistent typed path reports an error even while the list is loading");
                     }
+                    // A programmatic assignment of identical text does not simulate retyping it.
+                    if (pathField.Text == express) pathField.Clear();
                     pathField.Text = express;
                     if (waitForListing)
                     {
@@ -565,11 +567,11 @@ namespace ServiceTool
                     hub.Show(); Application.DoEvents();
                     var buttons=ControlsUnder(hub).OfType<BrandButton>().ToArray();
                     Check(buttons.Count(button=>button.Text=="SQL Server и SSMS")==1, "One standalone SQL launcher action");
-                    Check(buttons.Any(button=>button.Text=="Программы и приложения") && buttons.Any(button=>button.Text=="Службы и агенты Барс"),
+                    Check(buttons.Any(button=>button.Text=="Программы и приложения") && buttons.Any(button=>button.Text=="СЛУЖБЫ И АГЕНТЫ"),
                         "BARS program and service cards have separate launcher actions");
                     var headings=ControlsUnder(hub).OfType<Label>().Select(label=>label.Text).ToArray();
                     Check(headings.Contains("ПРОГРАММЫ И ПРИЛОЖЕНИЯ") &&
-                        headings.Any(text=>text.Contains("Распаковка и копирование Android-приложений")),
+                        headings.Contains("СЛУЖБЫ И АГЕНТЫ") && headings.Any(text=>text.Contains("драйверы ККТ") && text.Contains("приложений Android")),
                         "The launcher card includes Android applications");
                 }
                 using(var form=new SoftwareManagerForm(true))
